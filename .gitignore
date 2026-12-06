@@ -4,6 +4,7 @@
 !/.clang-format
 !/CMakeLists.txt
 !/README.md
+!/README.en.md
 !/src/
 !/resources/
 !/third_party/
@@ -24,6 +25,7 @@
 # Keep source and build files; exclude local notes, tests, and generated artifacts.
 *.md
 !/README.md
+!/README.en.md
 /docs/
 *.log
 *.user
