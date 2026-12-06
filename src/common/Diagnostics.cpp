@@ -80,11 +80,12 @@ nlohmann::json SafeFields(const nlohmann::json& fields) {
 const char* ErrorReason(const AppError& error) noexcept {
     std::string_view text(error.what());
     if (text.find("超时") != text.npos || text.find("时限") != text.npos ||
-        text.find("time limit") != text.npos)
+        text.find("time limit") != text.npos || text.find("timed out") != text.npos ||
+        text.find("timeout") != text.npos)
         return "timeout";
-    if (text.find("未完整结束") != text.npos)
+    if (text.find("未完整结束") != text.npos || text.find("incomplete") != text.npos)
         return "incomplete_response";
-    if (text.find("缺失") != text.npos)
+    if (text.find("缺失") != text.npos || text.find("missing") != text.npos)
         return "missing_regions";
     if (error.stage == "Parsing")
         return "invalid_response";

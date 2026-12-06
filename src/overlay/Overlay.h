@@ -36,6 +36,8 @@ struct EraseRow {
 struct ColumnText {
     RECT rect{};
     ComPtr<IDWriteTextLayout> layout;
+    std::wstring text;
+    std::wstring layoutText;
 };
 struct PositionedText {
     RECT rect{}, sourceRect{};
@@ -50,10 +52,14 @@ struct PositionedText {
     bool bold{};
     float maxOverhang{24.f};
     OrientedBox obb{};
+    std::wstring text;
     ComPtr<IDWriteTextLayout> layout;
     // One entry per source strip of a vertical passage; the first entry also fills layout.
     std::vector<ColumnText> columnTexts;
     bool suppressed{};
+    // True when suppressed only to preserve original pixels (e.g. numbers, hex literals, identical short
+    // tokens); the text remains selectable in overlay views.
+    bool keepOriginal{};
     std::optional<COLORREF> sourceColor;
     std::vector<RECT> detectedLines;
     std::vector<EraseRow> eraseLines{};
@@ -82,6 +88,7 @@ struct OverlayBlock {
 };
 std::vector<OverlayBlock> BuildOverlay(const TranslationResult&, Image roi, RECT screenRoi, const Monitor&,
                                        const Settings&, bool retainSource = true);
+class TextSelection;
 class Overlay {
     struct DragState {
         POINT start{};
@@ -90,7 +97,9 @@ class Overlay {
         bool moved{};
     };
     struct WindowData {
-        Overlay* owner;
+        WindowData();
+        ~WindowData();
+        Overlay* owner{};
         HWND hwnd{};
         bool pressed{}, closeHover{}, dragPreview{}, progressFrame{};
         OverlayBlock block;
@@ -98,12 +107,17 @@ class Overlay {
         UINT dpi{96};
         float scroll{};
         int mode{};
+        int lastTranslationMode{};
         int readingSourceMode{-1};
         std::optional<OverlayBlock> reading;
         // One-off vision result. It lives beside the recognized result so the toolbar can switch between
         // the two without repeating either request.
         std::optional<OverlayBlock> ai;
         std::optional<DragState> drag;
+        std::unique_ptr<TextSelection> selection;
+        ULONGLONG lastClickTime{};
+        POINT lastClickPt{};
+        int clickCount{};
     };
     std::vector<std::unique_ptr<WindowData>> windows_;
     std::function<void()> dismissed_;
@@ -112,10 +126,16 @@ class Overlay {
     std::function<void()> aiRequest_;
     std::function<void(int, std::string)> languageChanged_;
     HWND toolbar_{};
+    // Floating "Copy" button that appears whenever text is selected on the overlay.
+    HWND copyButton_{};
+    bool copyHover_{};
+    bool copyPressed_{};
+    std::wstring copyFeedback_;
     // The focus shade dims everything outside the selection while a translation is on screen. It sits
     // under the translation windows and swallows clicks on the dimmed area.
     HWND focusShade_{};
     static LRESULT CALLBACK ShadeProc(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK CopyButtonProc(HWND, UINT, WPARAM, LPARAM);
     void UpdateShadeHole();
     void RaiseOverlayWindows();
     int pressedAction_{-1};
@@ -153,6 +173,13 @@ class Overlay {
     void ShowLanguageMenu(bool sourceMenu);
     int ToolbarHitTest(POINT clientPt) const;
     void PaintToolbar();
+    void RebuildSelection(WindowData&);
+    void UpdateCopyButton();
+    void HideCopyButton();
+    void PaintCopyButton();
+    bool CopySelectedText();
+    bool HandleKeyDown(WPARAM vk);
+    void EnsureKeyboardFocus(HWND fallbackHwnd);
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
     // The block the current view draws: the one-off vision result, the reading panel, or the recognized
     // result behind them.
@@ -165,6 +192,7 @@ class Overlay {
     void RestoreContents(WindowData&);
 
 public:
+    Overlay();
     ~Overlay();
     void Show(const std::vector<OverlayBlock>&, const Settings&, UINT dpi, std::function<void()> dismissed,
               std::function<void()> reselect = {}, std::function<void(RECT)> moved = {},
@@ -202,5 +230,16 @@ public:
         return windows_.size();
     }
     bool Dragging() const;
+    bool HasSelection() const;
+    std::wstring SelectedText() const;
+    bool CopyButtonVisible() const;
+    HWND OverlayWindow() const;
+    HWND ToolbarWindow() const {
+        return toolbar_;
+    }
+    HWND CopyButtonWindow() const {
+        return copyButton_;
+    }
+    int ActiveMode() const;
 };
 } // namespace sat

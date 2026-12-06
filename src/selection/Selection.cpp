@@ -1,4 +1,5 @@
 #include "Selection.h"
+#include "common/I18n.h"
 #include <windowsx.h>
 #include <algorithm>
 namespace sat {
@@ -27,10 +28,11 @@ void Selection::Show(const Monitor& m, std::shared_ptr<Image> image,
     wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
     RegisterClassW(&wc);
     hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName,
-                            L"拖动选择翻译区域 · Esc 取消", WS_POPUP, m.rect.left, m.rect.top, Width(m.rect),
+                            Tr(L"拖动选择翻译区域 · Esc 取消", L"Drag to select region · Esc to cancel"),
+                            WS_POPUP, m.rect.left, m.rect.top, Width(m.rect),
                             Height(m.rect), nullptr, nullptr, wc.hInstance, this);
     if (!hwnd_)
-        throw AppError("selection", "无法创建框选窗口");
+        throw AppError("selection", TrU8("无法创建框选窗口", "Failed to create selection window"));
     ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
     SetFocus(hwnd_);
@@ -104,8 +106,10 @@ void Selection::Paint() {
                                 DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
         auto of = SelectObject(mem, font);
         RECT hint{24, 24, Width(client) - 24, 64};
-        DrawTextW(mem, L"拖动框选 · 松开鼠标开始翻译 · Esc 取消", -1, &hint,
-                  DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(mem,
+                  Tr(L"拖动框选 · 松开鼠标开始翻译 · Esc 取消",
+                     L"Drag to select · Release mouse to translate · Esc to cancel"),
+                  -1, &hint, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(mem, of);
         DeleteObject(font);
         BitBlt(dc, 0, 0, Width(client), Height(client), mem, 0, 0, SRCCOPY);

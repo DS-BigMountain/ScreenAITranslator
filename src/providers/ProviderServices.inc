@@ -19,7 +19,7 @@ std::wstring ServiceHeaders(ApiProtocol protocol, const Settings& s, const std::
     if (protocol == ApiProtocol::AzureTranslator) {
         if (!std::all_of(s.serviceRegion.begin(), s.serviceRegion.end(),
                          [](unsigned char c) { return std::isalnum(c) || c == '-'; }))
-            throw AppError("settings", "Azure 区域格式无效");
+            throw AppError("settings", TrU8("Azure 区域格式无效", "Invalid Azure region format"));
         return L"Ocp-Apim-Subscription-Key: " + Wide(key) + L"\r\n" +
                (s.serviceRegion.empty()
                     ? std::wstring{}
@@ -30,7 +30,7 @@ std::wstring ServiceHeaders(ApiProtocol protocol, const Settings& s, const std::
 void RetryDelay(int seconds, Clock::time_point deadline, std::stop_token stop) {
     auto delay = std::chrono::seconds(std::max(1, seconds));
     if (Clock::now() + delay >= deadline)
-        throw AppError("Requesting", "服务暂时繁忙，已达到本次请求时限");
+        throw AppError("Requesting", TrU8("服务暂时繁忙，已达到本次请求时限", "Service is temporarily busy; request time limit reached"));
     std::mutex mutex;
     std::condition_variable_any cv;
     std::unique_lock lock(mutex);
@@ -42,7 +42,7 @@ std::string ModelPath(const std::string& model) {
     if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char c) {
             return std::isalnum(c) || c == '-' || c == '_' || c == '.';
         }))
-        throw AppError("settings", "原生 API 模型名格式无效");
+        throw AppError("settings", TrU8("原生 API 模型名格式无效", "Invalid native API model name format"));
     return name;
 }
 Json NativeLlmBody(ApiProtocol protocol, const std::string& image, const std::vector<ContextItem>& context,
@@ -81,7 +81,7 @@ std::string NativeContent(ApiProtocol protocol, const Json& root) {
         if (protocol == ApiProtocol::Gemini) {
             const auto& candidate = root.at("candidates").at(0);
             if (candidate.value("finishReason", std::string("STOP")) != "STOP")
-                throw AppError("Parsing", "模型响应未完整结束");
+                throw AppError("Parsing", TrU8("模型响应未完整结束", "Model response did not finish cleanly"));
             std::string text;
             for (const auto& part : candidate.at("content").at("parts"))
                 if (part.contains("text") && !part.value("thought", false))
@@ -90,7 +90,7 @@ std::string NativeContent(ApiProtocol protocol, const Json& root) {
         }
         if (protocol == ApiProtocol::Anthropic) {
             if (root.value("stop_reason", std::string("end_turn")) != "end_turn")
-                throw AppError("Parsing", "模型响应未完整结束");
+                throw AppError("Parsing", TrU8("模型响应未完整结束", "Model response did not finish cleanly"));
             std::string text;
             for (const auto& part : root.at("content"))
                 if (part.value("type", std::string{}) == "text")
@@ -99,7 +99,7 @@ std::string NativeContent(ApiProtocol protocol, const Json& root) {
         }
         const auto& choice = root.at("choices").at(0);
         if (choice.value("finish_reason", std::string("stop")) != "stop")
-            throw AppError("Parsing", "翻译响应未完整结束");
+            throw AppError("Parsing", TrU8("翻译响应未完整结束", "Translation response did not finish cleanly"));
         return choice.at("message").at("content").get<std::string>();
     } catch (const Json::exception&) {
         FormatError();
@@ -121,17 +121,20 @@ public:
                                        const std::vector<TextRegion>& regions) override {
         CheckStop(stop);
         if (s.translationMode == TranslationOcrText && (!image.empty() || !HasRecognizedText(regions)))
-            throw AppError("Preprocessing", "OCR 文字翻译仅接收已识别文字，不接收图片");
+            throw AppError("Preprocessing", TrU8("OCR 文字翻译仅接收已识别文字，不接收图片", "OCR text translation accepts recognized text only, not images"));
         ValidateApiKey(key);
         const auto deadline = Clock::now() + std::chrono::seconds(std::clamp(s.timeoutSeconds, 1, 300));
         const auto headers = ServiceHeaders(protocol_, s, key);
         std::atomic<int> attempts{};
-        auto post = [&](const Json& body, const std::wstring& path, std::stop_token token) {
+        auto post = [&](const Json& body, const std::wstring& path, std::stop_token token,
+                        int* batchCalls = nullptr) {
             for (int retry = 0;; ++retry) {
                 CheckStop(token);
                 if (Clock::now() >= deadline)
-                    throw AppError("Requesting", "请求超时");
+                    throw AppError("Requesting", TrU8("请求超时", "Request timed out"));
                 auto number = ++attempts;
+                if (batchCalls)
+                    ++(*batchCalls);
                 DiagnosticSpan attempt(
                     "api_attempt", {{"attempt", number},
                                     {"provider", s.provider},
@@ -158,7 +161,7 @@ public:
                 }
                 CheckStop(token);
                 if (Clock::now() >= deadline)
-                    throw AppError("Requesting", "请求超时");
+                    throw AppError("Requesting", TrU8("请求超时", "Request timed out"));
                 if (retry == 0 &&
                     (response.status == 429 || response.status == 502 || response.status == 503 ||
                      response.status == 504) &&
@@ -172,7 +175,7 @@ public:
                     continue;
                 }
                 if (response.status < 200 || response.status >= 300)
-                    HttpError(response, !IsTextService(s.provider));
+                    HttpError(response, !IsTextService(s.provider, s.model));
                 try {
                     return Json::parse(response.body);
                 } catch (const Json::exception&) {
@@ -184,34 +187,47 @@ public:
             const auto path = protocol_ == ApiProtocol::Gemini
                                   ? L"/models/" + Wide(ModelPath(s.model)) + L":generateContent"
                                   : L"/messages";
-            CoverageRepair coverage;
-            for (int retry = 0;; ++retry) {
-                try {
-                    auto body = NativeLlmBody(protocol_, image, context, s, regions, coverage.missing);
-                    auto result = ParseTranslation(NativeContent(protocol_, post(body, path, stop)), regions,
-                                                   s.translationMode == TranslationOcrText,
-                                                   regions.empty() && s.translationMode == TranslationAiVision
-                                                       ? UploadedImageCoordinates(image)
-                                                       : VisionCoordinates{});
-                    result = coverage.Accept(std::move(result), regions, s.translateAll);
-                    result.requestCount = attempts;
-                    TraceParsed(result);
-                    return result;
-                } catch (const AppError& error) {
-                    if (error.stage != "Parsing" || regions.empty() || retry >= 1)
-                        throw;
-                    DiagnosticEvent(
-                        "retry",
-                        {{"reason", coverage.missing.empty() ? "invalid_response" : "coverage_repair"},
-                         {"missing_ids", coverage.missing},
-                         {"remaining_ms",
-                          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
-                              .count()}});
+            auto runNativeSingle = [&](const std::vector<TextRegion>& batch, std::stop_token token,
+                                       bool recordParsed) -> TranslationResult {
+                CoverageRepair coverage;
+                int batchCalls = 0;
+                for (int retry = 0;; ++retry) {
+                    try {
+                        auto body = NativeLlmBody(protocol_, image, context, s, batch, coverage.missing);
+                        auto result = ParseTranslation(
+                            NativeContent(protocol_, post(body, path, token, &batchCalls)), batch,
+                            s.translationMode == TranslationOcrText,
+                            batch.empty() && s.translationMode == TranslationAiVision
+                                ? UploadedImageCoordinates(image)
+                                : VisionCoordinates{});
+                        result = coverage.Accept(std::move(result), batch, s.translateAll);
+                        result.requestCount = batchCalls;
+                        if (recordParsed)
+                            TraceParsed(result);
+                        return result;
+                    } catch (const AppError& error) {
+                        if (error.stage != "Parsing" || batch.empty() || retry >= 1)
+                            throw;
+                        DiagnosticEvent(
+                            "retry",
+                            {{"reason", coverage.missing.empty() ? "invalid_response" : "coverage_repair"},
+                             {"missing_ids", coverage.missing},
+                             {"remaining_ms",
+                              std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
+                                  .count()}});
+                    }
                 }
+            };
+            if (s.translationMode == TranslationOcrText && regions.size() > 8 && HasRecognizedText(regions)) {
+                return TranslateLocatedChunked(
+                    regions, stop, [&](const std::vector<TextRegion>& chunk, std::stop_token token) {
+                        return runNativeSingle(chunk, token, false);
+                    });
             }
+            return runNativeSingle(regions, stop, true);
         }
         if (s.translationMode != TranslationOcrText || !HasRecognizedText(regions))
-            throw AppError("Vision", "专用翻译服务仅用于 OCR 文字翻译模式");
+            throw AppError("Vision", TrU8("专用翻译服务仅用于 OCR 文字翻译模式", "Dedicated translation services only support OCR text translation mode"));
         TranslationResult result;
         result.language = "auto";
         result.segments.resize(regions.size());
@@ -287,7 +303,7 @@ public:
                 std::rethrow_exception(failure);
         } else {
             if (protocol_ == ApiProtocol::DeepL && (!targetLang.deepL || !targetLang.deepL[0]))
-                throw AppError("settings", "DeepL 暂不支持当前目标语言，请切换其他模型服务。");
+                throw AppError("settings", TrU8("DeepL 暂不支持当前目标语言，请切换其他模型服务。", "DeepL does not support the selected target language; please switch to another service."));
             // Both translation APIs preserve array order. Limit batch size and bytes so
             // long screenshots stay within service limits without losing region mapping.
             std::wstring azurePath = L"/translate?api-version=3.0&to=" + Wide(targetLang.id);
@@ -319,7 +335,7 @@ public:
                     ++end;
                 }
                 if (end == begin)
-                    throw AppError("Requesting", "单个文字区域超出翻译服务限制");
+                    throw AppError("Requesting", TrU8("单个文字区域超出翻译服务限制", "A single text region exceeds the translation service limit"));
                 Json body =
                     protocol_ == ApiProtocol::DeepL
                         ? Json{{"text", texts},
@@ -343,7 +359,7 @@ public:
                 try {
                     const auto& items = protocol_ == ApiProtocol::DeepL ? root.at("translations") : root;
                     if (!items.is_array() || items.size() != end - begin)
-                        throw AppError("Parsing", "翻译服务返回的段落数量不完整");
+                        throw AppError("Parsing", TrU8("翻译服务返回的段落数量不完整", "Translation service returned an incomplete number of segments"));
                     for (size_t i = 0; i < items.size(); ++i)
                         result.segments[begin + i].translated = ReadText(
                             protocol_ == ApiProtocol::DeepL ? items[i].at("text")

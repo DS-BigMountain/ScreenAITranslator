@@ -241,22 +241,41 @@ bool HasVerticalSeparator(const Image& image, RECT leftRect, RECT rightRect, LON
     const LONG endX = std::min<LONG>(image.width - 2, rawEnd - inset - 1);
     if (endX < startX)
         return false;
-    auto edgeAt = [&](LONG x, LONG y) {
+    auto edgeAt = [&](LONG x, LONG y, int thresh = 16) {
         const auto p = (size_t(y) * image.width + x) * 4;
         int deltaL = 0, deltaR = 0;
         for (int c = 0; c < 3; ++c) {
             deltaL += std::abs(int(image.bgra[p + c]) - int(image.bgra[p - 4 + c]));
             deltaR += std::abs(int(image.bgra[p + c]) - int(image.bgra[p + 4 + c]));
         }
-        return std::max(deltaL, deltaR) > 16;
+        return std::max(deltaL, deltaR) > thresh;
+    };
+    auto isThinStrokeAt = [&](LONG x, LONG y) {
+        if (x < 2 || x + 2 >= image.width)
+            return false;
+        const auto p = (size_t(y) * image.width + x) * 4;
+        const auto pl = (size_t(y) * image.width + (x - 2)) * 4;
+        const auto pr = (size_t(y) * image.width + (x + 2)) * 4;
+        int dl = 0, dr = 0;
+        for (int c = 0; c < 3; ++c) {
+            dl += std::abs(int(image.bgra[p + c]) - int(image.bgra[pl + c]));
+            dr += std::abs(int(image.bgra[p + c]) - int(image.bgra[pr + c]));
+        }
+        return std::min(dl, dr) > 18;
     };
     for (LONG x = startX; x <= endX; ++x) {
         int edges = 0;
+        int strongEdges = 0;
+        int twoSided = 0;
         int minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0;
         for (LONG y = top; y < bottom; ++y) {
             const auto p = (size_t(y) * image.width + x) * 4;
             if (edgeAt(x, y))
                 ++edges;
+            if (edgeAt(x, y, 48))
+                ++strongEdges;
+            if (isThinStrokeAt(x, y))
+                ++twoSided;
             minR = std::min(minR, int(image.bgra[p + 2]));
             maxR = std::max(maxR, int(image.bgra[p + 2]));
             minG = std::min(minG, int(image.bgra[p + 1]));
@@ -264,16 +283,22 @@ bool HasVerticalSeparator(const Image& image, RECT leftRect, RECT rightRect, LON
             minB = std::min(minB, int(image.bgra[p + 0]));
             maxB = std::max(maxB, int(image.bgra[p + 0]));
         }
+        const LONG unionTop = std::max<LONG>(0, std::min(leftRect.top, rightRect.top));
+        const LONG unionBottom = std::min<LONG>(image.height, std::max(leftRect.bottom, rightRect.bottom));
         int extTop = 0, extBottom = 0;
-        for (LONG y = std::max<LONG>(0, top - 4); y < top; ++y)
+        for (LONG y = std::max<LONG>(0, unionTop - 8); y < unionTop; ++y)
             extTop += edgeAt(x, y) ? 1 : 0;
-        for (LONG y = bottom; y < std::min<LONG>(image.height, bottom + 4); ++y)
+        for (LONG y = unionBottom; y < std::min<LONG>(image.height, unionBottom + 8); ++y)
             extBottom += edgeAt(x, y) ? 1 : 0;
-        const bool continuesVertically = extTop >= 2 || extBottom >= 2;
+        // Require either a deep vertical continuation beyond the union line band (real divider
+        // spanning past pill padding), a two-sided drawn stroke, or a strong step edge (> 48).
+        const bool continuesFar = extTop >= 5 || extBottom >= 5;
         const bool uniformColor = (maxR - minR) + (maxG - minG) + (maxB - minB) <= 36;
-        const bool uniformStroke = uniformColor && edges > span * .55;
-        const bool verticalEdge = edges > span * .72 && (continuesVertically || span >= 36);
-        if (verticalEdge || uniformStroke)
+        const bool drawnStroke = uniformColor && twoSided > span * .45 && edges > span * .55;
+        const bool strongDivider =
+            (strongEdges > span * .55 && (extTop >= 2 || extBottom >= 2 || span >= 32)) ||
+            (edges > span * .72 && continuesFar);
+        if (drawnStroke || strongDivider)
             return true;
     }
     // Rounded pill/button borders curve across several columns instead of staying on one vertical x,
@@ -302,7 +327,7 @@ bool HasVerticalSeparator(const Image& image, RECT leftRect, RECT rightRect, LON
         for (LONG y = top; y < bottom; ++y) {
             int bestX = -1;
             const int bestGrad = rowMaxGrad(y, bestX);
-            if (bestGrad >= 18 && bestX >= 0) {
+            if (bestGrad >= 48 && bestX >= 0) {
                 ++curvedHits;
                 if (prevEdgeX < 0 || std::abs(bestX - prevEdgeX) <= 2)
                     ++curvedContinuous;
@@ -314,12 +339,12 @@ bool HasVerticalSeparator(const Image& image, RECT leftRect, RECT rightRect, LON
         int extHits = 0;
         for (LONG y = std::max<LONG>(0, top - 4); y < top; ++y) {
             int dummy = -1;
-            if (rowMaxGrad(y, dummy) >= 16)
+            if (rowMaxGrad(y, dummy) >= 42)
                 ++extHits;
         }
         for (LONG y = bottom; y < std::min<LONG>(image.height, bottom + 4); ++y) {
             int dummy = -1;
-            if (rowMaxGrad(y, dummy) >= 16)
+            if (rowMaxGrad(y, dummy) >= 42)
                 ++extHits;
         }
         if (extHits >= 2 && curvedHits * 10 >= span * 7 && curvedContinuous * 10 >= span * 6)
@@ -423,6 +448,93 @@ std::pair<LONG, LONG> HorizontalInkSpan(const Image& image, RECT rect, const Lin
     if (minX >= maxX)
         return {rect.left, rect.right};
     return {minX, maxX};
+}
+LONG MaxBlankSpanInGap(const Image& image, LONG startX, LONG endX, LONG top, LONG bottom,
+                       const LineAppearance& a, const LineAppearance& b) {
+    if (endX <= startX)
+        return 0;
+    const LONG x0 = std::max<LONG>(0, startX);
+    const LONG x1 = std::min<LONG>(image.width, endX);
+    const LONG y0 = std::max<LONG>(0, top);
+    const LONG y1 = std::min<LONG>(image.height, bottom);
+    if (x1 <= x0 || y1 <= y0)
+        return endX - startX;
+    LONG maxRun = 0, curRun = 0;
+    for (LONG x = x0; x < x1; ++x) {
+        bool hasInk = false;
+        for (LONG y = y0; y < y1; ++y) {
+            const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+            const int da = a.hasInk ? (std::abs(int(p[2]) - a.bgR) + std::abs(int(p[1]) - a.bgG) +
+                                       std::abs(int(p[0]) - a.bgB))
+                                    : 999;
+            const int db = b.hasInk ? (std::abs(int(p[2]) - b.bgR) + std::abs(int(p[1]) - b.bgG) +
+                                       std::abs(int(p[0]) - b.bgB))
+                                    : 999;
+            if (std::min(da, db) >= 38) {
+                hasInk = true;
+                break;
+            }
+        }
+        if (hasInk) {
+            curRun = 0;
+        } else {
+            ++curRun;
+            maxRun = std::max(maxRun, curRun);
+        }
+    }
+    return maxRun;
+}
+bool SharesEnclosedPillAcrossGap(const Image& image, RECT leftRect, RECT rightRect, const LineAppearance& lApp,
+                                 const LineAppearance& rApp) {
+    if (!lApp.hasInk || !rApp.hasInk)
+        return false;
+    const int bgDiff = std::abs(lApp.bgR - rApp.bgR) + std::abs(lApp.bgG - rApp.bgG) +
+                       std::abs(lApp.bgB - rApp.bgB);
+    if (bgDiff > 12)
+        return false;
+    const LONG x0 = std::max<LONG>(0, leftRect.right);
+    const LONG x1 = std::min<LONG>(image.width, rightRect.left);
+    const LONG y0 = std::max<LONG>(0, std::max(leftRect.top, rightRect.top));
+    const LONG y1 = std::min<LONG>(image.height, std::min(leftRect.bottom, rightRect.bottom));
+    if (x1 - x0 < 4 || y1 <= y0)
+        return false;
+    const LONG aboveY0 = std::max<LONG>(0, std::min(leftRect.top, rightRect.top) - 7);
+    const LONG aboveY1 = std::max<LONG>(0, std::min(leftRect.top, rightRect.top) - 3);
+    const LONG belowY0 = std::min<LONG>(image.height, std::max(leftRect.bottom, rightRect.bottom) + 3);
+    const LONG belowY1 = std::min<LONG>(image.height, std::max(leftRect.bottom, rightRect.bottom) + 7);
+    if (aboveY1 <= aboveY0 || belowY1 <= belowY0)
+        return false;
+    int pillCols = 0, outerDiffCols = 0, total = 0;
+    for (LONG x = x0; x < x1; ++x) {
+        ++total;
+        int matchIn = 0, rowsIn = 0;
+        for (LONG y = y0; y < y1; ++y) {
+            const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+            if (std::abs(int(p[2]) - lApp.bgR) + std::abs(int(p[1]) - lApp.bgG) +
+                    std::abs(int(p[0]) - lApp.bgB) <=
+                16)
+                ++matchIn;
+            ++rowsIn;
+        }
+        if (rowsIn > 0 && matchIn * 10 >= rowsIn * 6)
+            ++pillCols;
+        int aboveDiff = 0, aboveCnt = 0, belowDiff = 0, belowCnt = 0;
+        for (LONG y = aboveY0; y < aboveY1; ++y) {
+            const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+            aboveDiff += std::abs(int(p[2]) - lApp.bgR) + std::abs(int(p[1]) - lApp.bgG) +
+                         std::abs(int(p[0]) - lApp.bgB);
+            ++aboveCnt;
+        }
+        for (LONG y = belowY0; y < belowY1; ++y) {
+            const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+            belowDiff += std::abs(int(p[2]) - lApp.bgR) + std::abs(int(p[1]) - lApp.bgG) +
+                         std::abs(int(p[0]) - lApp.bgB);
+            ++belowCnt;
+        }
+        if (aboveCnt > 0 && belowCnt > 0 && aboveDiff >= aboveCnt * 18 && belowDiff >= belowCnt * 18)
+            ++outerDiffCols;
+    }
+    return total > 0 && pillCols * 10 >= total * 7 && outerDiffCols * 10 >= total * 7;
 }
 bool IsUnreadText(std::string_view text) {
     return text.find_first_not_of(" \t\r\n") == std::string::npos;
@@ -633,6 +745,8 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
         float confidence{1.f};
         bool unread{};
         LineAppearance app{};
+        LineAppearance leftApp{};
+        LineAppearance rightApp{};
         std::pair<LONG, LONG> inkSpan{};
         OrientedBox obb{};
     };
@@ -644,6 +758,8 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
         g.confidence = line.confidence;
         g.unread = IsUnreadText(line.text);
         g.app = MeasureLineAppearance(image, line.rect);
+        g.leftApp = g.app;
+        g.rightApp = g.app;
         g.inkSpan = HorizontalInkSpan(image, line.rect, g.app);
         g.obb = line.obb;
         g.parts.push_back(std::move(line));
@@ -665,7 +781,7 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
             return false;
         const LONG minH = std::min(Height(a), Height(b));
         const LONG maxH = std::max(Height(a), Height(b));
-        if (minH <= 0 || maxH > LONG(std::lround(minH * 1.85f)))
+        if (minH <= 0 || maxH > LONG(std::lround(minH * 2.15f)))
             return false;
         const LONG vOverlap = std::min(a.bottom, b.bottom) - std::max(a.top, b.top);
         const LONG centreA = (a.top + a.bottom) / 2, centreB = (b.top + b.bottom) / 2;
@@ -676,36 +792,103 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
         } else {
             const bool sharedBaseline = std::abs(a.bottom - b.bottom) <= std::max<LONG>(4, LONG(std::lround(maxH * .30f)));
             const bool sharedCapTop = std::abs(a.top - b.top) <= std::max<LONG>(4, LONG(std::lround(maxH * .30f)));
-            const bool sharedCentre = std::abs(centreA - centreB) <= std::max<LONG>(4, LONG(std::lround(maxH * .25f)));
-            if (vOverlap < minH * .72f || (!sharedBaseline && !sharedCapTop && !sharedCentre))
-                return false;
-        }
-        if (!AppearanceMatches(ga.app, gb.app))
-            return false;
-        if (ga.app.hasInk && gb.app.hasInk) {
-            const int bgStep = std::abs(ga.app.bgR - gb.app.bgR) + std::abs(ga.app.bgG - gb.app.bgG) +
-                               std::abs(ga.app.bgB - gb.app.bgB);
-            if (bgStep >= 18)
+            const bool sharedCentre = std::abs(centreA - centreB) <= std::max<LONG>(4, LONG(std::lround(maxH * .28f)));
+            const float reqOverlap = maxH > LONG(std::lround(minH * 1.85f)) ? .80f : .72f;
+            if (vOverlap < minH * reqOverlap || (!sharedBaseline && !sharedCapTop && !sharedCentre))
                 return false;
         }
         const bool aFirst = a.left <= b.left;
         const RECT leftRect = aFirst ? a : b;
         const RECT rightRect = aFirst ? b : a;
+        const auto& leftApp = aFirst ? ga.rightApp : gb.rightApp;
+        const auto& rightApp = aFirst ? gb.leftApp : ga.leftApp;
         const auto leftInk = aFirst ? ga.inkSpan : gb.inkSpan;
         const auto rightInk = aFirst ? gb.inkSpan : ga.inkSpan;
         const LONG gap = rightRect.left - leftRect.right;
         const LONG inkGap = rightInk.first - leftInk.second;
         const LONG refH = tightHeight ? minH : LONG(std::lround((minH + maxH) * .5f));
-        const LONG maxInkGap = std::max<LONG>(8, LONG(std::lround(refH * (tightHeight ? 1.15f : .95f))));
-        const LONG maxBoxGap = std::max<LONG>(4, LONG(std::lround(refH * (tightHeight ? .68f : .72f))));
+        const LONG maxInkGap = std::max<LONG>(8, LONG(std::lround(refH * (tightHeight ? 1.15f : 1.05f))));
+        const LONG maxBoxGap = std::max<LONG>(4, LONG(std::lround(refH * (tightHeight ? .68f : .75f))));
+        auto chromaOf = [](int r, int g, int b) {
+            return std::max({r, g, b}) - std::min({r, g, b});
+        };
+        auto lumOf = [](int r, int g, int b) { return (r * 3 + g * 6 + b) / 10; };
+        const int bgStep = (leftApp.hasInk && rightApp.hasInk)
+                               ? (std::abs(leftApp.bgR - rightApp.bgR) + std::abs(leftApp.bgG - rightApp.bgG) +
+                                  std::abs(leftApp.bgB - rightApp.bgB))
+                               : 0;
+        const int maxChStep = (leftApp.hasInk && rightApp.hasInk)
+                                  ? std::max({std::abs(leftApp.bgR - rightApp.bgR),
+                                              std::abs(leftApp.bgG - rightApp.bgG),
+                                              std::abs(leftApp.bgB - rightApp.bgB)})
+                                  : 0;
+        const int polA = lumOf(leftApp.bgR, leftApp.bgG, leftApp.bgB) - lumOf(leftApp.inkR, leftApp.inkG, leftApp.inkB);
+        const int polB = lumOf(rightApp.bgR, rightApp.bgG, rightApp.bgB) - lumOf(rightApp.inkR, rightApp.inkG, rightApp.inkB);
+        const bool samePolarityNeutral =
+            leftApp.hasInk && rightApp.hasInk && ((polA >= 40 && polB >= 40) || (polA <= -40 && polB <= -40)) &&
+            chromaOf(leftApp.inkR, leftApp.inkG, leftApp.inkB) <= 45 &&
+            chromaOf(rightApp.inkR, rightApp.inkG, rightApp.inkB) <= 45;
+        // Neutral inline code/highlight pills inside running prose only shift background luminance
+        // mildly compared to colored UI badges or dark/light buttons, and keep matching ink polarity.
+        const bool neutralInlineHighlight =
+            samePolarityNeutral && chromaOf(leftApp.bgR, leftApp.bgG, leftApp.bgB) <= 24 &&
+            chromaOf(rightApp.bgR, rightApp.bgG, rightApp.bgB) <= 24 && bgStep <= 45 && maxChStep <= 20;
+        if (!neutralInlineHighlight) {
+            if (!AppearanceMatches(leftApp, rightApp))
+                return false;
+            if (bgStep >= 18)
+                return false;
+        }
         RECT overlap{};
         const bool touching = IntersectRect(&overlap, &a, &b) && Height(overlap) >= .65f * minH &&
                               Width(overlap) < .5f * std::min(Width(a), Width(b)) && inkGap <= maxInkGap;
-        const bool adjacent = gap <= maxBoxGap && gap >= -std::max<LONG>(4, refH / 4) && inkGap <= maxInkGap;
+        bool adjacent = gap <= maxBoxGap && gap >= -std::max<LONG>(4, refH / 4) && inkGap <= maxInkGap;
+        if (!adjacent && !touching && gap > maxBoxGap &&
+            gap <= std::max<LONG>(16, LONG(std::lround(maxH * 1.75f)))) {
+            bool skippedMiddle = false;
+            for (const auto& mid : groups) {
+                if (&mid == &ga || &mid == &gb)
+                    continue;
+                const LONG midV = std::min(mid.rect.bottom, std::max(leftRect.bottom, rightRect.bottom)) -
+                                  std::max(mid.rect.top, std::min(leftRect.top, rightRect.top));
+                if (midV >= minH / 2 && mid.rect.right > leftRect.right && mid.rect.left < rightRect.left) {
+                    skippedMiddle = true;
+                    break;
+                }
+            }
+            if (!skippedMiddle) {
+                const LONG vTop = std::max(leftRect.top, rightRect.top);
+                const LONG vBot = std::min(leftRect.bottom, rightRect.bottom);
+                const LONG blankSpan =
+                    MaxBlankSpanInGap(image, leftInk.second, rightInk.first, vTop, vBot, leftApp, rightApp);
+                if (blankSpan <= maxBoxGap ||
+                    SharesEnclosedPillAcrossGap(image, leftRect, rightRect, leftApp, rightApp))
+                    adjacent = true;
+            }
+        }
         if (!touching && !adjacent)
             return false;
         if (HasVerticalSeparator(image, leftRect, rightRect, leftInk.second, rightInk.first))
             return false;
+        // Do not let an L-shaped tall/short pair's UnionRect swallow an independent sub-line caption
+        // sitting in the empty corner above or below the shorter fragment.
+        RECT joined{};
+        UnionRect(&joined, &a, &b);
+        for (const auto& other : groups) {
+            if (&other == &ga || &other == &gb)
+                continue;
+            RECT inter{};
+            if (!IntersectRect(&inter, &joined, &other.rect))
+                continue;
+            const long long interArea = 1LL * Width(inter) * Height(inter);
+            const long long otherArea = 1LL * Width(other.rect) * Height(other.rect);
+            if (otherArea > 0 && interArea * 10 >= otherArea * 4) {
+                RECT ovA{}, ovB{};
+                const bool touchesOrig = IntersectRect(&ovA, &a, &other.rect) || IntersectRect(&ovB, &b, &other.rect);
+                if (!touchesOrig)
+                    return false;
+            }
+        }
         outGap = std::max<LONG>(0, gap);
         return true;
     };
@@ -726,6 +909,8 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
             break;
         auto& dst = groups[bestI];
         auto& src = groups[bestJ];
+        const bool dstWasLeftmost = dst.rect.left <= src.rect.left;
+        const bool dstWasRightmost = dst.rect.right >= src.rect.right;
         dst.parts.insert(dst.parts.end(), std::make_move_iterator(src.parts.begin()),
                          std::make_move_iterator(src.parts.end()));
         RECT merged{};
@@ -737,6 +922,10 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
                        std::max(dst.inkSpan.second, src.inkSpan.second)};
         if (!dst.app.hasInk && src.app.hasInk)
             dst.app = src.app;
+        if (!dstWasLeftmost && src.leftApp.hasInk)
+            dst.leftApp = src.leftApp;
+        if (!dstWasRightmost && src.rightApp.hasInk)
+            dst.rightApp = src.rightApp;
         groups.erase(groups.begin() + bestJ);
     }
     lines.clear();

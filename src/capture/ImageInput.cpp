@@ -1,5 +1,6 @@
 #include "ImageInput.h"
 #include "Capture.h"
+#include "common/I18n.h"
 #include "common/Platform.h"
 #include <wincodec.h>
 #include <propvarutil.h>
@@ -14,7 +15,7 @@ Image DecodeImage(IWICImagingFactory* factory, IWICBitmapSource* source, UINT lo
     CheckHR(source->GetSize(&width, &height), "image");
     if (!width || !height || width > 100000 || height > 100000 ||
         static_cast<uint64_t>(width) * height > 256 * 1024 * 1024)
-        throw AppError("Input", "图片尺寸无效或超过解码限制。");
+        throw AppError("Input", TrU8("图片尺寸无效或超过解码限制。", "Image dimensions are invalid or exceed decode limits."));
     auto scale = std::min(1.0, static_cast<double>(longest) / std::max(width, height));
     width = std::max(1u, static_cast<UINT>(std::round(width * scale)));
     height = std::max(1u, static_cast<UINT>(std::round(height * scale)));
@@ -50,7 +51,7 @@ TranslationAttachment ImportImage(std::span<const unsigned char> bytes, std::str
                                   std::stop_token stop) {
     CheckStop(stop);
     if (bytes.empty() || bytes.size() > MaxInputImageBytes)
-        throw AppError("Input", "单张图片不得超过 20 MB。");
+        throw AppError("Input", TrU8("单张图片不得超过 20 MB。", "Each image must not exceed 20 MB."));
     ComScope com;
     ComPtr<IWICImagingFactory> factory;
     CheckHR(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)),
@@ -62,7 +63,7 @@ TranslationAttachment ImportImage(std::span<const unsigned char> bytes, std::str
     ComPtr<IWICBitmapDecoder> decoder;
     if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand,
                                                 &decoder)))
-        throw AppError("Input", "无法读取图片。请使用 PNG、JPEG、BMP、GIF 或 TIFF 文件。");
+        throw AppError("Input", TrU8("无法读取图片。请使用 PNG、JPEG、BMP、GIF 或 TIFF 文件。", "Unable to read image. Please use a PNG, JPEG, BMP, GIF, or TIFF file."));
     ComPtr<IWICBitmapFrameDecode> frame;
     CheckHR(decoder->GetFrame(0, &frame), "image");
     auto image = DecodeImage(factory.Get(), frame.Get(), 2200, stop);
@@ -104,18 +105,18 @@ TranslationAttachment ImportImage(std::span<const unsigned char> bytes, std::str
             "image");
     auto thumbnail = DecodeImage(factory.Get(), bitmap.Get(), 256, stop);
     if (encoded.size() > 6 * 1024 * 1024)
-        throw AppError("Input", "图片编码后超过大小限制，请先缩小图片。");
+        throw AppError("Input", TrU8("图片编码后超过大小限制，请先缩小图片。", "Encoded image exceeds the size limit. Please resize the image first."));
     return {std::move(name), Base64(encoded), Base64(EncodeJpeg(thumbnail, 0, stop))};
 }
 TranslationAttachment ImportImageFile(const std::filesystem::path& path, std::stop_token stop) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     auto size = input.tellg();
     if (!input || size <= 0 || size > static_cast<std::streamoff>(MaxInputImageBytes))
-        throw AppError("Input", "无法读取图片，或文件超过 20 MB。");
+        throw AppError("Input", TrU8("无法读取图片，或文件超过 20 MB。", "Unable to read image, or the file exceeds 20 MB."));
     std::vector<unsigned char> bytes(static_cast<size_t>(size));
     input.seekg(0);
     if (!input.read(reinterpret_cast<char*>(bytes.data()), size))
-        throw AppError("Input", "图片文件读取失败。");
+        throw AppError("Input", TrU8("图片文件读取失败。", "Failed to read image file."));
     return ImportImage(bytes, Utf8(path.filename().wstring()), stop);
 }
 } // namespace sat

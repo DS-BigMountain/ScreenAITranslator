@@ -1,7 +1,9 @@
 #include "Overlay.h"
 #include "SpatialLayout.h"
 #include "TextRim.h"
+#include "TextSelection.h"
 #include "capture/Capture.h"
+#include "common/I18n.h"
 #include "common/TextMetrics.h"
 #include <d2d1.h>
 #include <algorithm>
@@ -19,6 +21,44 @@ ComPtr<IDWriteFactory> WriteFactory() {
 D2D1_COLOR_F ColorF(COLORREF c, float a = 1) {
     return D2D1::ColorF(GetRValue(c) / 255.f, GetGValue(c) / 255.f, GetBValue(c) / 255.f, a);
 }
+void DrawSelectionHighlights(ID2D1RenderTarget* rt, const std::vector<HighlightRun>& runs,
+                             bool overlayOnImage) {
+    if (!rt || runs.empty())
+        return;
+    ComPtr<ID2D1SolidColorBrush> fillBrush;
+    if (FAILED(rt->CreateSolidColorBrush(ColorF(overlay_theme::Accent, overlayOnImage ? .34f : .44f),
+                                         &fillBrush)))
+        return;
+    ComPtr<ID2D1SolidColorBrush> edgeBrush;
+    if (overlayOnImage)
+        rt->CreateSolidColorBrush(ColorF(overlay_theme::Accent, .72f), &edgeBrush);
+    for (const auto& run : runs) {
+        const bool rotated = run.obb.valid() && std::abs(run.obb.angleDeg) > 4.f;
+        D2D1_MATRIX_3X2_F prev{};
+        if (rotated) {
+            rt->GetTransform(&prev);
+            rt->SetTransform(D2D1::Matrix3x2F::Rotation(run.obb.angleDeg,
+                                                        D2D1::Point2F(run.obb.centerX, run.obb.centerY)) *
+                             prev);
+        }
+        if (run.hasClip)
+            rt->PushAxisAlignedClip(run.clipRect,
+                                    rotated ? D2D1_ANTIALIAS_MODE_PER_PRIMITIVE : D2D1_ANTIALIAS_MODE_ALIASED);
+        for (const auto& rc : run.rects) {
+            const float radius = std::min(2.f, std::min(rc.right - rc.left, rc.bottom - rc.top) * .25f);
+            const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, radius, radius);
+            rt->FillRoundedRectangle(rr, fillBrush.Get());
+            if (edgeBrush) {
+                rt->DrawLine(D2D1::Point2F(rc.left, rc.bottom - .5f),
+                             D2D1::Point2F(rc.right, rc.bottom - .5f), edgeBrush.Get(), 1.f);
+            }
+        }
+        if (run.hasClip)
+            rt->PopAxisAlignedClip();
+        if (rotated)
+            rt->SetTransform(prev);
+    }
+}
 RECT Clamp(RECT r, RECT screen) {
     int w = std::min(Width(r), Width(screen)), h = std::min(Height(r), Height(screen));
     r.left = std::clamp(r.left, screen.left, screen.right - w);
@@ -33,7 +73,7 @@ std::vector<OverlayBlock> BuildOverlay(const TranslationResult& result, Image ro
     if (result.segments.empty())
         return {};
     if (!Valid(screenRoi))
-        throw AppError("layout", "译文框范围无效，请重新框选");
+        throw AppError("layout", TrU8("译文框范围无效，请重新框选", "Invalid overlay bounds; select again"));
     auto factory = WriteFactory();
     float scale = monitor.dpi / 96.f;
     OverlayBlock block;
@@ -48,7 +88,7 @@ std::vector<OverlayBlock> BuildOverlay(const TranslationResult& result, Image ro
         if (!block.text.empty())
             block.text += L"\n\n";
         if (segment.untranslated)
-            block.text += L"【未完成翻译，保留原文】\n";
+            block.text += Tr(L"【未完成翻译，保留原文】\n", L"[Untranslated; source kept]\n");
         block.text += Wide(segment.untranslated ? segment.original : segment.translated);
     }
     auto bg = AnalyzeBackground(roi, {0, 0, roi.width, roi.height});
@@ -225,12 +265,16 @@ std::vector<OverlayBlock> BuildOverlay(const TranslationResult& result, Image ro
     }
     return {std::move(block)};
 }
+Overlay::WindowData::WindowData() = default;
+Overlay::WindowData::~WindowData() = default;
+Overlay::Overlay() = default;
 Overlay::~Overlay() {
     CloseContinuousBadge();
     Close();
 }
 void Overlay::Close() {
     warning_.clear();
+    copyFeedback_.clear();
     aiPending_ = false;
     aiHighlight_ = false;
     passthrough_ = false;
@@ -245,6 +289,12 @@ void Overlay::Close() {
     noticeActive_ = false;
     noticeText_.clear();
     noticeBackdrop_ = {};
+    copyHover_ = false;
+    copyPressed_ = false;
+    if (copyButton_) {
+        DestroyWindow(copyButton_);
+        copyButton_ = nullptr;
+    }
     if (focusShade_) {
         DestroyWindow(focusShade_);
         focusShade_ = nullptr;
@@ -255,6 +305,8 @@ void Overlay::Close() {
     }
     for (auto& w : windows_) {
         w->drag.reset();
+        if (w->selection)
+            w->selection->Clear();
         if (w->hwnd)
             DestroyWindow(w->hwnd);
     }
@@ -263,6 +315,47 @@ void Overlay::Close() {
 bool Overlay::Dragging() const {
     return std::any_of(windows_.begin(), windows_.end(),
                        [](const auto& window) { return window->drag.has_value(); });
+}
+bool Overlay::HasSelection() const {
+    return !windows_.empty() && windows_.front()->selection && windows_.front()->selection->HasSelection();
+}
+std::wstring Overlay::SelectedText() const {
+    if (windows_.empty() || !windows_.front()->selection)
+        return {};
+    return windows_.front()->selection->SelectedText();
+}
+bool Overlay::CopyButtonVisible() const {
+    return copyButton_ != nullptr && IsWindowVisible(copyButton_) != FALSE;
+}
+HWND Overlay::OverlayWindow() const {
+    return windows_.empty() ? nullptr : windows_.front()->hwnd;
+}
+int Overlay::ActiveMode() const {
+    return windows_.empty() ? -1 : windows_.front()->mode;
+}
+void Overlay::RebuildSelection(WindowData& data) {
+    if (!data.selection)
+        data.selection = std::make_unique<TextSelection>();
+    if (data.progressFrame || noticeActive_ || passthrough_) {
+        data.selection->Clear();
+        HideCopyButton();
+        return;
+    }
+    SelectableDocument doc;
+    if (data.mode == 0) {
+        doc = BuildTranslatedSelectableItems(data.block, data.settings, data.dpi);
+    } else if (data.mode == 3 && data.ai) {
+        doc = BuildTranslatedSelectableItems(*data.ai, data.settings, data.dpi);
+    } else if (data.mode == 1) {
+        const auto& src =
+            (data.lastTranslationMode == 3 && data.ai && data.ai->sourceResult) ? *data.ai : data.block;
+        doc = BuildOriginalSelectableItems(src, data.settings, data.dpi);
+    } else if (data.mode == 2) {
+        doc = BuildReaderSelectableItems(Active(data));
+    }
+    data.selection->SetDocument(std::move(doc));
+    data.selection->SyncScroll(Active(data), data.mode, data.scroll);
+    HideCopyButton();
 }
 std::shared_ptr<const Image> Overlay::SourceImage() const {
     if (windows_.empty())
@@ -312,6 +405,7 @@ void Overlay::MoveDrag(WindowData& data, POINT point) {
     OffsetRect(&view, dx, dy);
     if (firstMove) {
         data.dragPreview = true;
+        HideCopyButton();
         if (toolbar_)
             ShowWindow(toolbar_, SW_HIDE);
         Render(data);
@@ -328,6 +422,7 @@ void Overlay::RestoreContents(WindowData& data) {
     Render(data);
     if (toolbar_)
         ShowWindow(toolbar_, SW_SHOWNOACTIVATE);
+    UpdateCopyButton();
     UpdateShadeHole();
 }
 void Overlay::CancelDrag(WindowData& data) {
@@ -347,6 +442,7 @@ void Overlay::CancelDrag(WindowData& data) {
     if (GetCapture() == data.hwnd)
         ReleaseCapture();
     RestoreContents(data);
+    UpdateCopyButton();
     UpdateShadeHole();
 }
 OverlayBlock& Overlay::Active(WindowData& data) {
@@ -438,9 +534,20 @@ void Overlay::Render(WindowData& window) {
                 drawSource();
                 // Both the recognized result and the one-off vision result paint the override layer; the
                 // original view and the reading panel keep their own drawings.
-                if (window.mode == 0 || window.mode == 3)
-                    DrawPositioned(rt.Get(), block.positioned, block.image.get(), settings.textColor, settings,
-                                   dpi);
+                if (window.mode == 0 || window.mode == 3) {
+                    DrawPositioned(
+                        rt.Get(), block.positioned, block.image.get(), settings.textColor, settings, dpi,
+                        false, [&](ID2D1RenderTarget* target) {
+                            if (window.selection && !noticeActive_)
+                                DrawSelectionHighlights(target, window.selection->ComputeHighlights(false),
+                                                        false);
+                        });
+                    if (window.selection && !noticeActive_)
+                        DrawSelectionHighlights(rt.Get(), window.selection->ComputeHighlights(true), true);
+                } else if (window.mode == 1) {
+                    if (window.selection && !noticeActive_)
+                        DrawSelectionHighlights(rt.Get(), window.selection->ComputeHighlights(true), true);
+                }
                 edge->SetColor(ColorF(overlay_theme::Accent));
                 const float stroke = std::max(1.5f, 1.5f * dpi / 96.f);
                 rt->DrawRectangle(D2D1::RectF(stroke / 2, stroke / 2, float(w) - stroke / 2,
@@ -458,6 +565,8 @@ void Overlay::Render(WindowData& window) {
                 auto area = D2D1::RectF(float(block.viewport.left), float(block.viewport.top),
                                         float(block.viewport.right), float(block.viewport.bottom));
                 rt->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
+                if (window.selection && !noticeActive_)
+                    DrawSelectionHighlights(rt.Get(), window.selection->ComputeHighlights(false), false);
                 const float outline = (window.reading && window.mode == 2) ? 0.f : settings.outlineWidth * scale;
                 if (!block.paragraphs.empty()) {
                     // Reading panel: every paragraph owns its layout so headings centre independently.
@@ -520,8 +629,10 @@ void Overlay::Render(WindowData& window) {
                     title->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     title->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     const wchar_t* caption =
-                        noticeActive_ ? (windows_.size() > 1 ? L"翻译进度" : L"提示")
-                                      : (window.mode == 2 ? L"全文阅读" : L"译文");
+                        noticeActive_ ? (windows_.size() > 1 ? Tr(L"翻译进度", L"Progress")
+                                                             : Tr(L"提示", L"Notice"))
+                                      : (window.mode == 2 ? Tr(L"全文阅读", L"Reader")
+                                                          : Tr(L"译文", L"Translation"));
                     rt->DrawText(caption, static_cast<UINT32>(wcslen(caption)), title.Get(),
                                  D2D1::RectF(10 * scale, 0, float(close.left) - 4 * scale, headerBottom),
                                  muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -546,7 +657,7 @@ void Overlay::Render(WindowData& window) {
         SIZE size{w, h};
         BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
         if (!UpdateLayeredWindow(window.hwnd, nullptr, &position, &size, dc, &origin, 0, &blend, ULW_ALPHA))
-            throw AppError("overlay", "无法显示翻译层");
+            throw AppError("overlay", TrU8("无法显示翻译层", "Failed to display translation overlay"));
     } catch (...) {
         SelectObject(dc, previous);
         DeleteObject(bmp);
@@ -579,18 +690,21 @@ void Overlay::Show(const std::vector<OverlayBlock>& blocks, const Settings& sett
             data->settings = settings;
             data->dpi = dpi;
             data->mode = (b.image || settings.spatialOverlay) ? 0 : 2;
+            data->lastTranslationMode = 0;
             auto ptr = data.get();
             windows_.push_back(std::move(data));
             DWORD exStyle = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             if (passthrough)
                 exStyle |= WS_EX_TRANSPARENT;
-            ptr->hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"翻译结果 · 右上角关闭", WS_POPUP,
-                                        b.screen.left, b.screen.top, Width(b.screen), Height(b.screen),
+            ptr->hwnd = CreateWindowExW(exStyle, wc.lpszClassName,
+                                        Tr(L"翻译结果 · 右上角关闭", L"Translation · Close at top-right"),
+                                        WS_POPUP, b.screen.left, b.screen.top, Width(b.screen), Height(b.screen),
                                         nullptr, nullptr, wc.hInstance, ptr);
             if (!ptr->hwnd)
-                throw AppError("overlay", "无法创建翻译层");
+                throw AppError("overlay", TrU8("无法创建翻译层", "Failed to create translation overlay"));
             if (passthrough)
                 captureExcluded_ = SetWindowDisplayAffinity(ptr->hwnd, 0x00000011) != FALSE;
+            RebuildSelection(*ptr);
             Render(*ptr);
             ShowWindow(ptr->hwnd, SW_SHOWNOACTIVATE);
         }
@@ -656,8 +770,12 @@ void Overlay::Notice(const std::wstring& text, RECT anchor, const Monitor& m,
     noticeText_ = text;
     noticeBackdrop_ = std::move(image);
     noticeMonitor_ = m;
-    if (!windows_.empty())
+    if (!windows_.empty()) {
+        if (windows_.front()->selection)
+            windows_.front()->selection->Clear();
+        HideCopyButton();
         Render(*windows_.front());
+    }
 }
 void Overlay::SetProgressText(const std::wstring& text) {
     if (!noticeActive_ || text == noticeText_)
@@ -699,7 +817,8 @@ void Overlay::Progress(RECT region, const Monitor& monitor, Image frozen,
     toolbarDpi_ = monitor.dpi;
     toolbarSettings_ = settings;
     noticeActive_ = true;
-    noticeText_ = L"正在识别文字 · 可点击「关闭」或按 Esc 取消";
+    noticeText_ = Tr(L"正在识别文字 · 可点击「关闭」或按 Esc 取消",
+                     L"Recognizing text · Click Close or press Esc to cancel");
     hoverAction_ = -1;
     pressedAction_ = -1;
     try {
@@ -722,10 +841,12 @@ void Overlay::Progress(RECT region, const Monitor& monitor, Image frozen,
         windows_.push_back(std::move(data));
         ptr->hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
                                         WS_EX_TRANSPARENT,
-                                    wc.lpszClassName, L"翻译处理中选区", WS_POPUP, region.left, region.top,
-                                    Width(region), Height(region), nullptr, nullptr, wc.hInstance, ptr);
+                                    wc.lpszClassName, Tr(L"翻译处理中选区", L"Translating region"), WS_POPUP,
+                                    region.left, region.top, Width(region), Height(region), nullptr, nullptr,
+                                    wc.hInstance, ptr);
         if (!ptr->hwnd)
-            throw AppError("overlay", "无法创建处理中的选区边框");
+            throw AppError("overlay",
+                           TrU8("无法创建处理中的选区边框", "Failed to create progress frame"));
         if (continuous)
             captureExcluded_ = SetWindowDisplayAffinity(ptr->hwnd, 0x00000011) != FALSE;
         Render(*ptr);
@@ -753,9 +874,23 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     POINT point{};
                     GetCursorPos(&point);
                     ScreenToClient(h, &point);
-                    SetCursor(LoadCursorW(nullptr, data->drag || data->owner->DragBorder(*data, point)
-                                                       ? IDC_SIZEALL
-                                                       : IDC_ARROW));
+                    const auto& active = data->owner->Active(*data);
+                    LPCWSTR cursor = IDC_ARROW;
+                    if (data->drag || data->owner->DragBorder(*data, point)) {
+                        cursor = IDC_SIZEALL;
+                    } else if ((!active.image || data->mode == 2) &&
+                               PtInRect(&active.closeButton, point) != FALSE) {
+                        cursor = IDC_ARROW;
+                    } else if (data->selection && !data->progressFrame && !data->owner->noticeActive_ &&
+                               !data->owner->passthrough_) {
+                        const bool inContent =
+                            (data->mode != 2 && active.image) || PtInRect(&active.viewport, point) != FALSE;
+                        if (data->selection->IsDragging() ||
+                            (inContent &&
+                             data->selection->HitTestDirect({float(point.x), float(point.y)}).has_value()))
+                            cursor = IDC_IBEAM;
+                    }
+                    SetCursor(LoadCursorW(nullptr, cursor));
                     return TRUE;
                 }
                 break;
@@ -764,14 +899,56 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 const auto& active = data->owner->Active(*data);
                 data->pressed =
                     (!active.image || data->mode == 2) && PtInRect(&active.closeButton, point) != FALSE;
-                if (data->pressed)
+                if (data->pressed) {
                     data->owner->Render(*data);
+                    SetCapture(h);
+                    return 0;
+                }
                 if (!data->drag && data->owner->DragBorder(*data, point)) {
                     ClientToScreen(h, &point);
                     data->drag =
                         DragState{point, data->block.screen, active.screen,
                                   data->reading ? std::optional<RECT>(data->reading->screen) : std::nullopt};
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                    SetCapture(h);
+                    return 0;
+                }
+                if (data->selection && !data->progressFrame && !data->owner->noticeActive_ &&
+                    !data->owner->passthrough_) {
+                    const bool inContent =
+                        (data->mode != 2 && active.image) || PtInRect(&active.viewport, point) != FALSE;
+                    const bool shift = (w & MK_SHIFT) != 0 || (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    const bool ctrl = (w & MK_CONTROL) != 0 || (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    data->owner->EnsureKeyboardFocus(h);
+                    data->owner->copyFeedback_.clear();
+                    if (!inContent) {
+                        if (!ctrl && !shift && data->selection->HasSelection()) {
+                            data->selection->Clear();
+                            data->owner->HideCopyButton();
+                            data->owner->Render(*data);
+                            data->owner->PaintToolbar();
+                        }
+                        return 0;
+                    }
+                    const ULONGLONG now = GetTickCount64();
+                    const int maxDx = std::max(4, GetSystemMetrics(SM_CXDOUBLECLK) / 2);
+                    const int maxDy = std::max(4, GetSystemMetrics(SM_CYDOUBLECLK) / 2);
+                    if (data->clickCount > 0 && now - data->lastClickTime <= GetDoubleClickTime() &&
+                        std::abs(point.x - data->lastClickPt.x) <= maxDx &&
+                        std::abs(point.y - data->lastClickPt.y) <= maxDy) {
+                        data->clickCount = (data->clickCount % 3) + 1;
+                    } else {
+                        data->clickCount = 1;
+                    }
+                    data->lastClickTime = now;
+                    data->lastClickPt = point;
+                    data->selection->BeginPointer({float(point.x), float(point.y)}, shift, ctrl,
+                                                  data->clickCount);
+                    data->owner->HideCopyButton();
+                    data->owner->Render(*data);
+                    data->owner->PaintToolbar();
+                    SetCapture(h);
+                    return 0;
                 }
                 SetCapture(h);
                 return 0;
@@ -786,6 +963,29 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     ClientToScreen(h, &point);
                     data->owner->MoveDrag(*data, point);
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                    return 0;
+                }
+                if (data->selection && data->selection->IsPointerDown()) {
+                    if (!(w & MK_LBUTTON)) {
+                        data->selection->CancelDrag();
+                        if (GetCapture() == h)
+                            ReleaseCapture();
+                        data->owner->Render(*data);
+                        data->owner->UpdateCopyButton();
+                        data->owner->PaintToolbar();
+                        return 0;
+                    }
+                    const float threshold =
+                        std::max(2.f, float(std::min(GetSystemMetricsForDpi(SM_CXDRAG, data->dpi),
+                                                     GetSystemMetricsForDpi(SM_CYDRAG, data->dpi))) *
+                                          .75f);
+                    if (data->selection->MovePointer({float(point.x), float(point.y)}, threshold)) {
+                        data->owner->HideCopyButton();
+                        data->owner->Render(*data);
+                        data->owner->PaintToolbar();
+                    }
+                    if (data->selection->IsDragging())
+                        SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
                     return 0;
                 }
                 const auto& active = data->owner->Active(*data);
@@ -823,6 +1023,17 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                         data->owner->RestoreContents(*data);
                     return 0;
                 }
+                if (data->selection && data->selection->IsPointerDown()) {
+                    // Commit EndPointer before ReleaseCapture so synchronous WM_CAPTURECHANGED never
+                    // cancels the finished selection.
+                    data->selection->EndPointer({float(point.x), float(point.y)});
+                    if (GetCapture() == h)
+                        ReleaseCapture();
+                    data->owner->Render(*data);
+                    data->owner->UpdateCopyButton();
+                    data->owner->PaintToolbar();
+                    return 0;
+                }
                 const auto& active = data->owner->Active(*data);
                 const bool wasPressed = data->pressed;
                 bool close = wasPressed && PtInRect(&active.closeButton, point);
@@ -844,6 +1055,15 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     data->owner->CancelDrag(*data);
                     return 0;
                 }
+                if (data->selection && data->selection->IsPointerDown()) {
+                    data->selection->CancelDrag();
+                    if (GetCapture() == h)
+                        ReleaseCapture();
+                    data->owner->Render(*data);
+                    data->owner->UpdateCopyButton();
+                    data->owner->PaintToolbar();
+                    return 0;
+                }
                 SetCapture(h);
                 return 0;
             case WM_RBUTTONUP:
@@ -855,11 +1075,11 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (data->drag)
                     return 0;
                 if (data->owner->Active(*data).image && data->mode != 2) {
-                    if (data->mode == 0) {
+                    if (data->mode == 0 || data->mode == 3) {
                         POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                         ScreenToClient(h, &point);
-                        for (auto it = data->owner->Active(*data).positioned.rbegin(); it != data->owner->Active(*data).positioned.rend();
-                             ++it)
+                        for (auto it = data->owner->Active(*data).positioned.rbegin();
+                             it != data->owner->Active(*data).positioned.rend(); ++it)
                             if (PtInRect(&it->rect, point)) {
                                 if (it->suppressed)
                                     continue;
@@ -869,7 +1089,11 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                     std::clamp(it->scroll - GET_WHEEL_DELTA_WPARAM(w) / float(WHEEL_DELTA) *
                                                                 it->fontSize * 3,
                                                0.f, maximum);
+                                if (data->selection)
+                                    data->selection->SyncScroll(data->owner->Active(*data), data->mode,
+                                                                data->scroll);
                                 data->owner->Render(*data);
+                                data->owner->UpdateCopyButton();
                                 break;
                             }
                     }
@@ -880,7 +1104,10 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 data->scroll = std::clamp(data->scroll - GET_WHEEL_DELTA_WPARAM(w) / float(WHEEL_DELTA) *
                                                              data->owner->Active(*data).fontSize * 3,
                                           0.f, maximum);
+                if (data->selection)
+                    data->selection->SyncScroll(active, data->mode, data->scroll);
                 data->owner->Render(*data);
+                data->owner->UpdateCopyButton();
                 return 0;
             }
             case WM_MOUSEHWHEEL:
@@ -895,14 +1122,18 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case WM_CAPTURECHANGED:
                 data->pressed = false;
                 data->owner->CancelDrag(*data);
+                if (data->selection && data->selection->IsPointerDown()) {
+                    data->selection->CancelDrag();
+                    data->owner->Render(*data);
+                    data->owner->UpdateCopyButton();
+                    data->owner->PaintToolbar();
+                }
                 if (m == WM_CANCELMODE && GetCapture() == h)
                     ReleaseCapture();
                 return 0;
             case WM_KEYDOWN:
-                if (w == VK_ESCAPE && data->drag) {
-                    data->owner->CancelDrag(*data);
+                if (data->owner->HandleKeyDown(w))
                     return 0;
-                }
                 break;
             case WM_NCDESTROY:
                 data->hwnd = nullptr;

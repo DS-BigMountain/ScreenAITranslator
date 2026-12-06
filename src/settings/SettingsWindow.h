@@ -16,6 +16,7 @@ struct SettingsCallbacks {
     std::function<void(const std::string&, const std::string&)> workbenchLanguages;
     std::function<void(bool)> traceChanged;
     std::function<std::wstring(HWND)> exportLogs;
+    std::function<void(const std::string&)> uiLanguageChanged;
 };
 class SettingsWindow {
     friend class TextTranslationUiTest;
@@ -42,6 +43,7 @@ class SettingsWindow {
     void SetHotkeyEditing(bool editing);
     void SelectPage(int page);
     void SelectSettingsTab(int tab);
+    void ApplyUiLanguage();
 
 public:
     SettingsWindow();

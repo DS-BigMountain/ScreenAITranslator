@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ScreenAITranslator VERSION 3.3.0 LANGUAGES CXX RC)
+project(ScreenAITranslator VERSION 3.4.0 LANGUAGES CXX RC)
 set(SAT_APP_NAME "你给我翻译翻译什么叫翻译")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,6 +18,7 @@ add_library(sat_core
  src/app/SourceMatching.cpp
  src/common/Platform.cpp
  src/common/Diagnostics.cpp
+ src/common/I18n.cpp
  src/common/Trace.cpp
  src/capture/Capture.cpp
  src/capture/TextDetection.cpp
@@ -38,7 +39,7 @@ target_link_libraries(sat_core PUBLIC d3d11 dxgi windowscodecs ole32 oleaut32 ru
 add_library(sat_ui
  src/app/TranslationPipeline.cpp
  src/selection/Selection.cpp src/overlay/SpatialLayout.cpp
- src/overlay/Overlay.cpp src/overlay/TextRim.cpp src/overlay/OverlayToolbar.cpp src/settings/SettingsWindow.cpp src/settings/WinUIRuntime.cpp
+ src/overlay/Overlay.cpp src/overlay/TextRim.cpp src/overlay/TextSelection.cpp src/overlay/OverlayToolbar.cpp src/settings/SettingsWindow.cpp src/settings/WinUIRuntime.cpp
  src/settings/TextTranslationPage.cpp)
 target_link_libraries(sat_ui PUBLIC sat_core sat_winui comctl32 d2d1 dwrite dwmapi comdlg32 msimg32 propsys)
 target_compile_definitions(sat_ui PRIVATE SAT_APP_ICON_NAME="${SAT_APP_ICON_NAME}")

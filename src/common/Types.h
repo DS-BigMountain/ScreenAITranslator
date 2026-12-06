@@ -37,6 +37,13 @@ struct Segment {
     int sourceId{};
     bool positionUnavailable{}, untranslated{};
 };
+struct SourceTextSpan {
+    std::string text;
+    RECT rect{};
+    std::vector<RECT> lines;
+    float lineHeight{};
+    OrientedBox obb{};
+};
 struct TranslationResult {
     std::string language;
     std::vector<std::string> detectedLanguages;
@@ -45,6 +52,9 @@ struct TranslationResult {
     // Recognized text rows that no translated passage claimed. The overlay rebuilds their surface so
     // the original text never survives beside its translation.
     std::vector<RECT> uncoveredLines;
+    // Locally recognized source text spans retained for original-view text selection even when a
+    // model omits or merges passages.
+    std::vector<SourceTextSpan> ocrSpans;
     int requestCount{};
     // Includes geometry regions explicitly confirmed as non-text, even without a segment.
     std::vector<int> resolvedSourceIds;
@@ -77,10 +87,12 @@ struct ConnectionProfile {
     std::wstring baseUrl;
     std::string model, encryptedKey, serviceRegion;
     std::string requestParameters{"{}"};
+    std::vector<std::string> models;
 };
 struct Settings {
     bool startup{true}, tray{true};
     bool textCtrlEnter{};
+    std::string uiLanguage{"zh-CN"};
     std::string textTargetLanguage{"zh-Hans"};
     std::string screenTargetLanguage{"zh-Hans"};
     std::string sourceLanguage{"auto"};

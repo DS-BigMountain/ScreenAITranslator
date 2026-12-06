@@ -1,4 +1,5 @@
 #include "capture/Capture.h"
+#include "common/I18n.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wincodec.h>
@@ -16,12 +17,12 @@ using Microsoft::WRL::ComPtr;
 
 size_t ImageBytes(int width, int height) {
     if (width <= 0 || height <= 0 || static_cast<uint64_t>(width) * height > 100000000)
-        throw AppError("image", "截图尺寸无效或过大");
+        throw AppError("image", TrU8("截图尺寸无效或过大", "Capture dimensions are invalid or too large"));
     return static_cast<size_t>(width) * height * 4;
 }
 void ValidateImage(const Image& image) {
     if (image.bgra.size() != ImageBytes(image.width, image.height))
-        throw AppError("image", "截图数据无效");
+        throw AppError("image", TrU8("截图数据无效", "Capture image data is invalid"));
 }
 bool HasDesktopPixels(const Image& image) {
     // A driver can successfully return an uninitialized black duplication surface.
@@ -45,7 +46,7 @@ Monitor DescribeMonitor(HMONITOR handle) {
     MONITORINFOEXW info{};
     info.cbSize = sizeof(info);
     if (!GetMonitorInfoW(handle, &info))
-        throw AppError("capture", "显示器已失效，请重新截图");
+        throw AppError("capture", TrU8("显示器已失效，请重新截图", "The display is no longer valid; please capture again"));
     UINT x = 96, y = 96;
     if (FAILED(GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &x, &y)))
         x = 96;
@@ -98,7 +99,7 @@ std::optional<Image> CopyRectFromScreen(RECT screenRect, std::stop_token stop) {
                  CaptureBackend::GdiFallback};
     HDC screen = GetDC(nullptr);
     if (!screen)
-        throw AppError("capture", "无法访问当前桌面");
+        throw AppError("capture", TrU8("无法访问当前桌面", "Unable to access the current desktop"));
     HDC memory = CreateCompatibleDC(screen);
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -115,7 +116,7 @@ std::optional<Image> CopyRectFromScreen(RECT screenRect, std::stop_token stop) {
         if (bitmap)
             DeleteObject(bitmap);
         ReleaseDC(nullptr, screen);
-        throw AppError("capture", "无法分配截图内存");
+        throw AppError("capture", TrU8("无法分配截图内存", "Unable to allocate memory for screen capture"));
     }
     auto previous = SelectObject(memory, bitmap);
     const BOOL copied = BitBlt(memory, 0, 0, result.width, result.height, screen, screenRect.left,
@@ -137,9 +138,10 @@ std::optional<Image> CopyRectFromScreen(RECT screenRect, std::stop_token stop) {
 Image CopyStaticDesktop(const Monitor& monitor, std::stop_token stop) {
     auto result = CopyRectFromScreen(monitor.rect, stop);
     if (!result)
-        throw AppError("capture", "无法读取当前桌面画面");
+        throw AppError("capture", TrU8("无法读取当前桌面画面", "Unable to read the current desktop image"));
     if (!HasDesktopPixels(*result))
-        throw AppError("capture", "截图为空白，请重试或切换为窗口模式");
+        throw AppError("capture", TrU8("截图为空白，请重试或切换为窗口模式",
+                                       "Captured image is blank; try again or switch to windowed mode"));
     return std::move(*result);
 }
 } // namespace
@@ -149,7 +151,7 @@ std::vector<Monitor> EnumerateMonitors() {
     if (!EnumDisplayMonitors(nullptr, nullptr, MonitorCallback, reinterpret_cast<LPARAM>(&enumeration))) {
         if (enumeration.error)
             std::rethrow_exception(enumeration.error);
-        throw AppError("capture", "无法获取显示器信息");
+        throw AppError("capture", TrU8("无法获取显示器信息", "Unable to enumerate display monitors"));
     }
     return std::move(enumeration.values);
 }
@@ -157,7 +159,7 @@ std::vector<Monitor> EnumerateMonitors() {
 Monitor MonitorAtCursor() {
     POINT point{};
     if (!GetCursorPos(&point))
-        throw AppError("capture", "无法获取鼠标位置");
+        throw AppError("capture", TrU8("无法获取鼠标位置", "Unable to get cursor position"));
     return DescribeMonitor(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST));
 }
 
@@ -165,7 +167,7 @@ FixedRegion NormalizeRegion(const Monitor& monitor, RECT screenRect) {
     if (!Valid(monitor.rect) || !Valid(screenRect) || screenRect.left < monitor.rect.left ||
         screenRect.top < monitor.rect.top || screenRect.right > monitor.rect.right ||
         screenRect.bottom > monitor.rect.bottom)
-        throw AppError("selection", "选区必须完全位于一个显示器内");
+        throw AppError("selection", TrU8("选区必须完全位于一个显示器内", "Selection must fit within a single monitor"));
     const double w = Width(monitor.rect), h = Height(monitor.rect);
     return {monitor.id,
             (screenRect.left - monitor.rect.left) / w,
@@ -224,7 +226,8 @@ Image CaptureMonitor(const Monitor& monitor, std::stop_token stop) {
             CheckHR(output->GetDesc(&description), "capture");
             if (description.AttachedToDesktop && DisplayId(description.DeviceName) == monitor.id) {
                 if (!EqualRect(&description.DesktopCoordinates, &monitor.rect))
-                    throw AppError("capture", "显示器布局已改变，请重新截图");
+                    throw AppError("capture", TrU8("显示器布局已改变，请重新截图",
+                                                   "Display layout changed; please capture again"));
                 selectedAdapter = adapter;
                 CheckHR(output.As(&selectedOutput), "capture");
                 selectedDescription = description;
@@ -233,7 +236,7 @@ Image CaptureMonitor(const Monitor& monitor, std::stop_token stop) {
         }
     }
     if (!selectedOutput)
-        throw AppError("capture", "显示器已失效，请重新截图");
+        throw AppError("capture", TrU8("显示器已失效，请重新截图", "The display is no longer valid; please capture again"));
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     CheckHR(D3D11CreateDevice(selectedAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
@@ -272,7 +275,7 @@ Image CaptureMonitor(const Monitor& monitor, std::stop_token stop) {
     D3D11_TEXTURE2D_DESC description{};
     texture->GetDesc(&description);
     if (description.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
-        throw AppError("capture", "当前桌面图像格式不受支持");
+        throw AppError("capture", TrU8("当前桌面图像格式不受支持", "Current desktop pixel format is unsupported"));
     const int rawWidth = static_cast<int>(description.Width),
               rawHeight = static_cast<int>(description.Height);
     ImageBytes(rawWidth, rawHeight);
@@ -280,7 +283,8 @@ Image CaptureMonitor(const Monitor& monitor, std::stop_token stop) {
                              selectedDescription.Rotation == DXGI_MODE_ROTATION_ROTATE270;
     const int width = quarterTurn ? rawHeight : rawWidth, height = quarterTurn ? rawWidth : rawHeight;
     if (width != Width(monitor.rect) || height != Height(monitor.rect))
-        throw AppError("capture", "显示器分辨率已改变，请重新截图");
+        throw AppError("capture", TrU8("显示器分辨率已改变，请重新截图",
+                                       "Display resolution changed; please capture again"));
     description.Usage = D3D11_USAGE_STAGING;
     description.BindFlags = 0;
     description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -328,7 +332,7 @@ Image CaptureMonitor(const Monitor& monitor, std::stop_token stop) {
 Image CaptureRegionQuick(const Monitor& monitor, RECT screenRect, std::stop_token stop) {
     if (!Valid(screenRect) || screenRect.left < monitor.rect.left || screenRect.top < monitor.rect.top ||
         screenRect.right > monitor.rect.right || screenRect.bottom > monitor.rect.bottom)
-        throw AppError("image", "截图选区越界");
+        throw AppError("image", TrU8("截图选区越界", "Capture selection is out of bounds"));
     if (auto quick = CopyRectFromScreen(screenRect, stop); quick && HasDesktopPixels(*quick))
         return std::move(*quick);
     RECT local = screenRect;
@@ -357,7 +361,7 @@ Image Crop(const Image& image, RECT localRect) {
     ValidateImage(image);
     if (!Valid(localRect) || localRect.left < 0 || localRect.top < 0 || localRect.right > image.width ||
         localRect.bottom > image.height)
-        throw AppError("image", "截图选区越界");
+        throw AppError("image", TrU8("截图选区越界", "Capture selection is out of bounds"));
     Image result{Width(localRect), Height(localRect),
                  std::vector<unsigned char>(ImageBytes(Width(localRect), Height(localRect)))};
     for (int y = 0; y < result.height; ++y)
@@ -420,7 +424,7 @@ std::vector<unsigned char> EncodeJpeg(const Image& image, int quality, std::stop
     WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
     CheckHR(frame->SetPixelFormat(&format), "image");
     if (format != GUID_WICPixelFormat24bppBGR)
-        throw AppError("image", "JPEG 编码格式不受支持");
+        throw AppError("image", TrU8("JPEG 编码格式不受支持", "JPEG encoding format is unsupported"));
     CheckHR(frame->WriteSource(converter.Get(), nullptr), "image");
     CheckStop(stop);
     CheckHR(frame->Commit(), "image");
@@ -428,14 +432,14 @@ std::vector<unsigned char> EncodeJpeg(const Image& image, int quality, std::stop
     STATSTG stat{};
     CheckHR(stream->Stat(&stat, STATFLAG_NONAME), "image");
     if (stat.cbSize.QuadPart > std::numeric_limits<ULONG>::max())
-        throw AppError("image", "编码图片过大");
+        throw AppError("image", TrU8("编码图片过大", "Encoded image is too large"));
     std::vector<unsigned char> result(static_cast<size_t>(stat.cbSize.QuadPart));
     LARGE_INTEGER offset{};
     CheckHR(stream->Seek(offset, STREAM_SEEK_SET, nullptr), "image");
     ULONG read = 0;
     CheckHR(stream->Read(result.data(), static_cast<ULONG>(result.size()), &read), "image");
     if (read != result.size())
-        throw AppError("image", "读取编码图片失败");
+        throw AppError("image", TrU8("读取编码图片失败", "Failed to read encoded image"));
     CheckStop(stop);
     return result;
 }
@@ -465,7 +469,7 @@ std::vector<unsigned char> EncodePng(const Image& image, std::stop_token stop) {
     WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
     CheckHR(frame->SetPixelFormat(&format), "image");
     if (format != GUID_WICPixelFormat32bppBGRA)
-        throw AppError("image", "PNG 编码格式不受支持");
+        throw AppError("image", TrU8("PNG 编码格式不受支持", "PNG encoding format is unsupported"));
     CheckHR(frame->WriteSource(bitmap.Get(), nullptr), "image");
     CheckStop(stop);
     CheckHR(frame->Commit(), "image");
@@ -473,14 +477,14 @@ std::vector<unsigned char> EncodePng(const Image& image, std::stop_token stop) {
     STATSTG stat{};
     CheckHR(stream->Stat(&stat, STATFLAG_NONAME), "image");
     if (stat.cbSize.QuadPart > std::numeric_limits<ULONG>::max())
-        throw AppError("image", "编码图片过大");
+        throw AppError("image", TrU8("编码图片过大", "Encoded image is too large"));
     std::vector<unsigned char> result(static_cast<size_t>(stat.cbSize.QuadPart));
     LARGE_INTEGER offset{};
     CheckHR(stream->Seek(offset, STREAM_SEEK_SET, nullptr), "image");
     ULONG read = 0;
     CheckHR(stream->Read(result.data(), static_cast<ULONG>(result.size()), &read), "image");
     if (read != result.size())
-        throw AppError("image", "读取编码图片失败");
+        throw AppError("image", TrU8("读取编码图片失败", "Failed to read encoded image"));
     CheckStop(stop);
     return result;
 }

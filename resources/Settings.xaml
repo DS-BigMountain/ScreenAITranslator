@@ -76,13 +76,13 @@
       <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}"><Setter Property="Background" Value="{ThemeResource UiAccent}"/><Setter Property="MinHeight" Value="38"/><Setter Property="Padding" Value="16,7"/><Setter Property="FontSize" Value="15"/></Style>
       <DataTemplate x:Key="UserMessageTemplate">
         <StackPanel HorizontalAlignment="Right" Spacing="8">
-          <TextBlock Text="你" Style="{StaticResource Note}" HorizontalAlignment="Right"/>
+          <TextBlock x:Name="MessageSenderLabel" Text="你" Style="{StaticResource Note}" HorizontalAlignment="Right"/>
           <Border x:Name="MessageBubble" Background="{ThemeResource UiUser}" BorderBrush="Transparent" BorderThickness="1" CornerRadius="8" Padding="18,16"><StackPanel x:Name="MessageContent" Spacing="10"/></Border>
         </StackPanel>
       </DataTemplate>
       <DataTemplate x:Key="TranslationMessageTemplate">
         <StackPanel HorizontalAlignment="Left" Spacing="8">
-          <TextBlock Text="译文" Style="{StaticResource Note}"/>
+          <TextBlock x:Name="MessageSenderLabel" Text="译文" Style="{StaticResource Note}"/>
           <Border x:Name="MessageBubble" Background="{ThemeResource UiCard}" BorderBrush="{ThemeResource UiBorder}" BorderThickness="1" CornerRadius="8" Padding="18,16"><StackPanel x:Name="MessageContent" Spacing="10"/></Border>
           <Button x:Name="CopyTranslation" Style="{StaticResource IconButton}" HorizontalAlignment="Left" AutomationProperties.Name="复制译文" ToolTipService.ToolTip="复制译文">
             <Viewbox Width="17" Height="17"><Canvas Width="24" Height="24"><Path Data="M9 9 H20 A2 2 0 0 1 22 11 V22 A2 2 0 0 1 20 24 H9 A2 2 0 0 1 7 22 V11 A2 2 0 0 1 9 9 M16 5 V3 A2 2 0 0 0 14 1 H3 A2 2 0 0 0 1 3 V14 A2 2 0 0 0 3 16 H4" Stroke="{ThemeResource UiSecondary}" StrokeThickness="1.6" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/></Canvas></Viewbox>
@@ -94,7 +94,7 @@
   <Grid x:Name="CaptionBar" Height="46" Visibility="Collapsed" IsHitTestVisible="False" Padding="18,0,150,0" Background="{ThemeResource UiShell}">
     <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
       <Image x:Name="CaptionIcon" Width="18" Height="18"/>
-      <TextBlock Text="你给我翻译翻译什么叫翻译" FontSize="13" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+      <TextBlock x:Name="CaptionTitle" Text="你给我翻译翻译什么叫翻译" FontSize="13" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
     </StackPanel>
   </Grid>
   <SplitView x:Name="MainSplit" Grid.Row="1" DisplayMode="Overlay" PanePlacement="Right" OpenPaneLength="470" IsPaneOpen="False"
@@ -125,7 +125,7 @@
             <Button x:Name="OpenSettingsDrawer" Style="{StaticResource FlatButton}" Foreground="{ThemeResource UiText}" Padding="10,6" AutomationProperties.Name="设置">
               <StackPanel Orientation="Horizontal" Spacing="6">
                 <FontIcon Glyph="&#xE713;" FontSize="14"/>
-                <TextBlock Text="设置" FontSize="14"/>
+                <TextBlock x:Name="OpenSettingsLabel" Text="设置" FontSize="14"/>
               </StackPanel>
             </Button>
           </StackPanel>
@@ -134,7 +134,7 @@
           <Grid ColumnSpacing="12">
             <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-              <TextBlock Text="识别语种" Style="{StaticResource Note}" VerticalAlignment="Center"/>
+              <TextBlock x:Name="SourceLangTitle" Text="识别语种" Style="{StaticResource Note}" VerticalAlignment="Center"/>
               <Button x:Name="SourceLangPicker" MinWidth="138" MinHeight="36" Padding="12,5" HorizontalContentAlignment="Stretch"
                       Background="{ThemeResource UiPage}" BorderBrush="{ThemeResource UiBorder}" BorderThickness="1" CornerRadius="6" AutomationProperties.Name="识别语种">
                 <Grid ColumnSpacing="8">
@@ -152,7 +152,7 @@
                   </Canvas>
                 </Viewbox>
               </Button>
-              <TextBlock Text="目标语言" Style="{StaticResource Note}" VerticalAlignment="Center" Margin="4,0,0,0"/>
+              <TextBlock x:Name="TargetLangTitle" Text="目标语言" Style="{StaticResource Note}" VerticalAlignment="Center" Margin="4,0,0,0"/>
               <Button x:Name="TargetLangPicker" MinWidth="138" MinHeight="36" Padding="12,5" HorizontalContentAlignment="Stretch"
                       Background="{ThemeResource UiPage}" BorderBrush="{ThemeResource UiBorder}" BorderThickness="1" CornerRadius="6" AutomationProperties.Name="目标语言">
                 <Grid ColumnSpacing="8">
@@ -172,8 +172,8 @@
         </Border>
         <Grid Grid.Row="2">
           <StackPanel x:Name="TextEmpty" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="8" MaxWidth="420">
-            <TextBlock Text="输入文字、添加图片，或使用上方框选翻译" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-            <TextBlock Text="已切换至单页工作台；识别语种与目标语言均可在上方自由选择与互换。" Style="{StaticResource Note}" HorizontalAlignment="Center" TextAlignment="Center"/>
+            <TextBlock x:Name="TextEmptyTitle" Text="输入文字、添加图片，或使用上方框选翻译" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center"/>
+            <TextBlock x:Name="TextEmptyHint" Text="已切换至单页工作台；识别语种与目标语言均可在上方自由选择与互换。" Style="{StaticResource Note}" HorizontalAlignment="Center" TextAlignment="Center"/>
           </StackPanel>
           <ScrollViewer x:Name="ConversationScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel x:Name="Conversation" Spacing="24" Padding="0,12,2,12"/>
@@ -202,7 +202,7 @@
                 <Button x:Name="AddImage" Style="{StaticResource FlatButton}" Foreground="{ThemeResource UiText}" FontSize="14">
                   <StackPanel Orientation="Horizontal" Spacing="8">
                     <Viewbox Width="18" Height="18"><Canvas Width="24" Height="24"><Path Data="M21 13 V20 A2 2 0 0 1 19 22 H4 A2 2 0 0 1 2 20 V5 A2 2 0 0 1 4 3 H13 M17 3 H23 M20 0 V6 M2 17 L8 11 L14 17 L17 14 L21 18 M8 7 A1 1 0 1 0 8 9 A1 1 0 1 0 8 7" Stroke="{ThemeResource UiText}" StrokeThickness="1.6" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/></Canvas></Viewbox>
-                    <TextBlock Text="添加图片" FontSize="14"/>
+                    <TextBlock x:Name="AddImageLabel" Text="添加图片" FontSize="14"/>
                   </StackPanel>
                 </Button>
                 <TextBlock x:Name="SendHint" Text="Enter 翻译 · Shift+Enter 换行" FontSize="12" Foreground="{ThemeResource UiSecondary}" VerticalAlignment="Center"/>
@@ -213,7 +213,7 @@
                 <Button x:Name="SendText" Style="{StaticResource PrimaryButton}" MinWidth="92">
                   <StackPanel Orientation="Horizontal" Spacing="8">
                     <Viewbox Width="16" Height="16"><Canvas Width="24" Height="24"><Path Data="M12 21 V3 M5 10 L12 3 L19 10" Stroke="{ThemeResource TextOnAccentFillColorPrimaryBrush}" StrokeThickness="1.8" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/></Canvas></Viewbox>
-                    <TextBlock Text="翻译" FontSize="15" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
+                    <TextBlock x:Name="SendTextLabel" Text="翻译" FontSize="15" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
                   </StackPanel>
                 </Button>
               </StackPanel>
@@ -230,57 +230,67 @@
           <StackPanel Spacing="10">
             <Grid>
               <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-              <TextBlock Text="应用设置" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center"/>
+              <TextBlock x:Name="SettingsDrawerTitle" Text="应用设置" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center"/>
               <Button x:Name="CloseDrawer" Grid.Column="1" Style="{StaticResource IconButton}" ToolTipService.ToolTip="收起设置" AutomationProperties.Name="收起设置">
                 <FontIcon Glyph="&#xE711;" FontSize="13"/>
               </Button>
             </Grid>
-            <SelectorBar x:Name="SettingsTabs">
-              <SelectorBarItem Text="常规与外观" Tag="0"/>
-              <SelectorBarItem Text="模型连接" Tag="1"/>
-            </SelectorBar>
+            <StackPanel x:Name="SettingsTabs" Orientation="Horizontal" Spacing="20">
+              <Button x:Name="SettingsTab0" Style="{StaticResource FlatButton}" Padding="4,6,4,6" MinHeight="36">
+                <StackPanel Spacing="5" HorizontalAlignment="Center">
+                  <TextBlock x:Name="SettingsTab0Label" Text="常规与外观" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource UiText}"/>
+                  <Border x:Name="SettingsTab0Bar" Height="3" Width="18" CornerRadius="1.5" Background="{ThemeResource UiAccent}" HorizontalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="SettingsTab1" Style="{StaticResource FlatButton}" Padding="4,6,4,6" MinHeight="36">
+                <StackPanel Spacing="5" HorizontalAlignment="Center">
+                  <TextBlock x:Name="SettingsTab1Label" Text="模型连接" FontSize="15" Foreground="{ThemeResource UiSecondary}"/>
+                  <Border x:Name="SettingsTab1Bar" Height="3" Width="18" CornerRadius="1.5" Background="{ThemeResource UiAccent}" HorizontalAlignment="Center" Visibility="Collapsed"/>
+                </StackPanel>
+              </Button>
+            </StackPanel>
           </StackPanel>
           <ScrollViewer x:Name="PageScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <Grid Padding="0,2,8,8">
               <StackPanel x:Name="SettingsGeneral" Spacing="16">
                 <Border Style="{StaticResource Card}" Padding="0">
                   <StackPanel>
-                    <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel Spacing="3"><TextBlock Text="登录 Windows 后在后台启动" FontWeight="SemiBold"/><TextBlock Text="启动后保留托盘与快捷键入口。" Style="{StaticResource Note}"/></StackPanel><ToggleSwitch x:Name="Startup" Grid.Column="1" MinWidth="0" VerticalAlignment="Center"/></Grid>
+                    <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock x:Name="StartupTitle" Text="开机自动启动" FontWeight="SemiBold" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/><ToggleSwitch x:Name="Startup" Grid.Column="1" MinWidth="0" VerticalAlignment="Center"/></Grid>
                     <Border Style="{StaticResource Divider}"/>
-                    <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel Spacing="3"><TextBlock Text="显示系统托盘图标" FontWeight="SemiBold"/><TextBlock Text="关闭托盘前，需要设置“打开设置”快捷键。" Style="{StaticResource Note}"/></StackPanel><ToggleSwitch x:Name="Tray" Grid.Column="1" MinWidth="0" VerticalAlignment="Center"/></Grid>
+                    <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock x:Name="TrayTitle" Text="显示系统托盘图标" FontWeight="SemiBold" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/><ToggleSwitch x:Name="Tray" Grid.Column="1" MinWidth="0" VerticalAlignment="Center"/></Grid>
                     <Border Style="{StaticResource Divider}"/>
-                    <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel Spacing="3"><TextBlock Text="使用 Ctrl+Enter 翻译" FontWeight="SemiBold"/><TextBlock Text="关闭时使用 Enter 翻译，Shift+Enter 换行。" Style="{StaticResource Note}"/></StackPanel><ToggleSwitch x:Name="TextCtrlEnter" Grid.Column="1" MinWidth="0" VerticalAlignment="Center"/></Grid>
+                    <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock x:Name="UiLanguageTitle" Text="界面语言" FontWeight="SemiBold" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/><ComboBox x:Name="UiLanguage" Grid.Column="1" Width="168" VerticalAlignment="Center"><ComboBoxItem Content="简体中文" Tag="zh-CN"/><ComboBoxItem Content="English" Tag="en"/></ComboBox></Grid>
                     <Border Style="{StaticResource Divider}"/>
-                    <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel Spacing="3"><TextBlock Text="截图识别语种（OCR 引擎）" FontWeight="SemiBold"/><TextBlock Text="外部截图翻译使用本地 OCR 引擎，仅可选实际支持的语种。" Style="{StaticResource Note}"/></StackPanel><ComboBox x:Name="OcrMode" Grid.Column="1" Width="178" VerticalAlignment="Center"><ComboBoxItem Content="自动识别"/><ComboBoxItem Content="英语"/><ComboBoxItem Content="日语"/><ComboBoxItem Content="韩语"/><ComboBoxItem Content="中文"/><ComboBoxItem Content="欧洲拉丁语系（法/德/西/意/葡/越等）"/><ComboBoxItem Content="俄语 / 西里尔语系"/><ComboBoxItem Content="泰语"/><ComboBoxItem Content="阿拉伯语"/><ComboBoxItem Content="希腊语"/><ComboBoxItem Content="印地语 / 天城文"/></ComboBox></Grid>
+                    <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock x:Name="OcrModeTitle" Text="截图识别语种（OCR 引擎）" FontWeight="SemiBold" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/><ComboBox x:Name="OcrMode" Grid.Column="1" Width="168" VerticalAlignment="Center"><ComboBoxItem Content="自动识别"/><ComboBoxItem Content="英语"/><ComboBoxItem Content="日语"/><ComboBoxItem Content="韩语"/><ComboBoxItem Content="中文"/><ComboBoxItem Content="欧洲拉丁语系（法/德/西/意/葡/越等）"/><ComboBoxItem Content="俄语 / 西里尔语系"/><ComboBoxItem Content="泰语"/><ComboBoxItem Content="阿拉伯语"/><ComboBoxItem Content="希腊语"/><ComboBoxItem Content="印地语 / 天城文"/></ComboBox></Grid>
                   </StackPanel>
                 </Border>
-                <TextBlock Text="开启“记录日志”后最多自动保留最近 30 次记录，点击主界面的“导出日志”可选择位置打包导出。" Style="{StaticResource Note}"/>
+                <TextBlock x:Name="TraceHintText" Text="开启“记录日志”后最多自动保留最近 30 次记录，点击主界面的“导出日志”可选择位置打包导出。" Style="{StaticResource Note}"/>
                 <StackPanel Spacing="10">
-                  <TextBlock Text="快捷键" Style="{StaticResource SectionTitle}"/>
+                  <TextBlock x:Name="HotkeysSectionTitle" Text="快捷键" Style="{StaticResource SectionTitle}"/>
                   <Border Style="{StaticResource Card}" Padding="0">
                     <StackPanel>
-                      <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="框选翻译" VerticalAlignment="Center"/><TextBox x:Name="Hotkey0" Grid.Column="1" Width="156" PlaceholderText="未设置"/></Grid><Border Style="{StaticResource Divider}"/>
-                      <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="连续翻译" VerticalAlignment="Center"/><TextBox x:Name="Hotkey3" Grid.Column="1" Width="156" PlaceholderText="未设置"/></Grid><Border Style="{StaticResource Divider}"/>
-                      <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="翻译上次区域" VerticalAlignment="Center"/><TextBox x:Name="Hotkey1" Grid.Column="1" Width="156" PlaceholderText="未设置"/></Grid><Border Style="{StaticResource Divider}"/>
-                      <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="打开设置" VerticalAlignment="Center"/><TextBox x:Name="Hotkey2" Grid.Column="1" Width="156" PlaceholderText="未设置"/></Grid>
+                      <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock x:Name="Hotkey0Label" Text="框选翻译" VerticalAlignment="Center"/><TextBox x:Name="Hotkey0" Grid.Column="1" Width="156" PlaceholderText="未设置"/></Grid><Border Style="{StaticResource Divider}"/>
+                      <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock x:Name="Hotkey3Label" Text="连续翻译" VerticalAlignment="Center"/><TextBox x:Name="Hotkey3" Grid.Column="1" Width="156" PlaceholderText="未设置"/></Grid><Border Style="{StaticResource Divider}"/>
+                      <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock x:Name="Hotkey1Label" Text="翻译上次区域" VerticalAlignment="Center"/><TextBox x:Name="Hotkey1" Grid.Column="1" Width="156" PlaceholderText="未设置"/></Grid><Border Style="{StaticResource Divider}"/>
+                      <Grid Style="{StaticResource SettingRow}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock x:Name="Hotkey2Label" Text="打开设置" VerticalAlignment="Center"/><TextBox x:Name="Hotkey2" Grid.Column="1" Width="156" PlaceholderText="未设置"/></Grid>
                     </StackPanel>
                   </Border>
-                  <TextBlock Text="选中输入框后按下组合键，退格键清除。编辑期间暂停全部全局快捷键。" Style="{StaticResource Note}"/>
+                  <TextBlock x:Name="HotkeysHintText" Text="选中输入框后按下组合键，退格键清除。编辑期间暂停全部全局快捷键。" Style="{StaticResource Note}"/>
                 </StackPanel>
                 <StackPanel Spacing="10">
-                  <TextBlock Text="译文外观与显示" Style="{StaticResource SectionTitle}"/>
+                  <TextBlock x:Name="AppearanceSectionTitle" Text="译文外观与显示" Style="{StaticResource SectionTitle}"/>
                   <Border Style="{StaticResource Card}" Padding="0">
                     <StackPanel>
                       <Border Padding="16,14" Background="{ThemeResource UiPage}">
                         <StackPanel Spacing="8">
                           <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                            <TextBlock Text="实时效果预览" Style="{StaticResource Note}"/>
+                            <TextBlock x:Name="PreviewTitle" Text="实时效果预览" Style="{StaticResource Note}"/>
                             <TextBlock x:Name="PreviewSummary" Grid.Column="1" Style="{StaticResource Note}"/>
                           </Grid>
                           <Border CornerRadius="6" Padding="14,12" BorderBrush="{ThemeResource UiBorder}" BorderThickness="1" Background="#DCE3EC">
                             <Grid>
-                              <TextBlock Text="原文背景 Original Text Sample 123" FontSize="15" Foreground="#6F7B8B" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                              <TextBlock x:Name="PreviewBgSample" Text="原文背景 Original Text Sample 123" FontSize="15" Foreground="#6F7B8B" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                               <Border x:Name="PreviewCover" CornerRadius="4" Padding="12,8" Background="{ThemeResource UiCard}">
                                 <TextBlock x:Name="FontPreview" Text="译文将覆盖在此处  Aa 123" FontSize="20" TextWrapping="Wrap" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                               </Border>
@@ -292,8 +302,8 @@
                       <Grid Style="{StaticResource SettingRow}">
                         <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                         <StackPanel Spacing="3">
-                          <TextBlock Text="显示字体" FontWeight="SemiBold"/>
-                          <TextBlock Text="设置覆盖译文与阅读面板的字体。" Style="{StaticResource Note}"/>
+                          <TextBlock x:Name="FontTitle" Text="显示字体" FontWeight="SemiBold"/>
+                          <TextBlock x:Name="FontNote" Text="设置覆盖译文与阅读面板的字体。" Style="{StaticResource Note}"/>
                         </StackPanel>
                         <ComboBox x:Name="Font" Grid.Column="1" IsEditable="True" Width="178" VerticalAlignment="Center"/>
                       </Grid>
@@ -302,14 +312,14 @@
                         <Grid Style="{StaticResource SettingRow}">
                           <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                           <StackPanel Spacing="3">
-                            <TextBlock Text="自动匹配原文字号" FontWeight="SemiBold"/>
-                            <TextBlock Text="开启后按画面中原始文字大小自动调整。" Style="{StaticResource Note}"/>
+                            <TextBlock x:Name="AutoFontTitle" Text="自动匹配原文字号" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="AutoFontNote" Text="开启后按画面中原始文字大小自动调整。" Style="{StaticResource Note}"/>
                           </StackPanel>
                           <ToggleSwitch x:Name="AutoFont" Grid.Column="1" MinWidth="0" VerticalAlignment="Center"/>
                         </Grid>
                         <Grid x:Name="FontSizeRow" Padding="16,0,16,14" ColumnSpacing="12" Visibility="Collapsed">
                           <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                          <TextBlock Text="固定字号" Style="{StaticResource Note}" VerticalAlignment="Center"/>
+                          <TextBlock x:Name="FixedFontSizeLabel" Text="固定字号" Style="{StaticResource Note}" VerticalAlignment="Center"/>
                           <Slider x:Name="FontSizeSlider" Grid.Column="1" Minimum="12" Maximum="48" StepFrequency="1" VerticalAlignment="Center"/>
                           <TextBlock x:Name="FontSizeValueText" Grid.Column="2" Text="22 号" Style="{StaticResource Note}" MinWidth="42" TextAlignment="Right" VerticalAlignment="Center"/>
                         </Grid>
@@ -319,13 +329,13 @@
                         <Grid Style="{StaticResource SettingRow}">
                           <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                           <StackPanel Spacing="3">
-                            <TextBlock Text="自动匹配原文颜色" FontWeight="SemiBold"/>
-                            <TextBlock Text="开启后自动识别原文配色并保证清晰对比度。" Style="{StaticResource Note}"/>
+                            <TextBlock x:Name="MatchColorTitle" Text="自动匹配原文颜色" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="MatchColorNote" Text="开启后自动识别原文配色并保证清晰对比度。" Style="{StaticResource Note}"/>
                           </StackPanel>
                           <ToggleSwitch x:Name="MatchTextColor" Grid.Column="1" MinWidth="0" VerticalAlignment="Center"/>
                         </Grid>
                         <StackPanel x:Name="ColorPaletteRow" Padding="16,0,16,14" Spacing="8" Visibility="Collapsed">
-                          <TextBlock Text="选择固定文字颜色" Style="{StaticResource Note}"/>
+                          <TextBlock x:Name="FixedColorLabel" Text="选择固定文字颜色" Style="{StaticResource Note}"/>
                           <Grid x:Name="ColorSwatches" ColumnSpacing="8" RowSpacing="6">
                             <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
                             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -336,25 +346,25 @@
                       <Grid Style="{StaticResource SettingRow}">
                         <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                         <StackPanel Spacing="3">
-                          <TextBlock Text="文字描边" FontWeight="SemiBold"/>
-                          <TextBlock Text="自动对比度轮廓，防止译文与复杂背景混淆。" Style="{StaticResource Note}"/>
+                          <TextBlock x:Name="OutlineTitle" Text="文字描边" FontWeight="SemiBold"/>
+                          <TextBlock x:Name="OutlineNote" Text="自动对比度轮廓，防止译文与复杂背景混淆。" Style="{StaticResource Note}"/>
                         </StackPanel>
                         <ComboBox x:Name="OutlinePreset" Grid.Column="1" Width="156" VerticalAlignment="Center">
-                          <ComboBoxItem Content="无描边"/>
-                          <ComboBoxItem Content="清晰细边（推荐）"/>
-                          <ComboBoxItem Content="醒目粗边"/>
-                          <ComboBoxItem Content="柔和光晕"/>
+                          <ComboBoxItem x:Name="Outline0" Content="无描边"/>
+                          <ComboBoxItem x:Name="Outline1" Content="清晰细边（推荐）"/>
+                          <ComboBoxItem x:Name="Outline2" Content="醒目粗边"/>
+                          <ComboBoxItem x:Name="Outline3" Content="柔和光晕"/>
                         </ComboBox>
                       </Grid>
                       <Border Style="{StaticResource Divider}"/>
                       <StackPanel Padding="16,13" Spacing="6">
                         <Grid>
                           <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                          <TextBlock Text="背景遮盖程度" FontWeight="SemiBold"/>
+                          <TextBlock x:Name="OpacityTitle" Text="背景遮盖程度" FontWeight="SemiBold"/>
                           <TextBlock x:Name="OpacityValueText" Grid.Column="1" Text="85%" FontWeight="SemiBold" Foreground="{ThemeResource UiAccent}"/>
                         </Grid>
                         <Slider x:Name="OpacitySlider" Minimum="10" Maximum="100" StepFrequency="5"/>
-                        <TextBlock Text="数值越高对原图文字的遮盖越严实；100% 为完全不透明。" Style="{StaticResource Note}"/>
+                        <TextBlock x:Name="OpacityNote" Text="数值越高对原图文字的遮盖越严实；100% 为完全不透明。" Style="{StaticResource Note}"/>
                       </StackPanel>
                     </StackPanel>
                   </Border>
@@ -363,8 +373,8 @@
               <StackPanel x:Name="SettingsConnection" Spacing="16" Visibility="Collapsed">
                 <Border Style="{StaticResource Card}">
                   <StackPanel Spacing="14">
-                    <TextBlock Text="模型连接" Style="{StaticResource SectionTitle}"/>
-                    <TextBlock Text="文本翻译与截图翻译共用此连接。" Style="{StaticResource Note}"/>
+                    <TextBlock x:Name="ConnCardTitle" Text="模型连接" Style="{StaticResource SectionTitle}"/>
+                    <TextBlock x:Name="ConnCardNote" Text="文本翻译与截图翻译共用此连接。" Style="{StaticResource Note}"/>
                     <ComboBox x:Name="Provider" Header="服务提供方" HorizontalAlignment="Stretch"/>
                     <ComboBox x:Name="Model" Header="模型" IsEditable="True" HorizontalAlignment="Stretch"/>
                     <TextBox x:Name="BaseUrl" Header="API 地址"/>
@@ -378,18 +388,18 @@
                     <TextBlock x:Name="ApiResult" Text="图片输入需要当前模型支持视觉识别。" Style="{StaticResource Note}"/>
                   </StackPanel>
                 </Border>
-                <Expander Header="高级连接设置" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                <Expander x:Name="AdvancedExpander" Header="高级连接设置" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                   <StackPanel Spacing="14">
                     <NumberBox x:Name="Timeout" Header="请求时限（秒）" Minimum="1" Maximum="300" SpinButtonPlacementMode="Compact"/>
                     <ComboBox x:Name="ProxyMode" Header="网络连接方式" HorizontalAlignment="Stretch">
-                      <ComboBoxItem Content="系统代理"/>
-                      <ComboBoxItem Content="直接连接"/>
-                      <ComboBoxItem Content="自定义 HTTP 代理"/>
+                      <ComboBoxItem x:Name="Proxy0" Content="系统代理"/>
+                      <ComboBoxItem x:Name="Proxy1" Content="直接连接"/>
+                      <ComboBoxItem x:Name="Proxy2" Content="自定义 HTTP 代理"/>
                     </ComboBox>
                     <TextBox x:Name="ProxyAddress" Header="代理地址（主机:端口）"/>
                     <TextBox x:Name="RequestParameters" Header="请求参数（JSON）" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="120" MaxLength="32768" FontFamily="Consolas"/>
                     <Button x:Name="FormatRequestParameters" Content="格式化并校验 JSON"/>
-                    <TextBlock Text="默认关闭思考；参数定义以服务文档为准。密钥由 Windows 用户凭据保护。" Style="{StaticResource Note}"/>
+                    <TextBlock x:Name="AdvancedNote" Text="默认关闭思考；参数定义以服务文档为准。密钥由 Windows 用户凭据保护。" Style="{StaticResource Note}"/>
                   </StackPanel>
                 </Expander>
               </StackPanel>

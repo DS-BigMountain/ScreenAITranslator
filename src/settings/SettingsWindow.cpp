@@ -1,5 +1,6 @@
 #include "SettingsWindow.h"
 #include "common/AppIdentity.h"
+#include "common/I18n.h"
 #include "common/OcrLanguage.h"
 #include "common/Secret.h"
 #include "common/Platform.h"
@@ -15,6 +16,7 @@
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Microsoft.UI.h>
+#include <winrt/Microsoft.UI.Text.h>
 #include <winrt/Microsoft.UI.Content.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 #include <winrt/Microsoft.UI.Xaml.h>
@@ -42,15 +44,16 @@ using namespace xaml::Controls;
 namespace {
 struct ColorSwatchPreset {
     const wchar_t* name;
+    const wchar_t* englishName;
     COLORREF color;
 };
 constexpr ColorSwatchPreset kTextColorPresets[]{
-    {L"纯白", RGB(255, 255, 255)},
-    {L"纯黑", RGB(26, 26, 26)},
-    {L"暖黄", RGB(255, 213, 79)},
-    {L"晴空蓝", RGB(96, 205, 255)},
-    {L"珊瑚红", RGB(255, 107, 107)},
-    {L"翠绿", RGB(105, 219, 124)},
+    {L"纯白", L"White", RGB(255, 255, 255)},
+    {L"纯黑", L"Black", RGB(26, 26, 26)},
+    {L"暖黄", L"Warm Yellow", RGB(255, 213, 79)},
+    {L"晴空蓝", L"Sky Blue", RGB(96, 205, 255)},
+    {L"珊瑚红", L"Coral Red", RGB(255, 107, 107)},
+    {L"翠绿", L"Emerald", RGB(105, 219, 124)},
 };
 int OutlinePresetFromSettings(const Settings& s) {
     if (s.outlineWidth <= 0.05f)
@@ -81,7 +84,7 @@ std::wstring HotkeyLabel(Hotkey key) {
     return label + (name[0] ? std::wstring(name) : std::to_wstring(key.key));
 }
 std::wstring FontLabel(IDWriteFontCollection* fonts, const std::wstring& name) {
-    if (!fonts)
+    if (!fonts || IsEnglishUi())
         return name;
     UINT32 index{};
     BOOL exists{};
@@ -131,6 +134,10 @@ struct SettingsWindow::Impl {
     std::vector<std::pair<std::wstring, std::wstring>> fontNames;
     COLORREF selectedTextColor{RGB(255, 255, 255)};
     std::vector<std::pair<COLORREF, Button>> colorButtons;
+    std::vector<TextBlock> colorLabels;
+    std::function<void()> refreshPreview;
+    std::function<void()> rebuildLanguagePickers;
+    std::function<void()> refreshFontItems;
     template <class T> T Get(const wchar_t* name) const {
         return root.FindName(name).as<T>();
     }
@@ -165,18 +172,18 @@ struct SettingsWindow::Impl {
         return xaml::Media::SolidColorBrush(winrt::Microsoft::UI::Colors::Transparent());
     }
     void UpdateLanguageButtons(const Settings& s) const {
-        std::wstring srcLabel = L"自动识别";
+        std::wstring srcLabel = Tr(L"自动识别", L"Auto-Detect");
         if (!s.sourceLanguage.empty() && s.sourceLanguage != "auto") {
             try {
-                srcLabel = FindTextTarget(s.sourceLanguage).label;
+                srcLabel = TargetLanguageLabel(FindTextTarget(s.sourceLanguage));
             } catch (const AppError&) {
             }
         }
         Get<TextBlock>(L"SourceLangLabel").Text(srcLabel);
         try {
-            Get<TextBlock>(L"TargetLangLabel").Text(FindTextTarget(s.screenTargetLanguage).label);
+            Get<TextBlock>(L"TargetLangLabel").Text(TargetLanguageLabel(FindTextTarget(s.screenTargetLanguage)));
         } catch (const AppError&) {
-            Get<TextBlock>(L"TargetLangLabel").Text(L"简体中文");
+            Get<TextBlock>(L"TargetLangLabel").Text(Tr(L"简体中文", L"Simplified Chinese"));
         }
     }
     std::wstring ReadFont() const {
@@ -200,7 +207,35 @@ struct SettingsWindow::Impl {
         Secret secret{Utf8(std::wstring(Get<PasswordBox>(L"Key").Password()))};
         profile.encryptedKey = ProtectSecret(secret.value);
         profile.requestParameters = Utf8(Text(L"RequestParameters"));
+        if (auto found = profiles.find(activeProvider); found != profiles.end())
+            profile.models = found->second.models;
         return profile;
+    }
+    static void PopulateModels(ComboBox model, const std::vector<std::string>& models,
+                               const std::string& current) {
+        model.SelectedItem(nullptr);
+        model.SelectedIndex(-1);
+        model.Items().Clear();
+        int selected = -1;
+        for (const auto& entry : models) {
+            if (entry.empty())
+                continue;
+            if (entry == current)
+                selected = static_cast<int>(model.Items().Size());
+            model.Items().Append(winrt::box_value(Wide(entry)));
+        }
+        if (selected < 0 && !current.empty()) {
+            selected = static_cast<int>(model.Items().Size());
+            model.Items().Append(winrt::box_value(Wide(current)));
+        }
+        if (selected >= 0) {
+            model.SelectedIndex(selected);
+            model.Text(Wide(current));
+        } else if (model.Items().Size() == 1) {
+            model.SelectedIndex(0);
+        } else {
+            model.Text(Wide(current));
+        }
     }
     double Number(const wchar_t* name) const {
         auto control = Get<NumberBox>(name);
@@ -238,6 +273,7 @@ void SettingsWindow::Show(const Settings& s, const std::string& key, const Persi
         return;
     }
     settings_ = s;
+    SetUiLanguage(settings_.uiLanguage);
     callbacks_ = std::move(cb);
     page_ = std::clamp(state.tab, 0, 2);
     settingsTab_ = std::clamp(state.settingsTab, 0, 3);
@@ -275,8 +311,9 @@ void SettingsWindow::Show(const Settings& s, const std::string& key, const Persi
         }
     }
     hwnd_ =
-        CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, AppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                        x, y, width, height, nullptr, nullptr, wc.hInstance, this);
+        CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, Tr(AppName, L"Screen AI Translator"),
+                        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, width, height, nullptr, nullptr,
+                        wc.hInstance, this);
     if (!hwnd_)
         throw AppError("settings", "无法创建设置窗口");
     try {
@@ -301,15 +338,17 @@ void SettingsWindow::UpdateIcons() {
                                                    GetSystemMetricsForDpi(SM_CXSMICON, dpi),
                                                    GetSystemMetricsForDpi(SM_CYSMICON, dpi), LR_SHARED));
     if (!large || !smallIcon)
-        throw AppError("settings", "应用图标资源缺失。");
+        throw AppError("settings", TrU8("应用图标资源缺失。", "Application icon resource is missing."));
     std::wstring executable(32768, 0);
     auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
     if (!length || length >= executable.size())
-        throw AppError("settings", "无法定位程序路径。");
+        throw AppError("settings", TrU8("无法定位程序路径。", "Unable to locate the executable path."));
     executable.resize(length);
     auto iconPath = std::filesystem::path(executable).parent_path() / Wide(SAT_APP_ICON_NAME);
     if (!std::filesystem::is_regular_file(iconPath))
-        throw AppError("settings", "任务栏图标文件缺失，请完整解压或重新安装程序。");
+        throw AppError("settings",
+                       TrU8("任务栏图标文件缺失，请完整解压或重新安装程序。",
+                            "Taskbar icon file is missing. Please extract the full archive or reinstall the application."));
     ComPtr<IPropertyStore> properties;
     CheckHR(SHGetPropertyStoreForWindow(hwnd_, IID_PPV_ARGS(&properties)), "settings");
     auto property = [&](const PROPERTYKEY& key, const std::wstring& text) {
@@ -357,6 +396,7 @@ void SettingsWindow::UpdateCaptionTheme() {
         reference(dark ? UiColor{255, 54, 54, 54} : UiColor{255, 234, 234, 234}));
 }
 void SettingsWindow::Close() {
+    SetUiLanguage(settings_.uiLanguage);
     textPage_.Detach();
     SetHotkeyEditing(false);
     if (ui_) {
@@ -452,9 +492,9 @@ void SettingsWindow::Build(const std::string& key) {
     };
     toggle(L"Startup", settings_.startup);
     toggle(L"Tray", settings_.tray);
-    toggle(L"TextCtrlEnter", settings_.textCtrlEnter);
+    ui_->Get<ComboBox>(L"UiLanguage").SelectedIndex(settings_.uiLanguage == "en" ? 1 : 0);
     for (const auto& preset : ProviderPresets())
-        ui_->Get<ComboBox>(L"Provider").Items().Append(winrt::box_value(preset.name));
+        ui_->Get<ComboBox>(L"Provider").Items().Append(winrt::box_value(PresetDisplayName(preset)));
     for (size_t i = 0; i < ProviderPresets().size(); ++i) {
         if (settings_.provider == ProviderPresets()[i].id)
             ui_->Get<ComboBox>(L"Provider").SelectedIndex(int(i));
@@ -465,8 +505,12 @@ void SettingsWindow::Build(const std::string& key) {
     toggle(L"TraceEnabled", settings_.traceEnabled);
     ui_->Get<ComboBox>(L"ProxyMode").SelectedIndex(settings_.proxyMode);
     text(L"ProxyAddress", settings_.proxyAddress);
-    ui_->Get<ComboBox>(L"Model").Items().Append(winrt::box_value(Wide(settings_.model)));
-    ui_->Get<ComboBox>(L"Model").SelectedIndex(0);
+    {
+        const auto found = ui_->profiles.find(settings_.provider);
+        const auto savedModels =
+            found != ui_->profiles.end() ? found->second.models : std::vector<std::string>{};
+        SettingsWindow::Impl::PopulateModels(ui_->Get<ComboBox>(L"Model"), savedModels, settings_.model);
+    }
     number(L"Timeout", settings_.timeoutSeconds);
     text(L"RequestParameters", Wide(settings_.requestParameters));
     ui_->Get<ComboBox>(L"OcrMode").SelectedIndex(OcrSelectionFromMode(settings_.ocrMode));
@@ -477,27 +521,35 @@ void SettingsWindow::Build(const std::string& key) {
     if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                       reinterpret_cast<IUnknown**>(fontFactory.GetAddressOf()))))
         fontFactory->GetSystemFontCollection(&fontCollection);
-    int selectedFont = -1;
-    for (auto name : {L"Microsoft YaHei UI", L"Microsoft YaHei", L"SimSun", L"SimHei", L"KaiTi", L"FangSong",
-                      L"Segoe UI", L"Arial", L"Times New Roman", L"Consolas", L"Yu Gothic UI", L"Meiryo"}) {
-        auto label = FontLabel(fontCollection.Get(), name);
-        if (settings_.font == name || settings_.font == label)
+    auto populateFonts = [this, fontCollection] {
+        auto fonts = ui_->Get<ComboBox>(L"Font");
+        const auto currentFamily = ui_->fontNames.empty() ? settings_.font : ui_->ReadFont();
+        fonts.Items().Clear();
+        ui_->fontNames.clear();
+        int selectedFont = -1;
+        for (auto name : {L"Microsoft YaHei UI", L"Microsoft YaHei", L"SimSun", L"SimHei", L"KaiTi", L"FangSong",
+                          L"Segoe UI", L"Arial", L"Times New Roman", L"Consolas", L"Yu Gothic UI", L"Meiryo"}) {
+            auto label = FontLabel(fontCollection.Get(), name);
+            if (currentFamily == name || currentFamily == label)
+                selectedFont = int(fonts.Items().Size());
+            fonts.Items().Append(winrt::box_value(label));
+            ui_->fontNames.emplace_back(label, name);
+        }
+        if (selectedFont < 0) {
             selectedFont = int(fonts.Items().Size());
-        fonts.Items().Append(winrt::box_value(label));
-        ui_->fontNames.emplace_back(label, name);
-    }
-    if (selectedFont < 0) {
-        selectedFont = int(fonts.Items().Size());
-        auto label = FontLabel(fontCollection.Get(), settings_.font);
-        fonts.Items().Append(winrt::box_value(label));
-        ui_->fontNames.emplace_back(label, settings_.font);
-    }
-    fonts.SelectedIndex(selectedFont);
-    fonts.Text(ui_->fontNames[selectedFont].first);
+            auto label = FontLabel(fontCollection.Get(), currentFamily);
+            fonts.Items().Append(winrt::box_value(label));
+            ui_->fontNames.emplace_back(label, currentFamily);
+        }
+        fonts.SelectedIndex(selectedFont);
+        fonts.Text(ui_->fontNames[selectedFont].first);
+    };
+    ui_->refreshFontItems = populateFonts;
+    populateFonts();
     fonts.SelectionChanged([this](auto const& sender, auto const&) {
         auto control = sender.template as<ComboBox>();
         auto index = control.SelectedIndex();
-        if (index >= 0)
+        if (index >= 0 && index < int(ui_->fontNames.size()))
             control.Text(ui_->fontNames.at(index).first);
     });
     toggle(L"MatchTextColor", settings_.matchTextColor);
@@ -540,10 +592,11 @@ void SettingsWindow::Build(const std::string& key) {
         dot.Background(xaml::Media::SolidColorBrush(winrt::Windows::UI::Color{
             255, GetRValue(preset.color), GetGValue(preset.color), GetBValue(preset.color)}));
         TextBlock lbl;
-        lbl.Text(preset.name);
+        lbl.Text(IsEnglishUi() ? preset.englishName : preset.name);
         lbl.FontSize(13);
         inner.Children().Append(dot);
         inner.Children().Append(lbl);
+        ui_->colorLabels.push_back(lbl);
         btn.Content(inner);
         COLORREF col = preset.color;
         btn.Click([this, col, refreshSwatches](auto const&, auto const&) {
@@ -608,11 +661,8 @@ void SettingsWindow::Build(const std::string& key) {
             }
         });
     ui_->root.AddHandler(xaml::UIElement::PointerPressedEvent(), winrt::box_value(leaveEditor), true);
-    ui_->Get<SelectorBar>(L"SettingsTabs").SelectionChanged([this](auto const& sender, auto const&) {
-        auto item = sender.template as<SelectorBar>().SelectedItem();
-        if (item)
-            SelectSettingsTab(std::stoi(std::wstring(winrt::unbox_value<winrt::hstring>(item.Tag()))));
-    });
+    ui_->Get<Button>(L"SettingsTab0").Click([this](auto const&, auto const&) { SelectSettingsTab(0); });
+    ui_->Get<Button>(L"SettingsTab1").Click([this](auto const&, auto const&) { SelectSettingsTab(1); });
     SelectSettingsTab(settingsTab_);
     ui_->Get<HyperlinkButton>(L"TextConnection").Click([this](auto const&, auto const&) {
         SelectSettingsTab(1);
@@ -635,7 +685,8 @@ void SettingsWindow::Build(const std::string& key) {
             if (callbacks_.traceChanged)
                 callbacks_.traceChanged(enabled);
         } catch (...) {
-            Status(L"日志开关未保存，当前选择在本次会话中有效。");
+            Status(Tr(L"日志开关未保存，当前选择在本次会话中有效。",
+                      L"Logging preference was not saved; active for this session only."));
         }
     });
     ui_->Get<Button>(L"ExportLogs").Click([this](auto const&, auto const&) {
@@ -648,7 +699,8 @@ void SettingsWindow::Build(const std::string& key) {
         } catch (const AppError& e) {
             Status(Wide(e.what()));
         } catch (...) {
-            Status(L"导出日志失败，请检查保存路径权限。");
+            Status(Tr(L"导出日志失败，请检查保存路径权限。",
+                      L"Failed to export logs. Check write permissions for the target folder."));
         }
     });
     auto attachLanguagePicker = [this](const wchar_t* buttonName, bool includeAuto) {
@@ -685,13 +737,14 @@ void SettingsWindow::Build(const std::string& key) {
         listStack.Padding({2, 2, 14, 6});
 
         TextBlock title;
-        title.Text(includeAuto ? L"全部语言（识别语种）" : L"全部语言（目标语言）");
+        title.Text(includeAuto ? Tr(L"全部语言（识别语种）", L"All Languages (Source)")
+                               : Tr(L"全部语言（目标语言）", L"All Languages (Target)"));
         title.FontSize(12);
         title.Foreground(ui_->ThemeBrush(L"UiSecondary"));
         title.Margin({4, 0, 0, 2});
         listStack.Children().Append(title);
 
-        auto makeItemContent = [](const wchar_t* labelText) {
+        auto makeItemContent = [](const std::wstring& labelText) {
             TextBlock tb;
             tb.Text(labelText);
             tb.FontSize(14);
@@ -704,7 +757,7 @@ void SettingsWindow::Build(const std::string& key) {
             autoBtn = Button();
             if (itemStyle)
                 autoBtn.Style(itemStyle);
-            autoBtn.Content(makeItemContent(L"自动识别"));
+            autoBtn.Content(makeItemContent(Tr(L"自动识别", L"Auto-Detect")));
             autoBtn.HorizontalAlignment(xaml::HorizontalAlignment::Left);
             autoBtn.MinWidth(148);
             autoBtn.Click([this, flyout](auto const&, auto const&) {
@@ -717,7 +770,8 @@ void SettingsWindow::Build(const std::string& key) {
                         callbacks_.workbenchLanguages(settings_.sourceLanguage,
                                                       settings_.screenTargetLanguage);
                 } catch (...) {
-                    Status(L"语言设置未保存，当前选择在本次会话中有效。");
+                    Status(Tr(L"语言设置未保存，当前选择在本次会话中有效。",
+                              L"Language setting was not saved; active for this session only."));
                 }
             });
             listStack.Children().Append(autoBtn);
@@ -727,11 +781,20 @@ void SettingsWindow::Build(const std::string& key) {
         auto entries = std::make_shared<std::vector<std::pair<std::string, Button>>>();
         for (char ch = 'A'; ch <= 'Z'; ++ch) {
             std::vector<const TargetLanguage*> groupItems;
-            for (const auto& lang : TextTargetLanguages())
-                if (lang.group == ch)
+            for (const auto& lang : TextTargetLanguages()) {
+                const char groupKey = IsEnglishUi()
+                                          ? static_cast<char>(std::toupper(static_cast<unsigned char>(lang.english[0])))
+                                          : lang.group;
+                if (groupKey == ch)
                     groupItems.push_back(&lang);
+            }
             if (groupItems.empty())
                 continue;
+            if (IsEnglishUi()) {
+                std::sort(groupItems.begin(), groupItems.end(), [](const auto* a, const auto* b) {
+                    return std::string_view(a->english) < std::string_view(b->english);
+                });
+            }
             TextBlock hdr;
             hdr.Text(std::wstring(1, wchar_t(ch)));
             hdr.FontSize(12);
@@ -759,7 +822,7 @@ void SettingsWindow::Build(const std::string& key) {
                 Button itemBtn;
                 if (itemStyle)
                     itemBtn.Style(itemStyle);
-                itemBtn.Content(makeItemContent(lang->label));
+                itemBtn.Content(makeItemContent(TargetLanguageLabel(*lang)));
                 std::string langId(lang->id);
                 itemBtn.Click([this, flyout, includeAuto, langId](auto const&, auto const&) {
                     flyout.Hide();
@@ -777,7 +840,8 @@ void SettingsWindow::Build(const std::string& key) {
                             callbacks_.workbenchLanguages(settings_.sourceLanguage,
                                                           settings_.screenTargetLanguage);
                     } catch (...) {
-                        Status(L"语言设置未保存，当前选择在本次会话中有效。");
+                        Status(Tr(L"语言设置未保存，当前选择在本次会话中有效。",
+                                  L"Language setting was not saved; active for this session only."));
                     }
                 });
                 Grid::SetRow(itemBtn, int(k / 3));
@@ -842,8 +906,11 @@ void SettingsWindow::Build(const std::string& key) {
         flyout.Content(rootGrid);
         anchor.Flyout(flyout);
     };
-    attachLanguagePicker(L"SourceLangPicker", true);
-    attachLanguagePicker(L"TargetLangPicker", false);
+    ui_->rebuildLanguagePickers = [attachLanguagePicker] {
+        attachLanguagePicker(L"SourceLangPicker", true);
+        attachLanguagePicker(L"TargetLangPicker", false);
+    };
+    ui_->rebuildLanguagePickers();
     ui_->Get<Button>(L"SwapLanguages").Click([this](auto const&, auto const&) {
         const std::string oldSource = settings_.sourceLanguage.empty() ? "auto" : settings_.sourceLanguage;
         const std::string oldTarget = settings_.screenTargetLanguage;
@@ -860,7 +927,8 @@ void SettingsWindow::Build(const std::string& key) {
             if (callbacks_.workbenchLanguages)
                 callbacks_.workbenchLanguages(settings_.sourceLanguage, settings_.screenTargetLanguage);
         } catch (...) {
-            Status(L"语言设置未保存，当前选择在本次会话中有效。");
+            Status(Tr(L"语言设置未保存，当前选择在本次会话中有效。",
+                      L"Language setting was not saved; active for this session only."));
         }
     });
     auto button = [&](const wchar_t* name, std::function<void()> action) {
@@ -872,9 +940,9 @@ void SettingsWindow::Build(const std::string& key) {
             } catch (const AppError& e) {
                 Status(Wide(e.what()));
             } catch (const winrt::hresult_error&) {
-                Status(L"界面操作未完成。");
+                Status(Tr(L"界面操作未完成。", L"UI action could not be completed."));
             } catch (...) {
-                Status(L"操作未完成，请检查设置。");
+                Status(Tr(L"操作未完成，请检查设置。", L"Operation failed. Please check settings."));
             }
         });
     };
@@ -886,7 +954,8 @@ void SettingsWindow::Build(const std::string& key) {
         auto editor = ui_->Get<TextBox>(L"RequestParameters");
         auto formatted = ParseRequestParameters(Utf8(std::wstring(editor.Text()))).dump(2);
         editor.Text(Wide(formatted));
-        Status(L"JSON 格式有效；字段支持范围以所选服务的官方定义为准。");
+        Status(Tr(L"JSON 格式有效；字段支持范围以所选服务的官方定义为准。",
+                  L"Valid JSON. Supported fields follow the selected service's documentation."));
     });
     for (auto [name, action] : std::initializer_list<std::pair<const wchar_t*, SettingsAction>>{
              {L"Translate", SettingsAction::Translate},
@@ -932,16 +1001,15 @@ void SettingsWindow::Build(const std::string& key) {
                 ui_->Get<TextBox>(L"BaseUrl").Text(next.baseUrl);
                 ui_->Get<TextBox>(L"RequestParameters").Text(Wide(next.requestParameters));
                 {
-                    auto model = ui_->Get<ComboBox>(L"Model");
-                    model.SelectedIndex(-1);
-                    model.Items().Clear();
-                    model.Text(Wide(next.model));
+                    SettingsWindow::Impl::PopulateModels(ui_->Get<ComboBox>(L"Model"), next.models,
+                                                         next.model);
                     ui_->Get<TextBox>(L"ServiceRegion").Text(Wide(next.serviceRegion));
                 }
                 ui_->activeProvider = preset.id;
                 UpdateTranslationMode();
                 ui_->Get<TextBlock>(L"ApiResult")
-                    .Text(L"已切换连接草稿。切回可恢复原配置；点击保存设置后写入磁盘。");
+                    .Text(Tr(L"已切换连接草稿。切回可恢复原配置；点击保存设置后写入磁盘。",
+                             L"Switched connection draft. Switch back to restore, or Save to persist."));
             });
     auto dependent = [this] {
         const bool autoFont = ui_->On(L"AutoFont");
@@ -953,7 +1021,8 @@ void SettingsWindow::Build(const std::string& key) {
             .Visibility(autoFont ? xaml::Visibility::Collapsed : xaml::Visibility::Visible);
         ui_->Get<StackPanel>(L"ColorPaletteRow")
             .Visibility(matchColor ? xaml::Visibility::Collapsed : xaml::Visibility::Visible);
-        ui_->Get<TextBlock>(L"FontSizeValueText").Text(std::to_wstring(fontSize) + L" 号");
+        ui_->Get<TextBlock>(L"FontSizeValueText")
+            .Text(std::to_wstring(fontSize) + Tr(L" 号", L" pt"));
         ui_->Get<TextBlock>(L"OpacityValueText").Text(std::to_wstring(opacityPct) + L"%");
         ui_->Get<TextBox>(L"ProxyAddress")
             .IsEnabled(!apiBusy_ && ui_->Get<ComboBox>(L"ProxyMode").SelectedIndex() == 2);
@@ -968,13 +1037,16 @@ void SettingsWindow::Build(const std::string& key) {
                 GetBValue(ui_->selectedTextColor)}));
         }
         ui_->Get<Border>(L"PreviewCover").Opacity(double(opacityPct) / 100.0);
-        static constexpr const wchar_t* kOutlineLabels[]{L"无描边", L"清晰细边", L"醒目粗边", L"柔和光晕"};
-        std::wstring summary = (autoFont ? L"自动字号" : std::to_wstring(fontSize) + L" 号") +
-                               std::wstring(L" · ") + (matchColor ? L"自动配色" : L"指定颜色") +
-                               L" · " + kOutlineLabels[outlineIdx] + L" · 遮盖 " +
+        const wchar_t* outlineLabels[]{Tr(L"无描边", L"None"), Tr(L"清晰细边", L"Fine"),
+                                       Tr(L"醒目粗边", L"Bold"), Tr(L"柔和光晕", L"Glow")};
+        std::wstring summary = (autoFont ? std::wstring(Tr(L"自动字号", L"Auto size"))
+                                         : std::to_wstring(fontSize) + Tr(L" 号", L" pt")) +
+                               L" · " + (matchColor ? Tr(L"自动配色", L"Auto color") : Tr(L"指定颜色", L"Fixed color")) +
+                               L" · " + outlineLabels[outlineIdx] + Tr(L" · 遮盖 ", L" · Cover ") +
                                std::to_wstring(opacityPct) + L"%";
         ui_->Get<TextBlock>(L"PreviewSummary").Text(summary);
     };
+    ui_->refreshPreview = dependent;
     for (auto name : {L"AutoFont", L"MatchTextColor"})
         ui_->Get<ToggleSwitch>(name).Toggled([dependent](auto const&, auto const&) { dependent(); });
     dependent();
@@ -984,31 +1056,194 @@ void SettingsWindow::Build(const std::string& key) {
     ui_->Get<Slider>(L"OpacitySlider").ValueChanged([dependent](auto const&, auto const&) { dependent(); });
     ui_->Get<ComboBox>(L"OutlinePreset").SelectionChanged([dependent](auto const&, auto const&) { dependent(); });
     ui_->Get<ComboBox>(L"ProxyMode").SelectionChanged([dependent](auto const&, auto const&) { dependent(); });
+    ui_->Get<ComboBox>(L"UiLanguage").SelectionChanged([this](auto const& sender, auto const&) {
+        if (ui_->updating)
+            return;
+        const int idx = sender.template as<ComboBox>().SelectedIndex();
+        SetUiLanguage(idx == 1 ? "en" : "zh-CN");
+        ApplyUiLanguage();
+    });
     UpdateTranslationMode();
-    ui_->updating = false;
     textPage_.Attach(ui_->root, hwnd_, settings_, key, [this](const std::string& language) {
         try {
             if (callbacks_.targetLanguage)
                 callbacks_.targetLanguage(language);
             settings_.textTargetLanguage = language;
         } catch (...) {
-            Status(L"目标语言未保存，当前选择在本次会话中有效。");
+            Status(Tr(L"目标语言未保存，当前选择在本次会话中有效。",
+                      L"Target language was not saved; active for this session only."));
         }
     });
+    ApplyUiLanguage();
+    ui_->updating = false;
 }
 void SettingsWindow::SelectPage(int page) {
     page_ = std::clamp(page, 0, 2);
+}
+void SettingsWindow::ApplyUiLanguage() {
+    if (!ui_ || !ui_->root)
+        return;
+    const bool previousUpdating = ui_->updating;
+    ui_->updating = true;
+    struct Restore {
+        bool& target;
+        bool prev;
+        ~Restore() {
+            target = prev;
+        }
+    } restore{ui_->updating, previousUpdating};
+
+    if (hwnd_)
+        SetWindowTextW(hwnd_, Tr(AppName, L"Screen AI Translator"));
+    ui_->Get<TextBlock>(L"CaptionTitle").Text(Tr(AppName, L"Screen AI Translator"));
+    ui_->Get<Button>(L"Translate").Content(winrt::box_value(Tr(L"框选翻译", L"Region")));
+    ui_->Get<Button>(L"ContinuousTranslate").Content(winrt::box_value(Tr(L"连续翻译", L"Continuous")));
+    ui_->Get<Button>(L"TranslateFixed").Content(winrt::box_value(Tr(L"上次区域", L"Last Region")));
+    ui_->Get<Button>(L"ClearConversation").Content(winrt::box_value(Tr(L"清空会话", L"Clear")));
+    ui_->Get<TextBlock>(L"OpenSettingsLabel").Text(Tr(L"设置", L"Settings"));
+    xaml::Automation::AutomationProperties::SetName(ui_->Get<Button>(L"OpenSettingsDrawer"),
+                                                    Tr(L"设置", L"Settings"));
+
+    ui_->Get<TextBlock>(L"SourceLangTitle").Text(Tr(L"识别语种", L"Source"));
+    ui_->Get<TextBlock>(L"TargetLangTitle").Text(Tr(L"目标语言", L"Target"));
+    ToolTipService::SetToolTip(ui_->Get<Button>(L"SwapLanguages"),
+                               winrt::box_value(Tr(L"互换识别语种与目标语言", L"Swap source and target")));
+    auto trace = ui_->Get<ToggleSwitch>(L"TraceEnabled");
+    trace.OnContent(winrt::box_value(Tr(L"记录日志", L"Record Logs")));
+    trace.OffContent(winrt::box_value(Tr(L"不记录日志", L"Logs Off")));
+    auto exportBtn = ui_->Get<Button>(L"ExportLogs");
+    exportBtn.Content(winrt::box_value(Tr(L"导出日志", L"Export Logs")));
+    ToolTipService::SetToolTip(
+        exportBtn, winrt::box_value(Tr(L"选择保存位置并导出最近 30 次翻译日志",
+                                       L"Choose a folder to export up to 30 recent translation logs")));
+
+    ui_->Get<TextBlock>(L"TextEmptyTitle")
+        .Text(Tr(L"输入文字、添加图片，或使用上方框选翻译",
+                 L"Enter text, add images, or capture a screen region above"));
+    ui_->Get<TextBlock>(L"TextEmptyHint")
+        .Text(Tr(L"已切换至单页工作台；识别语种与目标语言均可在上方自由选择与互换。",
+                 L"Single-page workbench: choose or swap source and target languages above."));
+    ui_->Get<TextBlock>(L"AddImageLabel").Text(Tr(L"添加图片", L"Add Image"));
+    ui_->Get<TextBlock>(L"SendTextLabel").Text(Tr(L"翻译", L"Translate"));
+    ui_->Get<Button>(L"RetryText").Content(winrt::box_value(Tr(L"重试", L"Retry")));
+    ui_->Get<Button>(L"StopText").Content(winrt::box_value(Tr(L"停止", L"Stop")));
+
+    ui_->Get<TextBlock>(L"SettingsDrawerTitle").Text(Tr(L"应用设置", L"Settings"));
+    ToolTipService::SetToolTip(ui_->Get<Button>(L"CloseDrawer"),
+                               winrt::box_value(Tr(L"收起设置", L"Collapse settings")));
+    ui_->Get<TextBlock>(L"SettingsTab0Label").Text(Tr(L"常规与外观", L"General"));
+    ui_->Get<TextBlock>(L"SettingsTab1Label").Text(Tr(L"模型连接", L"Connection"));
+
+    ui_->Get<TextBlock>(L"StartupTitle").Text(Tr(L"开机自动启动", L"Launch on startup"));
+    ui_->Get<TextBlock>(L"TrayTitle").Text(Tr(L"显示系统托盘图标", L"Show system tray icon"));
+    ui_->Get<TextBlock>(L"UiLanguageTitle").Text(Tr(L"界面语言", L"Interface Language"));
+    ui_->Get<TextBlock>(L"OcrModeTitle").Text(Tr(L"截图识别语种（OCR 引擎）", L"Capture OCR Language"));
+    {
+        auto ocr = ui_->Get<ComboBox>(L"OcrMode");
+        const int idx = std::max(0, ocr.SelectedIndex());
+        ocr.Items().Clear();
+        for (int mode : kOcrSelectionModes)
+            ocr.Items().Append(winrt::box_value(OcrLanguageMenuLabel(mode)));
+        ocr.SelectedIndex(idx);
+    }
+    ui_->Get<TextBlock>(L"TraceHintText")
+        .Text(Tr(L"开启“记录日志”后最多自动保留最近 30 次记录，点击主界面的“导出日志”可选择位置打包导出。",
+                 L"When enabled, up to 30 recent traces are kept and can be exported from the top bar."));
+    ui_->Get<TextBlock>(L"HotkeysSectionTitle").Text(Tr(L"快捷键", L"Hotkeys"));
+    ui_->Get<TextBlock>(L"Hotkey0Label").Text(Tr(L"框选翻译", L"Region Translate"));
+    ui_->Get<TextBlock>(L"Hotkey3Label").Text(Tr(L"连续翻译", L"Continuous"));
+    ui_->Get<TextBlock>(L"Hotkey1Label").Text(Tr(L"翻译上次区域", L"Last Region"));
+    ui_->Get<TextBlock>(L"Hotkey2Label").Text(Tr(L"打开设置", L"Open Settings"));
+    for (auto hk : {L"Hotkey0", L"Hotkey1", L"Hotkey2", L"Hotkey3"})
+        ui_->Get<TextBox>(hk).PlaceholderText(Tr(L"未设置", L"Not set"));
+    ui_->Get<TextBlock>(L"HotkeysHintText")
+        .Text(Tr(L"选中输入框后按下组合键，退格键清除。编辑期间暂停全部全局快捷键。",
+                 L"Focus a field and press a key combo; Backspace clears. Global hotkeys pause while editing."));
+
+    ui_->Get<TextBlock>(L"AppearanceSectionTitle").Text(Tr(L"译文外观与显示", L"Overlay Appearance"));
+    ui_->Get<TextBlock>(L"PreviewTitle").Text(Tr(L"实时效果预览", L"Live Preview"));
+    ui_->Get<TextBlock>(L"PreviewBgSample").Text(Tr(L"原文背景 Original Text Sample 123", L"Source Background Sample 123"));
+    ui_->Get<TextBlock>(L"FontPreview").Text(Tr(L"译文将覆盖在此处  Aa 123", L"Translated overlay text  Aa 123"));
+    ui_->Get<TextBlock>(L"FontTitle").Text(Tr(L"显示字体", L"Display Font"));
+    ui_->Get<TextBlock>(L"FontNote").Text(Tr(L"设置覆盖译文与阅读面板的字体。", L"Font used for overlay blocks and reader view."));
+    if (ui_->refreshFontItems)
+        ui_->refreshFontItems();
+    ui_->Get<TextBlock>(L"AutoFontTitle").Text(Tr(L"自动匹配原文字号", L"Auto-match source font size"));
+    ui_->Get<TextBlock>(L"AutoFontNote").Text(Tr(L"开启后按画面中原始文字大小自动调整。", L"Automatically scales to the detected source text height."));
+    ui_->Get<TextBlock>(L"FixedFontSizeLabel").Text(Tr(L"固定字号", L"Fixed Size"));
+    ui_->Get<TextBlock>(L"MatchColorTitle").Text(Tr(L"自动匹配原文颜色", L"Auto-match source color"));
+    ui_->Get<TextBlock>(L"MatchColorNote").Text(Tr(L"开启后自动识别原文配色并保证清晰对比度。", L"Samples source text colors with contrast protection."));
+    ui_->Get<TextBlock>(L"FixedColorLabel").Text(Tr(L"选择固定文字颜色", L"Fixed Text Color"));
+    for (size_t k = 0; k < ui_->colorLabels.size() && k < std::size(kTextColorPresets); ++k)
+        ui_->colorLabels[k].Text(IsEnglishUi() ? kTextColorPresets[k].englishName : kTextColorPresets[k].name);
+    ui_->Get<TextBlock>(L"OutlineTitle").Text(Tr(L"文字描边", L"Text Outline"));
+    ui_->Get<TextBlock>(L"OutlineNote").Text(Tr(L"自动对比度轮廓，防止译文与复杂背景混淆。", L"Contrast outline for readability over busy backgrounds."));
+    ui_->Get<ComboBoxItem>(L"Outline0").Content(winrt::box_value(Tr(L"无描边", L"None")));
+    ui_->Get<ComboBoxItem>(L"Outline1").Content(winrt::box_value(Tr(L"清晰细边（推荐）", L"Fine (Recommended)")));
+    ui_->Get<ComboBoxItem>(L"Outline2").Content(winrt::box_value(Tr(L"醒目粗边", L"Bold")));
+    ui_->Get<ComboBoxItem>(L"Outline3").Content(winrt::box_value(Tr(L"柔和光晕", L"Soft Glow")));
+    ui_->Get<TextBlock>(L"OpacityTitle").Text(Tr(L"背景遮盖程度", L"Backdrop Opacity"));
+    ui_->Get<TextBlock>(L"OpacityNote").Text(Tr(L"数值越高对原图文字的遮盖越严实；100% 为完全不透明。", L"Higher values cover source text more solidly; 100% is opaque."));
+
+    ui_->Get<TextBlock>(L"ConnCardTitle").Text(Tr(L"模型连接", L"Model Connection"));
+    ui_->Get<TextBlock>(L"ConnCardNote").Text(Tr(L"文本翻译与截图翻译共用此连接。", L"Shared across text and screen translation."));
+    {
+        auto prov = ui_->Get<ComboBox>(L"Provider");
+        const int idx = std::max(0, prov.SelectedIndex());
+        prov.Items().Clear();
+        for (const auto& preset : ProviderPresets())
+            prov.Items().Append(winrt::box_value(PresetDisplayName(preset)));
+        prov.SelectedIndex(idx);
+        prov.Header(winrt::box_value(Tr(L"服务提供方", L"Provider")));
+    }
+    ui_->Get<ComboBox>(L"Model").Header(winrt::box_value(Tr(L"模型", L"Model")));
+    ui_->Get<TextBox>(L"BaseUrl").Header(winrt::box_value(Tr(L"API 地址", L"API Base URL")));
+    ui_->Get<PasswordBox>(L"Key").Header(winrt::box_value(Tr(L"API 密钥", L"API Key")));
+    ui_->Get<TextBox>(L"ServiceRegion").Header(winrt::box_value(Tr(L"Azure 服务区域（可选）", L"Azure Service Region (Optional)")));
+    ui_->Get<Button>(L"FetchModels").Content(winrt::box_value(Tr(L"获取模型列表", L"Fetch Models")));
+    ui_->Get<Button>(L"TestApi").Content(winrt::box_value(Tr(L"测试 API", L"Test API")));
+    ui_->Get<TextBlock>(L"ApiResult").Text(Tr(L"图片输入需要当前模型支持视觉识别。", L"Image input requires a vision-capable model."));
+    ui_->Get<Expander>(L"AdvancedExpander").Header(winrt::box_value(Tr(L"高级连接设置", L"Advanced Connection Settings")));
+    ui_->Get<NumberBox>(L"Timeout").Header(winrt::box_value(Tr(L"请求时限（秒）", L"Timeout (seconds)")));
+    ui_->Get<ComboBox>(L"ProxyMode").Header(winrt::box_value(Tr(L"网络连接方式", L"Network Proxy")));
+    ui_->Get<ComboBoxItem>(L"Proxy0").Content(winrt::box_value(Tr(L"系统代理", L"System Proxy")));
+    ui_->Get<ComboBoxItem>(L"Proxy1").Content(winrt::box_value(Tr(L"直接连接", L"Direct")));
+    ui_->Get<ComboBoxItem>(L"Proxy2").Content(winrt::box_value(Tr(L"自定义 HTTP 代理", L"Custom HTTP Proxy")));
+    ui_->Get<TextBox>(L"ProxyAddress").Header(winrt::box_value(Tr(L"代理地址（主机:端口）", L"Proxy Address (host:port)")));
+    ui_->Get<TextBox>(L"RequestParameters").Header(winrt::box_value(Tr(L"请求参数（JSON）", L"Request Parameters (JSON)")));
+    ui_->Get<Button>(L"FormatRequestParameters").Content(winrt::box_value(Tr(L"格式化并校验 JSON", L"Format & Validate JSON")));
+    ui_->Get<TextBlock>(L"AdvancedNote")
+        .Text(Tr(L"默认关闭思考；参数定义以服务文档为准。密钥由 Windows 用户凭据保护。",
+                 L"Thinking is off by default. Keys are protected by Windows user credentials."));
+
+    ui_->Get<TextBlock>(L"Status").Text(Tr(L"修改设置后保存生效。", L"Save changes to take effect."));
+    ui_->Get<Button>(L"Apply").Content(winrt::box_value(Tr(L"保存设置", L"Save")));
+    ui_->Get<Button>(L"Close").Content(winrt::box_value(Tr(L"关闭", L"Close")));
+
+    ui_->UpdateLanguageButtons(settings_);
+    if (ui_->rebuildLanguagePickers)
+        ui_->rebuildLanguagePickers();
+    if (ui_->refreshPreview)
+        ui_->refreshPreview();
+    textPage_.ApplyUiLanguage();
 }
 void SettingsWindow::SelectSettingsTab(int tab) {
     const bool changed = settingsTab_ != tab;
     settingsTab_ = std::clamp(tab, 0, 1);
     const wchar_t* names[]{L"SettingsGeneral", L"SettingsConnection"};
-    for (int i = 0; i < 2; ++i)
-        ui_->Get<StackPanel>(names[i]).Visibility(i == settingsTab_ ? xaml::Visibility::Visible
-                                                                    : xaml::Visibility::Collapsed);
-    auto tabs = ui_->Get<SelectorBar>(L"SettingsTabs");
-    if (tabs.SelectedItem() != tabs.Items().GetAt(settingsTab_))
-        tabs.SelectedItem(tabs.Items().GetAt(settingsTab_));
+    const wchar_t* labels[]{L"SettingsTab0Label", L"SettingsTab1Label"};
+    const wchar_t* bars[]{L"SettingsTab0Bar", L"SettingsTab1Bar"};
+    for (int i = 0; i < 2; ++i) {
+        const bool active = i == settingsTab_;
+        ui_->Get<StackPanel>(names[i]).Visibility(active ? xaml::Visibility::Visible
+                                                         : xaml::Visibility::Collapsed);
+        ui_->Get<Border>(bars[i]).Visibility(active ? xaml::Visibility::Visible
+                                                    : xaml::Visibility::Collapsed);
+        auto label = ui_->Get<TextBlock>(labels[i]);
+        label.Foreground(ui_->ThemeBrush(active ? L"UiText" : L"UiSecondary"));
+        label.FontWeight(active ? winrt::Microsoft::UI::Text::FontWeights::SemiBold()
+                                : winrt::Microsoft::UI::Text::FontWeights::Normal());
+    }
     SetHotkeyEditing(GetActiveWindow() == hwnd_ && ui_->FocusedHotkey());
     if (changed)
         ui_->Get<ScrollViewer>(L"PageScroll")
@@ -1059,12 +1294,13 @@ void SettingsWindow::ApiBusy(bool busy) {
 void SettingsWindow::InvalidateModels() {
     if (!ui_ || ui_->updating || apiBusy_)
         return;
+    ui_->profiles[ui_->activeProvider].models.clear();
     auto model = ui_->Get<ComboBox>(L"Model");
-    model.SelectedItem(nullptr);
-    model.SelectedIndex(-1);
-    model.Items().Clear();
-    model.Text(L"");
-    ui_->Get<TextBlock>(L"ApiResult").Text(L"连接配置已改变，请输入模型名称或重新获取列表。");
+    const auto current = Utf8(std::wstring(model.Text()));
+    SettingsWindow::Impl::PopulateModels(model, {}, current);
+    ui_->Get<TextBlock>(L"ApiResult")
+        .Text(Tr(L"连接配置已改变，请输入模型名称或重新获取列表。",
+                 L"Connection changed. Enter a model name or fetch the model list again."));
 }
 Settings SettingsWindow::ReadApi(bool requireModel) const {
     auto value = settings_;
@@ -1086,7 +1322,7 @@ Settings SettingsWindow::ReadApi(bool requireModel) const {
     if (value.provider == "deepl" || value.provider == "azure-translator")
         name = L"translate";
     if (name.empty() && requireModel)
-        throw AppError("settings", "请选择或输入模型名称。");
+        throw AppError("settings", TrU8("请选择或输入模型名称。", "Please select or enter a model name."));
     value.model = name.empty() ? "model-list" : Utf8(name);
     value.connectionProfiles = ui_->profiles;
     value.connectionProfiles[value.provider] = ui_->ReadConnection();
@@ -1100,13 +1336,15 @@ void SettingsWindow::StartApi(bool fetch) {
     auto value = ReadApi(!fetch);
     Secret secret{Utf8(std::wstring(ui_->Get<PasswordBox>(L"Key").Password()))};
     if (secret.value.empty())
-        throw AppError("settings", "请先填写 API 密钥。");
+        throw AppError("settings", TrU8("请先填写 API 密钥。", "Please enter your API key first."));
     ApiBusy(true);
-    ui_->Get<TextBlock>(L"ApiResult").Text(fetch ? L"正在获取模型列表…" : L"正在进行连接和翻译自检…");
+    ui_->Get<TextBlock>(L"ApiResult")
+        .Text(fetch ? Tr(L"正在获取模型列表…", L"Fetching model list...")
+                    : Tr(L"正在进行连接和翻译自检…", L"Testing connection and translation..."));
     try {
         callbacks_.api(fetch, value, secret.value);
     } catch (...) {
-        ApiFinished({}, L"请求未完成，请检查连接配置。", false);
+        ApiFinished({}, Tr(L"请求未完成，请检查连接配置。", L"Request failed. Check connection settings."), false);
         throw;
     }
 }
@@ -1115,23 +1353,12 @@ void SettingsWindow::ApiFinished(const std::vector<std::string>& models, const s
     if (!ui_)
         return;
     ApiBusy(false);
-    if (fetched) {
+    if (fetched && !models.empty()) {
+        ui_->profiles[ui_->activeProvider].models = models;
+        settings_.connectionProfiles[ui_->activeProvider].models = models;
         auto model = ui_->Get<ComboBox>(L"Model");
-        auto previous = model.Text();
-        model.Items().Clear();
-        int selected = -1;
-        for (size_t i = 0; i < models.size(); ++i) {
-            auto name = Wide(models[i]);
-            model.Items().Append(winrt::box_value(name));
-            if (name == previous)
-                selected = static_cast<int>(i);
-        }
-        if (selected >= 0)
-            model.SelectedIndex(selected);
-        else if (models.size() == 1)
-            model.SelectedIndex(0);
-        else
-            model.Text(previous);
+        const auto previous = Utf8(std::wstring(model.Text()));
+        SettingsWindow::Impl::PopulateModels(model, models, previous);
     }
     ui_->Get<TextBlock>(L"ApiResult").Text(message);
 }
@@ -1142,7 +1369,8 @@ void SettingsWindow::Save() {
         auto next = ReadApi(true);
         next.startup = ui_->On(L"Startup");
         next.tray = ui_->On(L"Tray");
-        next.textCtrlEnter = ui_->On(L"TextCtrlEnter");
+        next.textCtrlEnter = false;
+        next.uiLanguage = ui_->Get<ComboBox>(L"UiLanguage").SelectedIndex() == 1 ? "en" : "zh-CN";
         std::copy(std::begin(ui_->hotkeys), std::end(ui_->hotkeys), std::begin(next.hotkeys));
         next.ocrMode = OcrModeFromSelection(ui_->Get<ComboBox>(L"OcrMode").SelectedIndex());
         // Replacement in place is the only display mode now, so the stored value keeps it enabled.
@@ -1177,19 +1405,26 @@ void SettingsWindow::Save() {
         next.backgroundOpacity = static_cast<float>(
             std::clamp(std::round(ui_->Get<Slider>(L"OpacitySlider").Value()) / 100.0, 0.1, 1.0));
         ValidateSettings(next);
+        SetUiLanguage(next.uiLanguage);
         Secret secret{Utf8(std::wstring(ui_->Get<PasswordBox>(L"Key").Password()))};
-        auto error = callbacks_.apply ? callbacks_.apply(next, secret.value) : L"保存服务不可用。";
+        auto error = callbacks_.apply
+                         ? callbacks_.apply(next, secret.value)
+                         : std::wstring(Tr(L"保存服务不可用。", L"Save handler unavailable."));
         if (!error.empty()) {
             Status(error);
             return;
         }
         settings_ = next;
+        ApplyUiLanguage();
+        if (callbacks_.uiLanguageChanged)
+            callbacks_.uiLanguageChanged(settings_.uiLanguage);
         textPage_.UpdateConnection(settings_, secret.value);
-        Status(L"设置已保存。关闭窗口后程序继续在后台运行。");
+        Status(Tr(L"设置已保存。关闭窗口后程序继续在后台运行。",
+                  L"Settings saved. The app continues running in the background after closing."));
     } catch (const AppError& e) {
         Status(Wide(e.what()));
     } catch (...) {
-        Status(L"请检查设置项是否合法。");
+        Status(Tr(L"请检查设置项是否合法。", L"Please check that all settings are valid."));
     }
 }
 LRESULT CALLBACK SettingsWindow::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -1263,7 +1498,7 @@ LRESULT CALLBACK SettingsWindow::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         }
     } catch (...) {
-        self->Status(L"窗口操作未完成。");
+        self->Status(Tr(L"窗口操作未完成。", L"Window action could not be completed."));
     }
     return DefWindowProcW(h, m, w, l);
 }

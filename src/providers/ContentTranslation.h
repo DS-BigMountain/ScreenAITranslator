@@ -12,7 +12,8 @@ struct TargetLanguage {
 };
 const std::vector<TargetLanguage>& TextTargetLanguages();
 const TargetLanguage& FindTextTarget(std::string_view id);
-// Normalizes an arbitrary language code or name (e.g. "en", "English", "zh-CN") to a Chinese display label.
+std::wstring TargetLanguageLabel(const TargetLanguage& language);
+// Normalizes an arbitrary language code or name (e.g. "en", "English", "zh-CN") to a localized display label.
 std::string LanguageDisplayName(std::string_view codeOrName);
 struct TranslationAttachment {
     std::string name;

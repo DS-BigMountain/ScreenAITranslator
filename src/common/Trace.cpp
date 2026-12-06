@@ -1,6 +1,7 @@
 #include "common/Trace.h"
 #include "capture/Capture.h"
 #include "common/Diagnostics.h"
+#include "common/I18n.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -451,6 +452,7 @@ void TraceSession::Meta(nlohmann::json fields) noexcept {
     if (!impl_ || !fields.is_object())
         return;
     try {
+        std::lock_guard lock(impl_->mutex);
         for (auto it = fields.begin(); it != fields.end(); ++it)
             impl_->meta[it.key()] = it.value();
     } catch (...) {
@@ -494,16 +496,24 @@ void TraceSession::WritePng(const char* name, const Image& image) noexcept {
     } catch (...) {
     }
 }
+namespace {
+thread_local const TraceSession::Impl* tlsAttemptSession = nullptr;
+thread_local int tlsAttemptNumber = 0;
+} // namespace
 int TraceSession::BeginAttempt() noexcept {
     if (!impl_)
         return 0;
     std::lock_guard lock(impl_->mutex);
     impl_->current = ++impl_->attempts;
+    tlsAttemptSession = impl_.get();
+    tlsAttemptNumber = impl_->current;
     return impl_->current;
 }
 int TraceSession::CurrentAttempt() const noexcept {
     if (!impl_)
         return 0;
+    if (tlsAttemptSession == impl_.get() && tlsAttemptNumber > 0)
+        return tlsAttemptNumber;
     std::lock_guard lock(impl_->mutex);
     return impl_->current;
 }
@@ -774,14 +784,15 @@ bool HasExportableTraces(const std::filesystem::path& logsRoot) noexcept {
 TraceExportResult ExportRecentTracesArchive(const std::filesystem::path& logsRoot,
                                             const std::filesystem::path& zipPath, size_t maxSessions) {
     if (zipPath.empty())
-        throw AppError("logs", "请选择有效的日志保存路径。");
+        throw AppError("logs", TrU8("请选择有效的日志保存路径。", "Please select a valid path to save the logs."));
     const size_t limit = std::clamp<size_t>(maxSessions, 1, 200);
     auto sessions = RecentTraceDirectories(logsRoot, limit);
     std::error_code code;
     const auto diagFile = logsRoot / L"diagnostic.jsonl";
     const bool hasDiag = std::filesystem::is_regular_file(diagFile, code);
     if (sessions.empty() && !hasDiag)
-        throw AppError("logs", "当前暂无可导出的翻译日志，请先开启“记录日志”并进行翻译。");
+        throw AppError("logs", TrU8("当前暂无可导出的翻译日志，请先开启“记录日志”并进行翻译。",
+                                    "No translation logs are available to export. Enable \"Save Logs\" and run a translation first."));
 
     struct ZipEntry {
         std::string name;
@@ -837,7 +848,7 @@ TraceExportResult ExportRecentTracesArchive(const std::filesystem::path& logsRoo
     }
 
     if (entries.size() <= 1 && !hasDiag)
-        throw AppError("logs", "当前暂无可导出的翻译日志文件。");
+        throw AppError("logs", TrU8("当前暂无可导出的翻译日志文件。", "No translation log files are available to export."));
 
     std::filesystem::create_directories(zipPath.parent_path(), code);
     auto tempZip = zipPath;
@@ -849,7 +860,8 @@ TraceExportResult ExportRecentTracesArchive(const std::filesystem::path& logsRoo
     {
         std::ofstream out(tempZip, std::ios::binary | std::ios::trunc);
         if (!out)
-            throw AppError("logs", "无法创建目标日志压缩包，请检查保存目录权限。");
+            throw AppError("logs", TrU8("无法创建目标日志压缩包，请检查保存目录权限。",
+                                        "Unable to create the log archive. Check folder write permissions."));
 
         constexpr size_t ChunkSize = 64 * 1024;
         std::vector<char> buffer(ChunkSize);
@@ -928,13 +940,15 @@ TraceExportResult ExportRecentTracesArchive(const std::filesystem::path& logsRoo
         out.flush();
         if (!out) {
             std::filesystem::remove(tempZip, code);
-            throw AppError("logs", "写入日志压缩包失败，请检查磁盘空间或权限。");
+            throw AppError("logs", TrU8("写入日志压缩包失败，请检查磁盘空间或权限。",
+                                        "Failed to write the log archive. Check available disk space and permissions."));
         }
     }
 
     if (!MoveFileExW(tempZip.c_str(), zipPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::filesystem::remove(tempZip, code);
-        throw AppError("logs", "无法保存日志压缩包到指定位置。");
+        throw AppError("logs", TrU8("无法保存日志压缩包到指定位置。",
+                                    "Unable to save the log archive to the selected location."));
     }
     return {sessions.size(), entries.size()};
 }

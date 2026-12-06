@@ -728,11 +728,20 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         auto r = s.sourcePixels.value_or(MapBox(s.box, image));
         RECT clipped{};
         IntersectRect(&clipped, &r, &bounds);
-        if ((s.sourceId != 0 && s.original.empty() && s.translated.empty()) ||
-            ShouldKeepOriginalPixels(s, cjkTarget)) {
+        const bool emptyNonText = s.sourceId != 0 && s.original.empty() && s.translated.empty();
+        const bool keepOrig = !emptyNonText && ShouldKeepOriginalPixels(s, cjkTarget);
+        if (emptyNonText || keepOrig) {
             output[i].suppressed = true;
             if (Valid(clipped))
                 protectedRegions.push_back(clipped);
+            if (keepOrig && Valid(clipped)) {
+                output[i].keepOriginal = true;
+                output[i].sourceRect = clipped;
+                output[i].rect = clipped;
+                output[i].detectedLines = s.sourceLines;
+                output[i].obb = s.obb;
+                output[i].text = Wide(!s.original.empty() ? s.original : s.translated);
+            }
             continue;
         }
         auto pixels = InspectTextPixels(image, clipped);
@@ -2584,17 +2593,20 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             }
             size_t at = 0;
             float contentBottom = float(source.top);
+            std::wstring logicalAll;
             for (size_t k = 0; k < prep.strips.size(); ++k) {
                 const auto& strip = prep.strips[k];
                 const int want = counts[k];
                 if (want <= 0 || at >= prep.glyphs.size())
                     continue;
                 std::wstring body;
+                std::wstring columnLogical;
                 int actualCount = 0;
                 for (int c = 0; c < want && at < prep.glyphs.size(); ++c, ++at, ++actualCount) {
                     if (!body.empty())
                         body += L'\n';
                     body += prep.glyphs[at];
+                    columnLogical += prep.glyphs[at];
                 }
                 if (body.empty())
                     continue;
@@ -2615,6 +2627,9 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     std::clamp(.5f * (spanTop + spanBottom - colH), spanTop, std::max(spanTop, spanBottom - colH));
                 columnText.rect = RECT{strip.left, LONG(std::lround(centeredTop)), strip.right,
                                        LONG(std::lround(centeredTop + colH))};
+                columnText.text = columnLogical;
+                columnText.layoutText = body;
+                logicalAll += columnLogical;
                 CheckHR(factory->CreateTextLayout(body.c_str(), UINT32(body.size()), columnFormat.Get(),
                                                   float(std::max(1, Width(strip))) + 4.f, 100000.f,
                                                   &columnText.layout),
@@ -2625,6 +2640,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 contentBottom = std::max(contentBottom, centeredTop + colH);
                 item.columnTexts.push_back(std::move(columnText));
             }
+            item.text = std::move(logicalAll);
             item.contentHeight = contentBottom - float(source.top);
             if (!item.layout)
                 item.suppressed = true;
@@ -2694,6 +2710,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             CheckHR(item.layout->GetLineMetrics(lineMetrics.data(), lines, &lines), "layout");
             item.lineHeight = lineMetrics.front().height;
         }
+        item.text = prep.text;
         item.contentHeight = metrics.height;
         item.overflow = visualBoxHeight(metrics, item.fontSize) > prep.height + 1.f ||
                         metrics.widthIncludingTrailingWhitespace > prep.width + item.maxOverhang + .5f;
@@ -2727,7 +2744,9 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     (preps[i].column && hpI <= 34.f * scale && hpJ <= 34.f * scale) ? 1.32f : 1.15f;
                 if (std::max(hpI, hpJ) > std::min(hpI, hpJ) * maxRatio)
                     continue;
-                if (!preps[i].column && output[j].fontSize >= hpJ - .5f)
+                if (!preps[i].column &&
+                    (output[j].fontSize >= hpJ - .5f || output[j].overflow ||
+                     output[j].fontSize < hpJ * .72f))
                     continue;
                 const RECT ri = output[i].sourceRect, rj = output[j].sourceRect;
                 bool coupled = false;
@@ -2812,8 +2831,69 @@ COLORREF ReadableTextColor(COLORREF preferred, COLORREF background, bool preserv
     }
     return target == 0 ? RGB(0, 0, 0) : RGB(255, 255, 255);
 }
+D2D1_RECT_F PositionedLocalBox(const PositionedText& item) {
+    D2D1_RECT_F localBox =
+        D2D1::RectF(float(item.rect.left), float(item.rect.top), float(item.rect.right), float(item.rect.bottom));
+    const bool rotated = item.obb.valid() && std::abs(item.obb.angleDeg) > 4.f;
+    if (rotated && item.columnTexts.empty()) {
+        const D2D1_POINT_2F center = D2D1::Point2F(item.obb.centerX, item.obb.centerY);
+        localBox = D2D1::RectF(center.x - item.obb.width * .5f, center.y - item.obb.height * .5f,
+                               center.x + item.obb.width * .5f, center.y + item.obb.height * .5f);
+    }
+    return localBox;
+}
+D2D1_RECT_F PositionedClipRect(const PositionedText& item) {
+    const D2D1_RECT_F localBox = PositionedLocalBox(item);
+    const float pad = item.padding;
+    const float clipLeft =
+        item.centerAligned ? localBox.left + pad - item.maxOverhang * .5f : localBox.left + pad;
+    const float clipRight =
+        item.centerAligned ? localBox.right - pad + item.maxOverhang * .5f
+                           : localBox.right - pad + item.maxOverhang;
+    return D2D1::RectF(clipLeft, localBox.top - 4.f, clipRight, localBox.bottom + 4.f);
+}
+D2D1_POINT_2F PositionedDrawOrigin(const PositionedText& item) {
+    const D2D1_RECT_F localBox = PositionedLocalBox(item);
+    const float pad = item.padding;
+    const float innerTop = localBox.top + pad;
+    const float innerBottom = localBox.bottom - pad;
+    float drawY = innerTop - item.scroll;
+    const bool rotated = item.obb.valid() && std::abs(item.obb.angleDeg) > 4.f;
+    if (item.layout && item.scroll == 0.f && !item.overflow) {
+        DWRITE_TEXT_METRICS m{};
+        item.layout->GetMetrics(&m);
+        const unsigned lineCount = std::max(1u, m.lineCount);
+        const bool hasPitch = item.fontSize > 0.f && item.lineHeight > 0.f;
+        const float inkTop = hasPitch ? .04f * item.fontSize : 0.f;
+        const float inkBottom =
+            hasPitch ? std::min(item.contentHeight,
+                                float(lineCount - 1) * item.lineHeight + item.fontSize * 1.02f)
+                     : item.contentHeight;
+        const float visualCenter = .5f * (inkTop + inkBottom);
+        float targetCenter = (innerTop + innerBottom) * .5f;
+        if (!rotated && !item.detectedLines.empty()) {
+            LONG minTop = item.detectedLines.front().top;
+            LONG maxBottom = item.detectedLines.front().bottom;
+            for (const auto& line : item.detectedLines) {
+                if (!Valid(line))
+                    continue;
+                minTop = std::min(minTop, line.top);
+                maxBottom = std::max(maxBottom, line.bottom);
+            }
+            if (maxBottom > minTop)
+                targetCenter = (float(minTop) + float(maxBottom)) * .5f;
+        } else if (!rotated && Valid(item.sourceRect)) {
+            targetCenter = (float(item.sourceRect.top) + float(item.sourceRect.bottom)) * .5f;
+        }
+        const float minDrawY = innerTop - inkTop;
+        const float maxDrawY = std::max(minDrawY, innerBottom - inkBottom);
+        drawY = std::clamp(targetCenter - visualCenter, minDrawY, maxDrawY);
+    }
+    return D2D1::Point2F(localBox.left + pad, drawY);
+}
 void DrawPositioned(ID2D1RenderTarget* target, const std::vector<PositionedText>& items, const Image* image,
-                    COLORREF textColor, const Settings& settings, UINT dpi, bool diagnostics) {
+                    COLORREF textColor, const Settings& settings, UINT dpi, bool diagnostics,
+                    const std::function<void(ID2D1RenderTarget*)>& drawBehindText) {
     auto color = [](COLORREF c) {
         return D2D1::ColorF(GetRValue(c) / 255.f, GetGValue(c) / 255.f, GetBValue(c) / 255.f);
     };
@@ -2950,12 +3030,13 @@ void DrawPositioned(ID2D1RenderTarget* target, const std::vector<PositionedText>
             softVeil(box, row.start, row.end);
         }
     }
+    if (drawBehindText)
+        drawBehindText(target);
     // Pass two: draw every translation above all surfaces so a later patch never covers earlier text.
     for (const auto& item : items) {
         if (item.suppressed || (!item.layout && item.columnTexts.empty()))
             continue;
-        auto box = rect(item.rect);
-        const float pad = item.padding;
+        const D2D1_RECT_F localBox = PositionedLocalBox(item);
         // Keep the original glyph colour, which was readable on this very artwork; the contrast is only
         // corrected when the rebuilt surface under the row would swallow it.
         COLORREF measured = item.background;
@@ -3016,24 +3097,13 @@ void DrawPositioned(ID2D1RenderTarget* target, const std::vector<PositionedText>
         // already accepted.
         const bool rotated = item.obb.valid() && std::abs(item.obb.angleDeg) > 4.f;
         D2D1_MATRIX_3X2_F prevTransform{};
-        D2D1_RECT_F localBox = box;
         if (rotated) {
             target->GetTransform(&prevTransform);
             const D2D1_POINT_2F center = D2D1::Point2F(item.obb.centerX, item.obb.centerY);
             target->SetTransform(D2D1::Matrix3x2F::Rotation(item.obb.angleDeg, center) * prevTransform);
-            if (item.columnTexts.empty()) {
-                localBox = D2D1::RectF(center.x - item.obb.width * .5f, center.y - item.obb.height * .5f,
-                                       center.x + item.obb.width * .5f, center.y + item.obb.height * .5f);
-            }
         }
-        const float clipLeft =
-            item.centerAligned ? localBox.left + pad - item.maxOverhang * .5f : localBox.left + pad;
-        const float clipRight =
-            item.centerAligned ? localBox.right - pad + item.maxOverhang * .5f
-                               : localBox.right - pad + item.maxOverhang;
-        target->PushAxisAlignedClip(
-            D2D1::RectF(clipLeft, localBox.top - 4.f, clipRight, localBox.bottom + 4.f),
-            rotated ? D2D1_ANTIALIAS_MODE_PER_PRIMITIVE : D2D1_ANTIALIAS_MODE_ALIASED);
+        target->PushAxisAlignedClip(PositionedClipRect(item),
+                                    rotated ? D2D1_ANTIALIAS_MODE_PER_PRIMITIVE : D2D1_ANTIALIAS_MODE_ALIASED);
         // The rim renderer strokes the glyph outline before filling it. This path used to call
         // DrawTextLayout, whose fill-only painting left the configured outline unused.
         const float scale = dpi / 96.f;
@@ -3053,41 +3123,9 @@ void DrawPositioned(ID2D1RenderTarget* target, const std::vector<PositionedText>
                         "layout");
             }
         } else {
-            const float innerTop = localBox.top + pad;
-            const float innerBottom = localBox.bottom - pad;
-            float drawY = innerTop - item.scroll;
-            if (item.scroll == 0.f && !item.overflow) {
-                DWRITE_TEXT_METRICS m{};
-                item.layout->GetMetrics(&m);
-                const unsigned lineCount = std::max(1u, m.lineCount);
-                const bool hasPitch = item.fontSize > 0.f && item.lineHeight > 0.f;
-                const float inkTop = hasPitch ? .04f * item.fontSize : 0.f;
-                const float inkBottom =
-                    hasPitch ? std::min(item.contentHeight,
-                                        float(lineCount - 1) * item.lineHeight + item.fontSize * 1.02f)
-                             : item.contentHeight;
-                const float visualCenter = .5f * (inkTop + inkBottom);
-                float targetCenter = (innerTop + innerBottom) * .5f;
-                if (!rotated && !item.detectedLines.empty()) {
-                    LONG minTop = item.detectedLines.front().top;
-                    LONG maxBottom = item.detectedLines.front().bottom;
-                    for (const auto& line : item.detectedLines) {
-                        if (!Valid(line))
-                            continue;
-                        minTop = std::min(minTop, line.top);
-                        maxBottom = std::max(maxBottom, line.bottom);
-                    }
-                    if (maxBottom > minTop)
-                        targetCenter = (float(minTop) + float(maxBottom)) * .5f;
-                } else if (!rotated && Valid(item.sourceRect)) {
-                    targetCenter = (float(item.sourceRect.top) + float(item.sourceRect.bottom)) * .5f;
-                }
-                const float minDrawY = innerTop - inkTop;
-                const float maxDrawY = std::max(minDrawY, innerBottom - inkBottom);
-                drawY = std::clamp(targetCenter - visualCenter, minDrawY, maxDrawY);
-            }
+            const D2D1_POINT_2F origin = PositionedDrawOrigin(item);
             auto rim = renderer();
-            CheckHR(item.layout->Draw(nullptr, rim.Get(), localBox.left + pad, drawY), "layout");
+            CheckHR(item.layout->Draw(nullptr, rim.Get(), origin.x, origin.y), "layout");
         }
         target->PopAxisAlignedClip();
         if (item.overflow) {

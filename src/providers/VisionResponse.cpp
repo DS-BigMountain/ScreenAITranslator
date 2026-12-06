@@ -1,5 +1,6 @@
 #include "VisionResponse.h"
 #include "common/Diagnostics.h"
+#include "common/I18n.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -23,7 +24,10 @@ std::string TextField(const Json& item, const char* name) {
         return {};
     auto text = found->is_string() ? found->get<std::string>() : found->dump();
     if (text.size() > TranslationTextLimit || text.find('\0') != std::string::npos)
-        Invalid("text_limit", "模型返回的单段文字超出长度限制或含无效字符");
+        Invalid("text_limit",
+                TrU8("模型返回的单段文字超出长度限制或含无效字符",
+                     "Model segment text exceeds length limit or contains invalid characters")
+                    .c_str());
     return HasText(text) ? text : std::string{};
 }
 bool ReadBox(const Json& item, Box& box, bool& adjusted, VisionCoordinates space) {
@@ -119,12 +123,16 @@ std::string_view UnwrapModelJson(std::string_view source) {
 
 TranslationResult ParseVisionTranslation(const Json& root, VisionCoordinates coordinates) {
     if (coordinates.width <= 0 || coordinates.height <= 0)
-        Invalid("coordinate_space", "图片坐标范围无效");
+        Invalid("coordinate_space", TrU8("图片坐标范围无效", "Invalid image coordinate bounds").c_str());
     if (!root.is_object() || !root.contains("segments") || !root["segments"].is_array())
-        Invalid("segments_type", "模型返回中缺少有效的 segments 译文数组");
+        Invalid("segments_type",
+                TrU8("模型返回中缺少有效的 segments 译文数组",
+                     "Response is missing a valid segments array")
+                    .c_str());
     const auto& items = root["segments"];
     if (items.size() > TranslationSegmentLimit)
-        Invalid("segments_limit", "模型返回的译文片段数量超出限制");
+        Invalid("segments_limit",
+                TrU8("模型返回的译文片段数量超出限制", "Too many translated segments returned").c_str());
     TranslationResult result;
     result.language = TextField(root, "source_language");
     if (result.language.empty() || result.language.size() > 64)
@@ -153,11 +161,15 @@ TranslationResult ParseVisionTranslation(const Json& root, VisionCoordinates coo
         result.clippedBoxes += adjusted;
         total += segment.original.size() + segment.translated.size();
         if (total > TranslationTotalTextLimit)
-            Invalid("total_text_limit", "模型返回的文字总长度超出限制");
+            Invalid("total_text_limit",
+                    TrU8("模型返回的文字总长度超出限制", "Total translated text exceeds limit").c_str());
         result.segments.push_back(std::move(segment));
     }
     if (result.segments.empty() && !items.empty())
-        Invalid("no_usable_text", "模型返回了片段，但未提供有效原文或译文");
+        Invalid("no_usable_text",
+                TrU8("模型返回了片段，但未提供有效原文或译文",
+                     "Model returned segments without usable source or translated text")
+                    .c_str());
     if (result.clippedBoxes)
         DiagnosticEvent("response_geometry_adjusted", {{"clipped_boxes", result.clippedBoxes}});
     DiagnosticEvent("vision_response_summary", {{"segments", result.segments.size()},

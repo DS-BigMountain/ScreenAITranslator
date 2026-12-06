@@ -175,7 +175,7 @@ PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& 
         // usable passage, so the capture itself goes to the model. A text service has no way to read
         // the capture, so it keeps the recognition error instead of failing on a capability it never had.
         if (sourceRegions.empty()) {
-            if (IsTextService(options.provider))
+            if (IsTextService(options.provider, options.model))
                 throw AppError("ocr", "本地 OCR 未获得可翻译文字，请检查原文语言设置");
             prepared.textOnly = false;
             routed.translationMode = TranslationAiVision;
@@ -194,7 +194,7 @@ PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& 
         CheckStop(stop);
 
         phaseChanged(TranslationPhase::Requesting);
-        auto provider = createProvider(connection.provider);
+        auto provider = createProvider(connection.provider, connection.model);
         auto apiStart = Clock::now();
         DiagnosticSpan api("api");
         try {
@@ -242,6 +242,9 @@ PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& 
         }
         for (const RECT& line : detected.uncoveredLines)
             prepared.result.uncoveredLines.push_back(line);
+        for (const auto& src : detected.regions)
+            if (!src.text.empty() && Valid(src.rect))
+                prepared.result.ocrSpans.push_back({src.text, src.rect, src.lines, src.lineHeight, src.obb});
 
         // Placement carries the source pixels that decided font size and color; recording it here
         // keeps the trace aligned with what the overlay actually received.

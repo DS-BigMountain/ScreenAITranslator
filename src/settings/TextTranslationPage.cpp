@@ -1,5 +1,6 @@
 #include "TextTranslationPage.h"
 #include "capture/ImageInput.h"
+#include "common/I18n.h"
 #include "common/Platform.h"
 #include "common/Secret.h"
 #include "settings/Store.h"
@@ -17,6 +18,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Microsoft.UI.Xaml.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
@@ -37,11 +39,11 @@ xaml::Media::Imaging::WriteableBitmap Thumbnail(const std::string& base64) {
     if (base64.size() > 128 * 1024 ||
         !CryptStringToBinaryA(base64.c_str(), static_cast<DWORD>(base64.size()), CRYPT_STRING_BASE64, nullptr,
                               &count, nullptr, nullptr))
-        throw AppError("image", "图片预览数据无效。");
+        throw AppError("image", TrU8("图片预览数据无效。", "Invalid image preview data."));
     std::vector<BYTE> bytes(count);
     if (!CryptStringToBinaryA(base64.c_str(), static_cast<DWORD>(base64.size()), CRYPT_STRING_BASE64,
                               bytes.data(), &count, nullptr, nullptr))
-        throw AppError("image", "图片预览数据无效。");
+        throw AppError("image", TrU8("图片预览数据无效。", "Invalid image preview data."));
     ComPtr<IWICImagingFactory> factory;
     CheckHR(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)),
             "image");
@@ -56,7 +58,7 @@ xaml::Media::Imaging::WriteableBitmap Thumbnail(const std::string& base64) {
     UINT width{}, height{};
     CheckHR(frame->GetSize(&width, &height), "image");
     if (!width || !height || width > 256 || height > 256)
-        throw AppError("image", "图片预览尺寸无效。");
+        throw AppError("image", TrU8("图片预览尺寸无效。", "Invalid image preview size."));
     ComPtr<IWICFormatConverter> converter;
     CheckHR(factory->CreateFormatConverter(&converter), "image");
     CheckHR(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
@@ -122,7 +124,7 @@ void TextTranslationPage::Refresh() {
         ui_->Get<Control>(name).IsEnabled(!active);
     for (auto name : {L"AddImage"})
         ui_->Get<Control>(name).IsEnabled(!active && images_.size() < 4 &&
-                                          !IsTextService(settings_.provider));
+                                          !IsTextService(settings_.provider, settings_.model));
     ui_->Get<Button>(L"StopText")
         .Visibility(active ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
     ui_->Get<Button>(L"RetryText")
@@ -133,17 +135,26 @@ void TextTranslationPage::Refresh() {
     status.Text(status_);
     status.Visibility(status_.empty() ? xaml::Visibility::Collapsed : xaml::Visibility::Visible);
     ui_->Get<TextBlock>(L"SendHint")
-        .Text(settings_.textCtrlEnter ? L"Ctrl+Enter 翻译 · Enter 换行" : L"Enter 翻译 · Shift+Enter 换行");
-    std::wstring connection = Preset(settings_.provider).name;
+        .Text(Tr(L"Enter 翻译 · Shift+Enter 换行", L"Enter to translate · Shift+Enter for newline"));
+    const bool textOnlyService = IsTextService(settings_.provider, settings_.model);
+    std::wstring connection = PresetDisplayName(Preset(settings_.provider));
     connection += L" · " + Wide(settings_.model);
     if (key_.empty())
-        connection += L" · 请配置连接";
-    else if (IsTextService(settings_.provider))
-        connection += L" · 仅支持文字";
+        connection += Tr(L" · 请配置连接", L" · Configure connection");
+    else if (textOnlyService)
+        connection += Tr(L" · 仅支持文字", L" · Text only");
     ui_->Get<TextBox>(L"TextInput")
-        .PlaceholderText(IsTextService(settings_.provider) ? L"输入要翻译的文字"
-                                                           : L"输入要翻译的内容，或粘贴、拖入图片");
+        .PlaceholderText(textOnlyService ? Tr(L"输入要翻译的文字", L"Enter text to translate")
+                                         : Tr(L"输入要翻译的内容，或粘贴、拖入图片",
+                                              L"Enter text, or paste / drop images"));
     ui_->Get<TextBlock>(L"TextConnectionLabel").Text(connection);
+}
+void TextTranslationPage::ApplyUiLanguage() {
+    if (!ui_)
+        return;
+    RenderConversation();
+    RenderAttachments();
+    Refresh();
 }
 void TextTranslationPage::SetTargetLanguage(const std::string& target) {
     target_ = target;
@@ -170,6 +181,8 @@ void TextTranslationPage::RenderConversation() {
             row.Tag(winrt::box_value(user));
             row.MaxWidth(
                 std::max(180.0, panel.ActualWidth() > 0 ? panel.ActualWidth() * (user ? .79 : .84) : 640.0));
+            if (auto senderLabel = row.FindName(L"MessageSenderLabel").try_as<TextBlock>())
+                senderLabel.Text(user ? Tr(L"你", L"You") : Tr(L"译文", L"Translation"));
             auto content = row.FindName(L"MessageContent").as<StackPanel>();
             if (user) {
                 for (const auto& attachment : turn.images) {
@@ -188,14 +201,17 @@ void TextTranslationPage::RenderConversation() {
                 content.Children().Append(MessageText(text));
             if (!user) {
                 auto copy = row.FindName(L"CopyTranslation").as<Button>();
+                auto copyTip = Tr(L"复制译文", L"Copy translation");
+                ToolTipService::SetToolTip(copy, winrt::box_value(copyTip));
+                xaml::Automation::AutomationProperties::SetName(copy, copyTip);
                 copy.Click([this, text](auto const&, auto const&) {
                     try {
                         DataPackage data;
                         data.SetText(Wide(text));
                         Clipboard::SetContent(data);
-                        Error(L"译文已复制。");
+                        Error(Tr(L"译文已复制。", L"Translation copied."));
                     } catch (...) {
-                        Error(L"无法写入剪贴板。");
+                        Error(Tr(L"无法写入剪贴板。", L"Failed to write to clipboard."));
                     }
                 });
             }
@@ -242,7 +258,7 @@ void TextTranslationPage::RenderAttachments() {
         remove.HorizontalAlignment(xaml::HorizontalAlignment::Right);
         remove.VerticalAlignment(xaml::VerticalAlignment::Top);
         remove.Margin({2, 2, 2, 2});
-        ToolTipService::SetToolTip(remove, winrt::box_value(L"移除图片"));
+        ToolTipService::SetToolTip(remove, winrt::box_value(Tr(L"移除图片", L"Remove image")));
         remove.Click([this, i](auto const&, auto const&) {
             if (busy_ || loading_ || i >= images_.size())
                 return;
@@ -267,7 +283,7 @@ void TextTranslationPage::Cancel() {
     bool wasActive = busy_ || loading_;
     busy_ = loading_ = false;
     if (wasActive)
-        Error(L"已停止。可重试或继续输入。");
+        Error(Tr(L"已停止。可重试或继续输入。", L"Stopped. You can retry or continue typing."));
     else
         Refresh();
 }
@@ -295,7 +311,9 @@ void TextTranslationPage::Send(bool again) {
         return;
     try {
         if (key_.empty())
-            throw AppError("settings", "请先在模型连接中填写密钥并保存设置。");
+            throw AppError("settings",
+                           TrU8("请先在模型连接中填写密钥并保存设置。",
+                                "Please enter your API key in Connection settings and save first."));
         ContentTranslationRequest request;
         if (again && retry_)
             request = *retry_;
@@ -306,13 +324,15 @@ void TextTranslationPage::Send(bool again) {
             request.images = images_;
         }
         if (request.text.find_first_not_of(" \r\n\t") == request.text.npos && request.images.empty()) {
-            Error(L"请输入文字或添加图片。");
+            Error(Tr(L"请输入文字或添加图片。", L"Enter text or add images."));
             return;
         }
         if (request.text.size() > 64 * 1024)
-            throw AppError("Input", "文字超过 64 KB 限制。");
-        if (!request.images.empty() && IsTextService(settings_.provider))
-            throw AppError("Input", "当前专用翻译服务仅支持文字，请选择支持图片的模型。");
+            throw AppError("Input", TrU8("文字超过 64 KB 限制。", "Text exceeds the 64 KB limit."));
+        if (!request.images.empty() && IsTextService(settings_.provider, settings_.model))
+            throw AppError("Input",
+                           TrU8("当前专用翻译服务仅支持文字，请选择支持图片的模型。",
+                                "The current text-only translation service does not support images."));
         request.context.clear();
         if (settings_.contextEnabled && GetTickCount64() < contextExpires_) {
             auto begin = std::max(contextStart_, turns_.size() > static_cast<size_t>(settings_.contextSize)
@@ -337,7 +357,7 @@ void TextTranslationPage::Send(bool again) {
         }
         retry_ = request;
         busy_ = true;
-        Error(L"正在翻译…");
+        Error(Tr(L"正在翻译…", L"Translating..."));
         auto id = ++generation_;
         auto options = settings_;
         auto secret = std::make_shared<Secret>(key_);
@@ -366,14 +386,15 @@ void TextTranslationPage::Send(bool again) {
                 Post([this, id, message] {
                     if (ui_ && id == generation_) {
                         busy_ = false;
-                        Error(L"翻译失败：" + message);
+                        Error(std::wstring(Tr(L"翻译失败：", L"Translation failed: ")) + message);
                     }
                 });
             } catch (...) {
                 Post([this, id] {
                     if (ui_ && id == generation_) {
                         busy_ = false;
-                        Error(L"翻译未完成，请检查连接和模型能力。");
+                        Error(Tr(L"翻译未完成，请检查连接和模型能力。",
+                                 L"Translation failed. Check your connection and model capabilities."));
                     }
                 });
             }
@@ -381,22 +402,22 @@ void TextTranslationPage::Send(bool again) {
     } catch (const AppError& error) {
         Error(Wide(error.what()));
     } catch (...) {
-        Error(L"无法发送，请检查输入和连接设置。");
+        Error(Tr(L"无法发送，请检查输入和连接设置。", L"Cannot send. Check input and connection settings."));
     }
 }
 void TextTranslationPage::ImportFiles(std::vector<std::filesystem::path> paths) {
     if (!ui_ || busy_ || (loading_ && !paths.empty()))
         return;
-    if (IsTextService(settings_.provider)) {
-        Error(L"当前专用翻译服务仅支持文字。");
+    if (IsTextService(settings_.provider, settings_.model)) {
+        Error(Tr(L"当前专用翻译服务仅支持文字。", L"The current translation service supports text only."));
         return;
     }
     if (paths.empty() || paths.size() + images_.size() > 4) {
-        Error(L"每次最多添加四张图片。");
+        Error(Tr(L"每次最多添加四张图片。", L"Up to 4 images per message."));
         return;
     }
     loading_ = true;
-    Error(L"正在读取图片…");
+    Error(Tr(L"正在读取图片…", L"Loading images..."));
     auto id = ++generation_;
     worker_.Submit([this, id, paths = std::move(paths)](std::stop_token stop) {
         try {
@@ -427,17 +448,17 @@ void TextTranslationPage::ImportFiles(std::vector<std::filesystem::path> paths) 
             Post([this, id] {
                 if (ui_ && id == generation_) {
                     loading_ = false;
-                    Error(L"无法读取图片。");
+                    Error(Tr(L"无法读取图片。", L"Failed to read image."));
                 }
             });
         }
     });
 }
 void TextTranslationPage::ImportBytes(std::vector<unsigned char> bytes) {
-    if (!ui_ || busy_ || images_.size() >= 4 || IsTextService(settings_.provider))
+    if (!ui_ || busy_ || images_.size() >= 4 || IsTextService(settings_.provider, settings_.model))
         return;
     loading_ = true;
-    Error(L"正在读取图片…");
+    Error(Tr(L"正在读取图片…", L"Loading image..."));
     auto id = ++generation_;
     worker_.Submit([this, id, bytes = std::move(bytes)](std::stop_token stop) {
         try {
@@ -456,7 +477,8 @@ void TextTranslationPage::ImportBytes(std::vector<unsigned char> bytes) {
             Post([this, id] {
                 if (ui_ && id == generation_) {
                     loading_ = false;
-                    Error(L"无法读取剪贴板图片，或图片超过 20 MB。");
+                    Error(Tr(L"无法读取剪贴板图片，或图片超过 20 MB。",
+                             L"Failed to read clipboard image, or image exceeds 20 MB."));
                 }
             });
         }
@@ -468,7 +490,9 @@ void TextTranslationPage::PickImages() {
     std::vector<wchar_t> buffer(32768);
     OPENFILENAMEW dialog{sizeof(dialog)};
     dialog.hwndOwner = owner_;
-    dialog.lpstrFilter = L"图片文件\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp\0所有文件\0*.*\0\0";
+    dialog.lpstrFilter =
+        Tr(L"图片文件\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp\0所有文件\0*.*\0\0",
+           L"Image Files\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp\0All Files\0*.*\0\0");
     dialog.lpstrFile = buffer.data();
     dialog.nMaxFile = static_cast<DWORD>(buffer.size());
     dialog.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
@@ -488,16 +512,17 @@ void TextTranslationPage::PasteImages() {
     try {
         ImportData(Clipboard::GetContent());
     } catch (...) {
-        Error(L"无法读取剪贴板图片。");
+        Error(Tr(L"无法读取剪贴板图片。", L"Failed to read clipboard image."));
     }
 }
 void TextTranslationPage::ImportData(DataPackageView content) {
-    if (!ui_ || busy_ || loading_ || images_.size() >= 4 || IsTextService(settings_.provider))
+    if (!ui_ || busy_ || loading_ || images_.size() >= 4 ||
+        IsTextService(settings_.provider, settings_.model))
         return;
     auto weak = std::weak_ptr<int>(lifetime_);
     auto id = ++generation_;
     loading_ = true;
-    Error(L"正在读取剪贴板…");
+    Error(Tr(L"正在读取剪贴板…", L"Reading clipboard..."));
     [](TextTranslationPage* self, std::weak_ptr<int> weak, unsigned long long id,
        DataPackageView content) -> winrt::fire_and_forget {
         try {
@@ -505,12 +530,14 @@ void TextTranslationPage::ImportData(DataPackageView content) {
                 auto reference = co_await content.GetBitmapAsync();
                 auto stream = co_await reference.OpenReadAsync();
                 if (!stream.Size() || stream.Size() > MaxInputImageBytes)
-                    throw AppError("Input", "剪贴板图片超过 20 MB。");
+                    throw AppError("Input",
+                                   TrU8("剪贴板图片超过 20 MB。", "Clipboard image exceeds 20 MB."));
                 DataReader reader(stream);
                 auto size = static_cast<uint32_t>(stream.Size());
                 auto loaded = co_await reader.LoadAsync(size);
                 if (loaded != size)
-                    throw AppError("Input", "剪贴板图片读取不完整。");
+                    throw AppError("Input",
+                                   TrU8("剪贴板图片读取不完整。", "Clipboard image read incomplete."));
                 std::vector<unsigned char> bytes(size);
                 reader.ReadBytes(bytes);
                 if (weak.expired())
@@ -534,13 +561,13 @@ void TextTranslationPage::ImportData(DataPackageView content) {
             } else {
                 if (!weak.expired() && id == self->generation_) {
                     self->loading_ = false;
-                    self->Error(L"剪贴板中没有图片。");
+                    self->Error(Tr(L"剪贴板中没有图片。", L"No image in clipboard."));
                 }
             }
         } catch (...) {
             if (!weak.expired() && id == self->generation_) {
                 self->loading_ = false;
-                self->Error(L"无法读取剪贴板图片。");
+                self->Error(Tr(L"无法读取剪贴板图片。", L"Failed to read clipboard image."));
             }
         }
     }(this, weak, id, content);
@@ -568,7 +595,7 @@ void TextTranslationPage::Attach(xaml::FrameworkElement root, HWND owner, const 
         if (args.Key() != winrt::Windows::System::VirtualKey::Enter || composing_ || GetKeyState(VK_MENU) < 0)
             return;
         bool control = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
-        if (!shift && (settings_.textCtrlEnter ? control : !control)) {
+        if (!shift && !control) {
             args.Handled(true);
             Send();
         }
@@ -582,7 +609,7 @@ void TextTranslationPage::Attach(xaml::FrameworkElement root, HWND owner, const 
                 PasteImages();
             }
         } catch (...) {
-            Error(L"无法读取剪贴板。");
+            Error(Tr(L"无法读取剪贴板。", L"Failed to read clipboard."));
         }
     });
     ui_->Get<Button>(L"SendText").Click([this](auto const&, auto const&) { Send(); });
@@ -592,7 +619,7 @@ void TextTranslationPage::Attach(xaml::FrameworkElement root, HWND owner, const 
         try {
             PickImages();
         } catch (...) {
-            Error(L"无法打开图片选择器。");
+            Error(Tr(L"无法打开图片选择器。", L"Failed to open image picker."));
         }
     });
     ui_->Get<Button>(L"ClearConversation").Click([this](auto const&, auto const&) {
@@ -605,7 +632,7 @@ void TextTranslationPage::Attach(xaml::FrameworkElement root, HWND owner, const 
     });
     auto page = ui_->Get<Grid>(L"TextPage");
     page.DragOver([this](auto const&, xaml::DragEventArgs const& args) {
-        args.AcceptedOperation(!busy_ && !loading_ && !IsTextService(settings_.provider) &&
+        args.AcceptedOperation(!busy_ && !loading_ && !IsTextService(settings_.provider, settings_.model) &&
                                        images_.size() < 4 &&
                                        args.DataView().Contains(StandardDataFormats::StorageItems())
                                    ? DataPackageOperation::Copy
@@ -628,7 +655,7 @@ void TextTranslationPage::Attach(xaml::FrameworkElement root, HWND owner, const 
                 }
             } catch (...) {
                 if (!weak.expired())
-                    self->Error(L"无法读取拖入的图片。");
+                    self->Error(Tr(L"无法读取拖入的图片。", L"Failed to read dropped image."));
             }
             deferral.Complete();
         }(this, args, lifetime_, generation_);

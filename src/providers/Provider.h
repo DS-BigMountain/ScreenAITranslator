@@ -31,7 +31,7 @@ public:
         return Translate(image, context, options, key, stop);
     }
 };
-std::unique_ptr<ITranslationProvider> CreateProvider(const std::string& provider);
+std::unique_ptr<ITranslationProvider> CreateProvider(const std::string& provider, const std::string& model = {});
 // Run on the worker: these perform network I/O and honor cancellation.
 std::vector<std::string> FetchModels(const Settings& options, const std::string& apiKey,
                                      std::stop_token stop);

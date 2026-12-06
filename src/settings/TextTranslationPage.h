@@ -57,6 +57,7 @@ public:
     void Detach();
     void Dispatch();
     void UpdateConnection(const Settings&, const std::string& key);
+    void ApplyUiLanguage();
     void SetTargetLanguage(const std::string& target);
     void SetSourceLanguage(const std::string& source);
     void ClearContext();

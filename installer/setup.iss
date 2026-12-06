@@ -1,7 +1,7 @@
 #define AppName "你给我翻译翻译什么叫翻译"
 #define AppExeName AppName + ".exe"
 #ifndef AppVersion
-  #define AppVersion "3.3.0"
+  #define AppVersion "3.4.0"
 #endif
 #ifndef AppStage
   #define AppStage "..\build\package-stage\Release"
@@ -42,14 +42,34 @@ VersionInfoProductName={#AppName}
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
-ShowLanguageDialog=no
+ShowLanguageDialog=yes
+LanguageDetectionMethod=none
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+SelectLanguageTitle=Language
+SelectLanguageLabel=选择您的语言 / Select your language
+chinesesimplified.ButtonOK=OK
+chinesesimplified.ButtonCancel=Cancel
+
+[CustomMessages]
+chinesesimplified.TaskGroup=启动选项：
+chinesesimplified.TaskStartup=登录 Windows 后在后台启动
+chinesesimplified.TaskDesktop=创建桌面快捷方式
+chinesesimplified.LaunchApp=打开{#AppName}
+chinesesimplified.UninstallApp=卸载{#AppName}
+english.TaskGroup=Startup options:
+english.TaskStartup=Start in background when signing in to Windows
+english.TaskDesktop=Create a desktop shortcut
+english.LaunchApp=Launch {#AppName}
+english.UninstallApp=Uninstall {#AppName}
 
 [Tasks]
-Name: "startup"; Description: "登录 Windows 后在后台启动"; GroupDescription: "启动选项："
-Name: "desktopicon"; Description: "创建桌面快捷方式"; Flags: unchecked
+Name: "startup"; Description: "{cm:TaskStartup}"; GroupDescription: "{cm:TaskGroup}"
+Name: "desktopicon"; Description: "{cm:TaskDesktop}"; Flags: unchecked
 
 [Files]
 Source: "{#AppStage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -63,7 +83,7 @@ Type: files; Name: "{autodesktop}\Screen AI Translator.lnk"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppIconName}"; AppUserModelID: "ScreenAITranslator.Desktop"
-Name: "{autoprograms}\{#AppName}\卸载{#AppName}"; Filename: "{uninstallexe}"
+Name: "{autoprograms}\{#AppName}\{cm:UninstallApp}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon; IconFilename: "{app}\{#AppIconName}"; AppUserModelID: "ScreenAITranslator.Desktop"
 
 [Registry]
@@ -71,7 +91,87 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ScreenAITranslator"; Tasks: not startup; Flags: deletevalue
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "打开{#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
 
 ; User settings and DPAPI ciphertext live outside {app}.
 ; Uninstall preserves user data, including untouched legacy files, and never launches the program.
+
+[Code]
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if ActiveLanguage = 'chinesesimplified' then
+    WizardForm.CancelButton.Caption := '取消';
+end;
+
+procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
+var
+  Form: TSetupForm;
+  Lbl: TNewStaticText;
+  YesBtn, NoBtn: TNewButton;
+  BtnWidth, BtnTop: Integer;
+begin
+  if ActiveLanguage = 'english' then
+  begin
+    Confirm := False;
+    Form := CreateCustomForm(ScaleX(360), ScaleY(148), False, True);
+    try
+      Form.Caption := SetupMessage(msgExitSetupTitle);
+      Form.BorderIcons := [biSystemMenu];
+
+      Lbl := TNewStaticText.Create(Form);
+      Lbl.Parent := Form;
+      Lbl.Left := ScaleX(16);
+      Lbl.Top := ScaleY(16);
+      Lbl.Width := Form.ClientWidth - ScaleX(32);
+      Lbl.WordWrap := True;
+      Lbl.AutoSize := True;
+      Lbl.Caption := SetupMessage(msgExitSetupMessage);
+
+      BtnTop := Lbl.Top + Lbl.Height + ScaleY(20);
+      if BtnTop < ScaleY(108) then
+        BtnTop := ScaleY(108);
+      Form.ClientHeight := BtnTop + ScaleY(23) + ScaleY(12);
+
+      YesBtn := TNewButton.Create(Form);
+      YesBtn.Parent := Form;
+      YesBtn.Caption := SetupMessage(msgButtonYes);
+      YesBtn.ModalResult := mrYes;
+
+      NoBtn := TNewButton.Create(Form);
+      NoBtn.Parent := Form;
+      NoBtn.Caption := SetupMessage(msgButtonNo);
+      NoBtn.ModalResult := mrNo;
+      NoBtn.Cancel := True;
+      NoBtn.Default := True;
+
+      BtnWidth := Form.CalculateButtonWidth([YesBtn.Caption, NoBtn.Caption]);
+      NoBtn.SetBounds(Form.ClientWidth - ScaleX(12) - BtnWidth, BtnTop, BtnWidth, ScaleY(23));
+      YesBtn.SetBounds(NoBtn.Left - ScaleX(6) - BtnWidth, BtnTop, BtnWidth, ScaleY(23));
+
+      Form.FlipAndCenterIfNeeded(True, WizardForm, False);
+      Form.ActiveControl := NoBtn;
+      Cancel := (Form.ShowModal() = mrYes);
+    finally
+      Form.Free();
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ConfigPath: String;
+  UiLang: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    ConfigPath := ExpandConstant('{localappdata}\ScreenAITranslator\config.json');
+    if not FileExists(ConfigPath) then
+    begin
+      if ActiveLanguage = 'english' then
+        UiLang := 'en'
+      else
+        UiLang := 'zh-CN';
+      RegWriteStringValue(HKCU, 'Software\ScreenAITranslator', 'FirstInstallLanguage', UiLang);
+    end;
+  end;
+end;

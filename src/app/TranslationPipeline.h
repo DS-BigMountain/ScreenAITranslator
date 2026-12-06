@@ -6,7 +6,8 @@ namespace sat {
 // Reporting order follows the work: recognition runs first, the service request second, and the last
 // phase places the result. The controller turns each phase into one fixed status line.
 enum class TranslationPhase { Recognizing, Requesting, Layout };
-using ProviderFactory = std::function<std::unique_ptr<ITranslationProvider>(const std::string&)>;
+using ProviderFactory =
+    std::function<std::unique_ptr<ITranslationProvider>(const std::string&, const std::string&)>;
 
 struct PreparedTranslation {
     TranslationResult result;

@@ -1,4 +1,5 @@
 #pragma once
+#include "I18n.h"
 #include <array>
 #include <string_view>
 namespace sat {
@@ -37,34 +38,34 @@ constexpr int OcrSelectionFromMode(int mode) {
             return int(i);
     return 0;
 }
-constexpr const wchar_t* OcrLanguageShortLabel(int mode) {
+inline const wchar_t* OcrLanguageShortLabel(int mode) {
     switch (mode) {
-    case OcrEnglish: return L"英语";
-    case OcrJapanese: return L"日语";
-    case OcrKorean: return L"韩语";
-    case OcrChinese: return L"中文";
-    case OcrLatin: return L"拉丁语系";
-    case OcrRussian: return L"俄语/西里尔";
-    case OcrThai: return L"泰语";
-    case OcrArabic: return L"阿拉伯语";
-    case OcrGreek: return L"希腊语";
-    case OcrDevanagari: return L"印地语";
-    default: return L"自动识别";
+    case OcrEnglish: return Tr(L"英语", L"English");
+    case OcrJapanese: return Tr(L"日语", L"Japanese");
+    case OcrKorean: return Tr(L"韩语", L"Korean");
+    case OcrChinese: return Tr(L"中文", L"Chinese");
+    case OcrLatin: return Tr(L"拉丁语系", L"Latin");
+    case OcrRussian: return Tr(L"俄语/西里尔", L"Cyrillic");
+    case OcrThai: return Tr(L"泰语", L"Thai");
+    case OcrArabic: return Tr(L"阿拉伯语", L"Arabic");
+    case OcrGreek: return Tr(L"希腊语", L"Greek");
+    case OcrDevanagari: return Tr(L"印地语", L"Hindi");
+    default: return Tr(L"自动识别", L"Auto-Detect");
     }
 }
-constexpr const wchar_t* OcrLanguageMenuLabel(int mode) {
+inline const wchar_t* OcrLanguageMenuLabel(int mode) {
     switch (mode) {
-    case OcrEnglish: return L"英语";
-    case OcrJapanese: return L"日语";
-    case OcrKorean: return L"韩语";
-    case OcrChinese: return L"中文";
-    case OcrLatin: return L"欧洲拉丁语系（法/德/西/意/葡/越等）";
-    case OcrRussian: return L"俄语 / 西里尔语系";
-    case OcrThai: return L"泰语";
-    case OcrArabic: return L"阿拉伯语";
-    case OcrGreek: return L"希腊语";
-    case OcrDevanagari: return L"印地语 / 天城文";
-    default: return L"自动识别";
+    case OcrEnglish: return Tr(L"英语", L"English");
+    case OcrJapanese: return Tr(L"日语", L"Japanese");
+    case OcrKorean: return Tr(L"韩语", L"Korean");
+    case OcrChinese: return Tr(L"中文", L"Chinese");
+    case OcrLatin: return Tr(L"欧洲拉丁语系（法/德/西/意/葡/越等）", L"European Latin (FR/DE/ES/IT/PT/VI...)");
+    case OcrRussian: return Tr(L"俄语 / 西里尔语系", L"Russian / Cyrillic");
+    case OcrThai: return Tr(L"泰语", L"Thai");
+    case OcrArabic: return Tr(L"阿拉伯语", L"Arabic");
+    case OcrGreek: return Tr(L"希腊语", L"Greek");
+    case OcrDevanagari: return Tr(L"印地语 / 天城文", L"Hindi / Devanagari");
+    default: return Tr(L"自动识别", L"Auto-Detect");
     }
 }
 constexpr const char* TargetIdFromOcrMode(int mode) {

@@ -3,6 +3,7 @@
 #include "SourceMatching.h"
 #include "TranslationPipeline.h"
 #include "common/AppIdentity.h"
+#include "common/I18n.h"
 #include "common/Secret.h"
 #include "common/Platform.h"
 #include "common/Diagnostics.h"
@@ -89,8 +90,12 @@ public:
                     if (previous[j].key &&
                         RegisterHotKey(window_, j + 1, previous[j].modifiers | MOD_NOREPEAT, previous[j].key))
                         registered_.push_back(j + 1);
-                const wchar_t* names[]{L"普通截图翻译", L"翻译上次区域", L"打开设置", L"连续翻译"};
-                return std::wstring(names[i]) + L"快捷键已被占用，设置未保存。";
+                const wchar_t* names[]{Tr(L"普通截图翻译", L"Region Translate"),
+                                       Tr(L"翻译上次区域", L"Translate Last Region"),
+                                       Tr(L"打开设置", L"Open Settings"),
+                                       Tr(L"连续翻译", L"Continuous Translate")};
+                return std::wstring(names[i]) +
+                       Tr(L"快捷键已被占用，设置未保存。", L" hotkey is already in use; settings were not saved.");
             }
             if (k.key)
                 registered_.push_back(i + 1);
@@ -111,7 +116,7 @@ class App {
     bool sessionContinuous_{};
     std::string key_;
     std::wstring recovery_;
-    std::function<std::unique_ptr<ITranslationProvider>(const std::string&)> providerFactory_;
+    ProviderFactory providerFactory_;
     std::unique_ptr<Hotkeys> hotkeys_;
     SettingsWindow settingsWindow_;
     Selection selection_;
@@ -230,7 +235,7 @@ class App {
         } catch (const AppError& e) {
             self->Error(e);
         } catch (const std::exception&) {
-            self->Error(AppError("app", "操作未完成"));
+            self->Error(AppError("app", TrU8("操作未完成", "Operation failed")));
         }
         return 0;
     }
@@ -275,7 +280,7 @@ class App {
                                                  LR_SHARED));
         if (!ni.hIcon)
             ni.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        wcsncpy_s(ni.szTip, AppName, _TRUNCATE);
+        wcsncpy_s(ni.szTip, Tr(AppName, L"Screen AI Translator"), _TRUNCATE);
         if (Shell_NotifyIconW(trayAdded_ ? NIM_MODIFY : NIM_ADD, &ni))
             trayAdded_ = true;
     }
@@ -373,10 +378,10 @@ class App {
         stableCount_ = 0;
         SetTimer(window_, PollTimer, 100, nullptr);
     }
-    void EnterContinuousWaiting(const wchar_t* badgeText = L"连续翻译中 · 等待翻页") {
+    void EnterContinuousWaiting(const wchar_t* badgeText = nullptr) {
         continuous_ = ContinuousState::Waiting;
         SetStage(Stage::Idle);
-        ShowContinuousBadge(badgeText);
+        ShowContinuousBadge(badgeText ? badgeText : Tr(L"连续翻译中 · 等待翻页", L"Continuous · Waiting for page turn"));
         ResetContinuousStability();
     }
     void ExitContinuous() {
@@ -402,7 +407,7 @@ class App {
             progress_.Close();
             SetStage(Stage::Idle);
             continuous_ = ContinuousState::Displaying;
-            ShowContinuousBadge(L"连续翻译异常 · " + message);
+            ShowContinuousBadge(std::wstring(Tr(L"连续翻译异常 · ", L"Continuous error · ")) + message);
             return;
         }
         Notice(message);
@@ -470,7 +475,7 @@ class App {
         worker_.Cancel();
         if (apiActive_) {
             apiActive_ = false;
-            settingsWindow_.ApiFinished({}, L"API 操作已取消。", false);
+            settingsWindow_.ApiFinished({}, Tr(L"API 操作已取消。", L"API operation cancelled."), false);
         }
         selection_.Close();
         CloseOverlay();
@@ -514,7 +519,7 @@ class App {
                         throw;
                     } catch (...) {
                         capture.End("error");
-                        throw AppError("capture", "屏幕截图失败");
+                        throw AppError("capture", TrU8("屏幕截图失败", "Screen capture failed"));
                     }
                 } else if (recordBaseline) {
                     DwmFlush();
@@ -542,7 +547,7 @@ class App {
             } catch (...) {
                 Post([this, id] {
                     if (id == generation_)
-                        Error(AppError("translation", "翻译处理失败"));
+                        Error(AppError("translation", TrU8("翻译处理失败", "Translation processing failed")));
                 });
             }
         });
@@ -579,7 +584,7 @@ class App {
             stableCount_ = 0;
             continuous_ = ContinuousState::Waiting;
             SetStage(Stage::Idle);
-            ShowContinuousBadge(L"连续翻译中 · 检测到画面变化");
+            ShowContinuousBadge(Tr(L"连续翻译中 · 检测到画面变化", L"Continuous · Screen change detected"));
             return;
         }
         if (continuous_ != ContinuousState::Waiting)
@@ -597,7 +602,7 @@ class App {
                 lastSample_.reset();
                 stableCount_ = 0;
                 continuous_ = ContinuousState::Translating;
-                ShowContinuousBadge(L"连续翻译中 · 正在识别文字...");
+                ShowContinuousBadge(Tr(L"连续翻译中 · 正在识别文字...", L"Continuous · Recognizing text..."));
                 SetStage(Stage::Capture);
                 RunTranslationTask(++generation_, currentMonitor_, anchor_);
             }
@@ -647,7 +652,7 @@ class App {
         auto id = generation_;
         if (key_.empty()) {
             ShowSettings();
-            Notice(L"请先在 API 页面填写密钥并保存设置");
+            Notice(Tr(L"请先在 API 页面填写密钥并保存设置", L"Please enter your API key in Connection settings and save"));
             return;
         }
         auto monitors = EnumerateMonitors();
@@ -745,7 +750,7 @@ class App {
                 capture.End("error");
                 Post([this, id] {
                     if (id == generation_)
-                        Error(AppError("capture", "屏幕截图失败"));
+                        Error(AppError("capture", TrU8("屏幕截图失败", "Screen capture failed")));
                 });
             }
         });
@@ -762,10 +767,12 @@ class App {
                     // One fixed line per stage: the recognition pass names itself, and the request that
                     // follows reports translation. Placement finishes so quickly that it keeps the last line.
                     if (phase == TranslationPhase::Recognizing) {
-                        progress_.SetProgressText(L"文字识别中 · 点击 × 取消");
+                        progress_.SetProgressText(
+                            Tr(L"文字识别中 · 点击 × 取消", L"Recognizing text · Click × to cancel"));
                         SetStage(Stage::Preprocessing);
                     } else if (phase == TranslationPhase::Requesting) {
-                        progress_.SetProgressText(L"正在翻译内容 · 可点击「关闭」或按 Esc 取消");
+                        progress_.SetProgressText(Tr(L"正在翻译内容 · 可点击「关闭」或按 Esc 取消",
+                                                     L"Translating · Click Close or press Esc to cancel"));
                         SetStage(Stage::Requesting);
                     } else {
                         SetStage(Stage::Layout);
@@ -804,12 +811,13 @@ class App {
     }
     void RetranslateOverlay(int newOcrMode, const std::string& newTargetLanguage) {
         if (key_.empty()) {
-            overlay_.SetWarning(L"请先在设置中填写密钥");
+            overlay_.SetWarning(Tr(L"请先在设置中填写密钥", L"Please enter your API key in Settings"));
             return;
         }
         auto sourceImage = overlay_.SourceImage();
         if (!sourceImage || sourceImage->width <= 0 || sourceImage->height <= 0 || !Valid(anchor_)) {
-            overlay_.SetWarning(L"当前视图缺少原图，请重新框选");
+            overlay_.SetWarning(
+                Tr(L"当前视图缺少原图，请重新框选", L"Original image unavailable; please select region again"));
             return;
         }
         Settings updated = settings_;
@@ -870,7 +878,7 @@ class App {
             } catch (...) {
                 Post([this, id] {
                     if (id == generation_)
-                        Error(AppError("translation", "屏幕翻译失败"));
+                        Error(AppError("translation", TrU8("屏幕翻译失败", "Screen translation failed")));
                 });
             }
         });
@@ -885,10 +893,11 @@ class App {
                 progress_.Close();
                 SetStage(Stage::Idle);
                 continuous_ = ContinuousState::Displaying;
-                ShowContinuousBadge(L"连续翻译中 · 当前区域未识别到文字");
+                ShowContinuousBadge(
+                    Tr(L"连续翻译中 · 当前区域未识别到文字", L"Continuous · No text detected in region"));
                 return;
             }
-            Notice(L"未识别到文字");
+            Notice(Tr(L"未识别到文字", L"No text detected"));
             return;
         }
         const auto& result = prepared.result;
@@ -954,14 +963,14 @@ class App {
             context_.Add(result, options.contextSize);
             SetTimer(window_, ContextTimer, 30 * 60 * 1000, nullptr);
         }
-        settingsWindow_.Status(std::wstring(result.untranslatedSegments || result.ignoredSegments
-                                                ? L"翻译结果含异常 · "
-                                                : L"翻译完成 · ") +
-                               (textOnly ? L"文字翻译" : L"视觉翻译 + 本地定位") + L" · OCR " +
-                               std::to_wstring(ocrMs) +
-                               L" ms · API " + std::to_wstring(apiMs) + L" ms · 请求 " +
-                               std::to_wstring(result.requestCount) + L" 次 · 本次处理 " +
-                               std::to_wstring(total) + L" ms");
+        settingsWindow_.Status(
+            std::wstring(result.untranslatedSegments || result.ignoredSegments
+                             ? Tr(L"翻译结果含异常 · ", L"Completed with warnings · ")
+                             : Tr(L"翻译完成 · ", L"Done · ")) +
+            (textOnly ? Tr(L"文字翻译", L"OCR Text") : Tr(L"视觉翻译 + 本地定位", L"Vision + Local Layout")) +
+            L" · OCR " + std::to_wstring(ocrMs) + L" ms · API " + std::to_wstring(apiMs) +
+            Tr(L" ms · 请求 ", L" ms · Requests ") + std::to_wstring(result.requestCount) +
+            Tr(L" 次 · 本次处理 ", L" · Total ") + std::to_wstring(total) + L" ms");
         display.End();
     }
     // One vision pass over the same selection. The request reads the captured image directly, carries its
@@ -969,16 +978,17 @@ class App {
     // writes nothing to the settings, so the next translation runs the recognition route again.
     void RequestAiView() {
         if (key_.empty()) {
-            overlay_.SetWarning(L"请先在设置中填写密钥");
+            overlay_.SetWarning(Tr(L"请先在设置中填写密钥", L"Please enter your API key in Settings"));
             return;
         }
         if (!Valid(anchor_)) {
-            overlay_.SetWarning(L"请先框选区域");
+            overlay_.SetWarning(Tr(L"请先框选区域", L"Please select a region first"));
             return;
         }
         auto sourceImage = overlay_.SourceImage();
         if (!sourceImage || sourceImage->width <= 0 || sourceImage->height <= 0) {
-            overlay_.SetWarning(L"当前视图缺少原图，请重新框选");
+            overlay_.SetWarning(
+                Tr(L"当前视图缺少原图，请重新框选", L"Original image unavailable; please select region again"));
             return;
         }
         const auto id = generation_;
@@ -998,12 +1008,13 @@ class App {
                 // smaller than that uploads at its captured size.
                 routed.quality = 1;
                 const auto connection = SelectTranslationConnection(routed);
-                auto provider = providerFactory_(connection.provider);
+                auto provider = providerFactory_(connection.provider, connection.model);
                 auto data = Base64(EncodeJpeg(cropped, routed.quality, stop));
                 auto result = provider->TranslateLocated(data, {}, connection, secret->value, stop, {});
                 FlagUntranslatedPassages(result);
                 if (result.segments.empty())
-                    throw AppError("translation", "模型没有返回可翻译文字");
+                    throw AppError("translation",
+                                   TrU8("模型没有返回可翻译文字", "Model returned no translatable text"));
                 // A vision answer describes passages, the local detector describes screen rows. Pairing
                 // them adopts the measured rows wherever both agree, which is the placement the main line
                 // already uses; passages only the model sees keep its rectangle.
@@ -1021,6 +1032,10 @@ class App {
                         auto report =
                             AttachSourceGeometry(result, cropped.width, cropped.height, detected.regions);
                         result.uncoveredLines = std::move(report.uncoveredLines);
+                        for (const auto& src : detected.regions)
+                            if (!src.text.empty() && Valid(src.rect))
+                                result.ocrSpans.push_back(
+                                    {src.text, src.rect, src.lines, src.lineHeight, src.obb});
                     }
                 } catch (const Cancelled&) {
                     throw;
@@ -1056,7 +1071,8 @@ class App {
             } catch (...) {
                 Post([this, id] {
                     if (id == generation_)
-                        overlay_.SetWarning(L"AI 识图未完成，请重试");
+                        overlay_.SetWarning(
+                            Tr(L"AI 识图未完成，请重试", L"AI vision translation failed; please retry"));
                 });
             }
         });
@@ -1064,7 +1080,8 @@ class App {
     std::wstring Apply(const Settings& next, const std::string& key) {
         ValidateSettings(next);
         if (!next.tray && !next.hotkeys[2].key)
-            return L"关闭托盘前，请设置“打开设置”快捷键。";
+            return Tr(L"关闭托盘前，请设置“打开设置”快捷键。",
+                      L"Set an 'Open Settings' hotkey before hiding the tray icon.");
         Settings updated = next;
         updated.encryptedKey = ProtectSecret(key);
         auto hotkeyError = hotkeys_->Apply(updated);
@@ -1118,22 +1135,25 @@ class App {
                 std::wstring message;
                 if (fetch) {
                     models = FetchModels(options, secret->value, stop);
-                    message = L"已获取 " + std::to_wstring(models.size()) +
-                              L" 个模型。请选择模型，再点击测试 API；模型列表不代表图片识别能力。";
+                    message =
+                        Tr(L"已获取 ", L"Fetched ") + std::to_wstring(models.size()) +
+                        Tr(L" 个模型。请选择模型，再点击测试 API；模型列表不代表图片识别能力。",
+                           L" models. Select a model and click Test API; listing does not guarantee vision support.");
                 } else {
                     TranslationResult result;
                     if (EffectiveTranslationMode(options) == TranslationAiVision) {
                         auto vision = SelectTranslationConnection(options);
                         result = TestVisionApi(vision, secret->value, stop);
-                        message = L"AI 识图翻译连接自检通过。";
+                        message = Tr(L"AI 识图翻译连接自检通过。", L"AI vision connection test passed.");
                     } else {
                         result = TestTextApi(options, secret->value, stop);
-                        message = L"文字翻译连接自检通过。";
+                        message = Tr(L"文字翻译连接自检通过。", L"Text translation connection test passed.");
                     }
                     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - started)
                                   .count();
-                    message += L"耗时 " + std::to_wstring(ms) + L" ms。";
+                    message += Tr(L"耗时 ", L" Elapsed: ") + std::to_wstring(ms) +
+                               Tr(L" ms。", L" ms.");
                     for (const auto& segment : result.segments) {
                         message += L"\r\n" + Wide(segment.original) + L" → " + Wide(segment.translated);
                         if (message.size() > 1200)
@@ -1142,10 +1162,36 @@ class App {
                 }
                 CheckStop(stop);
                 diagnostic.End();
-                Post([this, id, fetch, models = std::move(models), message] {
+                Post([this, id, fetch, options, models = std::move(models), message] {
                     if (id != generation_)
                         return;
                     apiActive_ = false;
+                    if (fetch && !models.empty()) {
+                        bool cached = false;
+                        if (options.provider == settings_.provider && options.baseUrl == settings_.baseUrl) {
+                            auto& profile = settings_.connectionProfiles[options.provider];
+                            if (profile.baseUrl.empty()) {
+                                profile.baseUrl = settings_.baseUrl;
+                                profile.model = settings_.model;
+                                profile.encryptedKey = settings_.encryptedKey;
+                                profile.serviceRegion = settings_.serviceRegion;
+                                profile.requestParameters = settings_.requestParameters;
+                            }
+                            profile.models = models;
+                            cached = true;
+                        } else if (auto it = settings_.connectionProfiles.find(options.provider);
+                                   it != settings_.connectionProfiles.end() &&
+                                   it->second.baseUrl == options.baseUrl) {
+                            it->second.models = models;
+                            cached = true;
+                        }
+                        if (cached) {
+                            try {
+                                store_.SaveSettings(settings_);
+                            } catch (...) {
+                            }
+                        }
+                    }
                     settingsWindow_.ApiFinished(models, message, fetch);
                 });
             } catch (const Cancelled&) {
@@ -1157,7 +1203,7 @@ class App {
                     if (id != generation_)
                         return;
                     apiActive_ = false;
-                    settingsWindow_.ApiFinished({}, L"操作失败：" + message, fetch);
+                    settingsWindow_.ApiFinished({}, std::wstring(Tr(L"操作失败：", L"Failed: ")) + message, fetch);
                 });
             } catch (...) {
                 diagnostic.End("error");
@@ -1165,7 +1211,11 @@ class App {
                     if (id != generation_)
                         return;
                     apiActive_ = false;
-                    settingsWindow_.ApiFinished({}, L"操作失败，请检查 API 地址、密钥和所选模型。", fetch);
+                    settingsWindow_.ApiFinished(
+                        {},
+                        Tr(L"操作失败，请检查 API 地址、密钥和所选模型。",
+                           L"Operation failed. Check API Base URL, key, and selected model."),
+                        fetch);
                 });
             }
         });
@@ -1220,6 +1270,7 @@ class App {
             if (settings_.traceEnabled != TraceEnabled())
                 InitializeTrace(store_.Root() / L"logs" / L"trace", settings_.traceEnabled, 30);
         };
+        cb.uiLanguageChanged = [this](const std::string&) { UpdateTray(); };
         cb.exportLogs = [this](HWND owner) { return ExportRecentLogs(owner); };
         cb.action = [this](SettingsAction action) {
             switch (action) {
@@ -1244,10 +1295,10 @@ class App {
     void TrayMenu() {
         HMENU menu = CreatePopupMenu();
         if (!menu)
-            throw AppError("tray", "无法创建托盘菜单");
-        AppendMenuW(menu, MF_STRING, OpenSettings, L"打开设置");
-        AppendMenuW(menu, MF_STRING, OpenLogs, L"导出日志");
-        AppendMenuW(menu, MF_STRING, ExitApp, L"退出");
+            throw AppError("tray", TrU8("无法创建托盘菜单", "Failed to create tray menu"));
+        AppendMenuW(menu, MF_STRING, OpenSettings, Tr(L"打开设置", L"Open Settings"));
+        AppendMenuW(menu, MF_STRING, OpenLogs, Tr(L"导出日志", L"Export Logs"));
+        AppendMenuW(menu, MF_STRING, ExitApp, Tr(L"退出", L"Exit"));
         POINT pt{};
         GetCursorPos(&pt);
         SetForegroundWindow(window_);
@@ -1259,19 +1310,24 @@ class App {
     std::wstring ExportRecentLogs(HWND parent = nullptr) {
         const auto logsRoot = store_.Root() / L"logs";
         if (!HasExportableTraces(logsRoot))
-            return L"当前暂无可导出的翻译日志，请先开启“记录日志”并进行翻译。";
+            return Tr(L"当前暂无可导出的翻译日志，请先开启“记录日志”并进行翻译。",
+                      L"No translation logs available. Enable Record Logs and run a translation first.");
         SYSTEMTIME st{};
         GetLocalTime(&st);
         wchar_t fileBuf[32768]{};
-        swprintf_s(fileBuf, L"翻译日志-%04u%02u%02u-%02u%02u%02u.zip", st.wYear, st.wMonth, st.wDay,
-                   st.wHour, st.wMinute, st.wSecond);
+        swprintf_s(fileBuf,
+                   IsEnglishUi() ? L"translation-logs-%04u%02u%02u-%02u%02u%02u.zip"
+                                 : L"翻译日志-%04u%02u%02u-%02u%02u%02u.zip",
+                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
         OPENFILENAMEW ofn{sizeof(ofn)};
         ofn.hwndOwner = parent && IsWindow(parent) ? parent : window_;
-        ofn.lpstrFilter = L"ZIP 压缩包 (*.zip)\0*.zip\0全部文件 (*.*)\0*.*\0";
+        ofn.lpstrFilter = Tr(L"ZIP 压缩包 (*.zip)\0*.zip\0全部文件 (*.*)\0*.*\0",
+                             L"ZIP Archives (*.zip)\0*.zip\0All Files (*.*)\0*.*\0");
         ofn.lpstrFile = fileBuf;
         ofn.nMaxFile = DWORD(std::size(fileBuf));
         ofn.lpstrDefExt = L"zip";
-        ofn.lpstrTitle = L"选择翻译日志保存位置（导出最近 30 次）";
+        ofn.lpstrTitle = Tr(L"选择翻译日志保存位置（导出最近 30 次）",
+                            L"Save Translation Logs (Up to 30 Recent Traces)");
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if (!GetSaveFileNameW(&ofn))
             return {};
@@ -1280,8 +1336,9 @@ class App {
             outPath += L".zip";
         const auto res = ExportRecentTracesArchive(logsRoot, outPath, 30);
         if (res.sessions > 0)
-            return L"已导出最近 " + std::to_wstring(res.sessions) + L" 次翻译日志至：" + outPath.wstring();
-        return L"已导出诊断日志至：" + outPath.wstring();
+            return Tr(L"已导出最近 ", L"Exported ") + std::to_wstring(res.sessions) +
+                   Tr(L" 次翻译日志至：", L" recent trace(s) to: ") + outPath.wstring();
+        return std::wstring(Tr(L"已导出诊断日志至：", L"Exported diagnostic logs to: ")) + outPath.wstring();
     }
     void Action(int action) {
         switch (action) {
@@ -1304,7 +1361,8 @@ class App {
             } catch (const AppError& e) {
                 Notice(Wide(e.what()));
             } catch (...) {
-                Notice(L"导出日志失败，请检查保存路径权限。");
+                Notice(Tr(L"导出日志失败，请检查保存路径权限。",
+                          L"Failed to export logs. Check write permissions."));
             }
             break;
         }
@@ -1407,7 +1465,7 @@ class App {
 public:
     explicit App(
         bool background, std::filesystem::path dataRoot = {},
-        std::function<std::unique_ptr<ITranslationProvider>(const std::string&)> factory = CreateProvider,
+        ProviderFactory factory = CreateProvider,
         std::function<bool(const std::string&)> idleRestart = {}, std::string resume = {})
         : migrateStartup_(dataRoot.empty()), store_(std::move(dataRoot)),
           providerFactory_(std::move(factory)), background_(background), idleRestart_(std::move(idleRestart)),
@@ -1425,9 +1483,10 @@ public:
         try {
             settings_ = store_.LoadSettings();
         } catch (const AppError&) {
-            recovery_ =
-                L"配置读取失败；请检查 %LOCALAPPDATA%\\ScreenAITranslator\\config.json，原文件已保留。";
+            recovery_ = Tr(L"配置读取失败；请检查 %LOCALAPPDATA%\\ScreenAITranslator\\config.json，原文件已保留。",
+                           L"Failed to read config; check %LOCALAPPDATA%\\ScreenAITranslator\\config.json. Original file kept.");
         }
+        SetUiLanguage(settings_.uiLanguage);
         // Payload tracing shares the log root; every screen translation adds one directory there.
         InitializeTrace(store_.Root() / L"logs" / L"trace", settings_.traceEnabled, 30);
         try {
@@ -1438,7 +1497,8 @@ public:
         try {
             key_ = UnprotectSecret(settings_.encryptedKey);
         } catch (const AppError&) {
-            recovery_ = L"无法解密 API Key，请重新填写并保存。";
+            recovery_ = Tr(L"无法解密 API Key，请重新填写并保存。",
+                           L"Cannot decrypt API key; please re-enter and save.");
         }
         RestoreIdle();
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
@@ -1463,7 +1523,8 @@ public:
         const bool registeredStartup =
             RegGetValueW(HKEY_CURRENT_USER, startupPath, L"ScreenAITranslator", RRF_RT_REG_SZ, nullptr,
                          startupCommand, &bytes) == ERROR_SUCCESS;
-        if (!std::filesystem::exists(store_.Root() / L"config.json")) {
+        const bool firstConfig = !std::filesystem::exists(store_.Root() / L"config.json");
+        if (firstConfig) {
             settings_.startup = registeredStartup;
         }
         if (migrateStartup_ && registeredStartup) {
@@ -1475,13 +1536,20 @@ public:
                     SetStartup(true, executable);
                 } catch (const AppError& e) {
                     if (recovery_.empty())
-                        recovery_ = L"开机启动项更新失败，请重新保存设置。";
+                        recovery_ = Tr(L"开机启动项更新失败，请重新保存设置。",
+                                       L"Startup entry update failed; please save settings again.");
                     DiagnosticEvent("startup_migration_failed", {{"error", Sanitize(e.what(), key_)}});
                 }
             }
         }
         if (!settings_.tray && !settings_.hotkeys[2].key)
             settings_.tray = true;
+        if (firstConfig && recovery_.empty()) {
+            try {
+                store_.SaveSettings(settings_);
+            } catch (...) {
+            }
+        }
         UpdateTray();
         const auto now = GetTickCount64();
         if (context_.ExpiresAt() > now)

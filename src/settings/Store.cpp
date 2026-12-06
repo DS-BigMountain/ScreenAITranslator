@@ -171,6 +171,7 @@ std::string UnprotectSecret(const std::string& encrypted) {
 }
 
 void ValidateSettings(const Settings& s) {
+    Require(s.uiLanguage == "zh-CN" || s.uiLanguage == "en", "Invalid UI language");
     (void)FindTextTarget(s.textTargetLanguage);
     (void)FindTextTarget(s.screenTargetLanguage);
     if (!s.sourceLanguage.empty() && s.sourceLanguage != "auto")
@@ -188,6 +189,9 @@ void ValidateSettings(const Settings& s) {
                         profile.baseUrl.find(L'\0') == std::wstring::npos,
                     "Invalid saved connection address");
             Require(profile.model.empty() || Plain(profile.model, 256), "Invalid saved connection model");
+            Require(profile.models.size() <= 4096, "Too many cached models");
+            for (const auto& cachedModel : profile.models)
+                Require(Plain(cachedModel, 256), "Invalid saved cached model");
             Require(profile.serviceRegion.size() <= 64 &&
                         std::all_of(profile.serviceRegion.begin(), profile.serviceRegion.end(),
                                     [](unsigned char c) { return std::isalnum(c) || c == '-'; }),
@@ -263,7 +267,9 @@ void ValidateSettings(const Settings& s) {
 
 Settings Store::LoadSettings() {
     std::lock_guard lock(storeMutex);
-    const auto j = ReadJson(root_ / L"config.json");
+    const auto configPath = root_ / L"config.json";
+    const bool firstRun = !std::filesystem::exists(configPath);
+    const auto j = ReadJson(configPath);
     Settings s;
     try {
         for (auto field : {"startup", "tray", "contextEnabled", "traceEnabled", "autoFont", "matchTextColor",
@@ -279,6 +285,7 @@ Settings Store::LoadSettings() {
         READ_FIELD(startup);
         READ_FIELD(tray);
         READ_FIELD(textCtrlEnter);
+        READ_FIELD(uiLanguage);
         READ_FIELD(textTargetLanguage);
         READ_FIELD(screenTargetLanguage);
         READ_FIELD(sourceLanguage);
@@ -308,6 +315,8 @@ Settings Store::LoadSettings() {
         READ_FIELD(proxyMode);
         READ_FIELD(translateAll);
 #undef READ_FIELD
+        if (s.provider == "qwen-mt")
+            s.provider = "qwen";
         if (!j.contains("translationMode") && j.contains("ocrMode")) {
             s.translationMode = s.ocrMode == OcrAuto || s.ocrMode == OcrDirectVision ? TranslationAiVision
                                                                                      : TranslationOcrText;
@@ -321,15 +330,30 @@ Settings Store::LoadSettings() {
             if (!j.contains(field))
                 return;
             const auto& entries = j.at(field);
-            Require(entries.is_object() && entries.size() <= ProviderPresets().size(),
+            Require(entries.is_object() && entries.size() <= ProviderPresets().size() + 1,
                     "Invalid connection profiles");
             for (auto it = entries.begin(); it != entries.end(); ++it) {
+                std::string id = it.key();
+                if (id == "qwen-mt")
+                    id = "qwen";
                 const auto& p = it.value();
                 Require(p.is_object(), "Invalid connection profile");
-                profiles[it.key()] = {
+                ConnectionProfile loaded{
                     Wide(p.at("baseUrl").get<std::string>()), p.at("model").get<std::string>(),
                     p.at("encryptedKey").get<std::string>(), p.value("serviceRegion", std::string{}),
-                    p.value("requestParameters", std::string{"{}"})};
+                    p.value("requestParameters", std::string{"{}"}), {}};
+                if (p.contains("models")) {
+                    const auto& list = p.at("models");
+                    Require(list.is_array() && list.size() <= 4096, "Invalid cached models");
+                    for (const auto& item : list) {
+                        Require(item.is_string(), "Invalid cached model entry");
+                        loaded.models.push_back(item.get<std::string>());
+                    }
+                }
+                if (it.key() == "qwen-mt" && profiles.contains("qwen") &&
+                    (!profiles["qwen"].encryptedKey.empty() || !profiles["qwen"].model.empty()))
+                    continue;
+                profiles[id] = std::move(loaded);
             }
         };
         readProfiles("connectionProfiles", s.connectionProfiles);
@@ -343,6 +367,17 @@ Settings Store::LoadSettings() {
                                 keys.at(i).at(field).get<long long>() <= 255,
                             "Invalid saved hotkey value");
                 s.hotkeys[i] = {keys.at(i).at("modifiers").get<UINT>(), keys.at(i).at("key").get<UINT>()};
+            }
+        }
+        if (firstRun) {
+            wchar_t installLang[32]{};
+            DWORD langBytes = sizeof(installLang);
+            if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\ScreenAITranslator", L"FirstInstallLanguage",
+                             RRF_RT_REG_SZ, nullptr, installLang, &langBytes) == ERROR_SUCCESS &&
+                std::wstring_view(installLang) == L"en") {
+                s.uiLanguage = "en";
+                s.screenTargetLanguage = "en";
+                s.textTargetLanguage = "en";
             }
         }
         ValidateSettings(s);
@@ -361,6 +396,7 @@ void Store::SaveSettings(const Settings& s) {
     WRITE_FIELD(startup);
     WRITE_FIELD(tray);
     WRITE_FIELD(textCtrlEnter);
+    WRITE_FIELD(uiLanguage);
     WRITE_FIELD(textTargetLanguage);
     WRITE_FIELD(screenTargetLanguage);
     WRITE_FIELD(sourceLanguage);
@@ -396,12 +432,16 @@ void Store::SaveSettings(const Settings& s) {
     j["proxyAddress"] = Utf8(s.proxyAddress);
     auto writeProfiles = [&](const char* field, const auto& profiles) {
         j[field] = Json::object();
-        for (const auto& [id, p] : profiles)
-            j[field][id] = {{"baseUrl", Utf8(p.baseUrl)},
-                            {"model", p.model},
-                            {"encryptedKey", p.encryptedKey},
-                            {"serviceRegion", p.serviceRegion},
-                            {"requestParameters", p.requestParameters}};
+        for (const auto& [id, p] : profiles) {
+            auto entry = Json{{"baseUrl", Utf8(p.baseUrl)},
+                              {"model", p.model},
+                              {"encryptedKey", p.encryptedKey},
+                              {"serviceRegion", p.serviceRegion},
+                              {"requestParameters", p.requestParameters}};
+            if (!p.models.empty())
+                entry["models"] = p.models;
+            j[field][id] = std::move(entry);
+        }
     };
     writeProfiles("connectionProfiles", s.connectionProfiles);
     for (const auto& h : s.hotkeys)
@@ -409,6 +449,7 @@ void Store::SaveSettings(const Settings& s) {
     std::lock_guard lock(storeMutex);
     (void)ReadJson(root_ / L"config.json"); // Never overwrite malformed input with defaults.
     AtomicWrite(root_ / L"config.json", j.dump(2), true);
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\ScreenAITranslator", L"FirstInstallLanguage");
 }
 
 PersistentState Store::LoadState() {
