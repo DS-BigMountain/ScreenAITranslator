@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -139,8 +140,10 @@ struct Model {
     // RapidOCR conversions both declare 48. A pinned width disables the aspect-ratio path.
     int InputHeight(int fallback) const { return inputShape[2] > 0 ? int(inputShape[2]) : fallback; }
     int InputWidth() const { return inputShape[3] > 0 ? int(inputShape[3]) : 0; }
-    Ort::Value Run(std::vector<float>& pixels, int width, int height, Ort::RunOptions& options) {
-        std::array<int64_t, 4> shape{1, 3, height, width};
+    bool SupportsBatch() const { return inputShape[0] <= 0; }
+    Ort::Value RunBatch(std::vector<float>& pixels, int batch, int width, int height,
+                        Ort::RunOptions& options) {
+        std::array<int64_t, 4> shape{batch, 3, height, width};
         auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         auto tensor =
             Ort::Value::CreateTensor<float>(memory, pixels.data(), pixels.size(), shape.data(), shape.size());
@@ -149,18 +152,21 @@ struct Model {
         auto values = session.Run(options, ins, &tensor, 1, outs, 1);
         return std::move(values[0]);
     }
+    Ort::Value Run(std::vector<float>& pixels, int width, int height, Ort::RunOptions& options) {
+        return RunBatch(pixels, 1, width, height, options);
+    }
 };
 struct Engine {
     std::unique_ptr<Ort::Env> env;
     std::unique_ptr<Ort::SessionOptions> options;
-    std::unique_ptr<Model> detector, recognizer, classifier;
-    int recognizerMode{-1};
-    std::string detectorVariant, recognizerVariant;
+    std::unique_ptr<Model> detector, primaryRecognizer, auxRecognizer, classifier;
+    int primaryRecognizerMode{-1}, auxRecognizerMode{-1}, recognizerMode{-1};
+    std::string detectorVariant, primaryRecognizerVariant, auxRecognizerVariant, recognizerVariant;
     // Text-line orientation accepts its exported shape; RapidOCR conversions use 80x160
     // while older PaddleOCR classifiers export 48x192.
     int orientationHeight{80}, orientationWidth{160};
     bool orientationShapeKnown{false}, orientationChecked{false};
-    Engine() {
+    explicit Engine(bool loadDetector = true) {
         const auto root = AppDirectory();
         // Retain one DLL reference for ORT's process-wide callbacks, not one per capture.
         static const HMODULE module =
@@ -176,36 +182,58 @@ struct Engine {
         Ort::InitApi(api);
         env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_ERROR, "ScreenAITranslator");
         options = std::make_unique<Ort::SessionOptions>();
-        options->SetIntraOpNumThreads(4);
+        const int intraThreads =
+            std::clamp(int(std::thread::hardware_concurrency() / 2), 4, 8);
+        options->SetIntraOpNumThreads(intraThreads);
         options->SetInterOpNumThreads(1);
         options->SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         // Dynamic screenshot sizes otherwise grow a per-session arena to the largest
         // inference and keep those pages committed after every translation.
         options->DisableMemPattern();
         options->DisableCpuMemArena();
-        auto picked = PickModel(root, {{L"models/det-server.onnx", "server"}, {L"models/det.onnx", "mobile"}});
-        detectorVariant = picked.variant;
-        DiagnosticEvent("ocr_detector_selected", {{"model", detectorVariant}});
-        detector = std::make_unique<Model>(*env, *options, picked.path, false);
+        if (loadDetector) {
+            auto picked =
+                PickModel(root, {{L"models/det-server.onnx", "server"}, {L"models/det.onnx", "mobile"}});
+            detectorVariant = picked.variant;
+            DiagnosticEvent("ocr_detector_selected", {{"model", detectorVariant}});
+            detector = std::make_unique<Model>(*env, *options, picked.path, false);
+        }
+    }
+    bool HasRecognizer(int mode) const {
+        return (primaryRecognizer && primaryRecognizerMode == mode) ||
+               (auxRecognizer && auxRecognizerMode == mode);
     }
     Model& Recognizer(int mode) {
-        // Reuse the much smaller line-recognition workspace only within this request.
-        // It is destroyed with the recognizer before returning to the cloud pipeline.
+        // Retain the primary recognizer alongside one auxiliary probe slot for the lifetime
+        // of this request so language probing never evicts and reloads the primary model.
         options->EnableCpuMemArena();
-        if (recognizerMode != mode) {
-            recognizer.reset();
-            recognizerVariant.clear();
+        if (primaryRecognizer && primaryRecognizerMode == mode) {
+            recognizerMode = mode;
+            recognizerVariant = primaryRecognizerVariant;
+            return *primaryRecognizer;
         }
-        if (!recognizer) {
-            const auto root = AppDirectory();
-            const ModelFile picked = PickModel(root, RecognizerCandidates(mode));
-            recognizer = std::make_unique<Model>(*env, *options, picked.path, true);
-            recognizerVariant = picked.variant;
-            DiagnosticEvent("ocr_recognizer_selected",
-                            {{"model", recognizerVariant}, {"ocr_mode", mode}});
+        if (auxRecognizer && auxRecognizerMode == mode) {
+            recognizerMode = mode;
+            recognizerVariant = auxRecognizerVariant;
+            return *auxRecognizer;
         }
+        const auto root = AppDirectory();
+        const ModelFile picked = PickModel(root, RecognizerCandidates(mode));
+        auto loaded = std::make_unique<Model>(*env, *options, picked.path, true);
+        DiagnosticEvent("ocr_recognizer_selected", {{"model", picked.variant}, {"ocr_mode", mode}});
         recognizerMode = mode;
-        return *recognizer;
+        recognizerVariant = picked.variant;
+        if (!primaryRecognizer) {
+            primaryRecognizer = std::move(loaded);
+            primaryRecognizerMode = mode;
+            primaryRecognizerVariant = picked.variant;
+            return *primaryRecognizer;
+        }
+        auxRecognizer.reset();
+        auxRecognizer = std::move(loaded);
+        auxRecognizerMode = mode;
+        auxRecognizerVariant = picked.variant;
+        return *auxRecognizer;
     }
     // Missing or unusable orientation weights degrade to horizontal-only recognition.
     Model* Classifier() {
@@ -1188,27 +1216,40 @@ std::vector<RECT> Boxes(const Ort::Value& output, const Image& image, DbParams p
         boxes.push_back(d.rect);
     return boxes;
 }
-std::pair<std::string, float> Decode(const Ort::Value& output, const std::vector<std::string>& alphabet) {
+std::vector<std::pair<std::string, float>> DecodeBatch(const Ort::Value& output,
+                                                       const std::vector<std::string>& alphabet,
+                                                       int expectedBatch) {
     auto shape = output.GetTensorTypeAndShapeInfo().GetShape();
-    if (shape.size() != 3 || shape[0] != 1 || shape[1] < 1 || shape[2] != int64_t(alphabet.size()))
+    if (shape.size() != 3 || shape[0] != expectedBatch || shape[1] < 1 ||
+        shape[2] != int64_t(alphabet.size()))
         throw AppError("ocr", "Recognition dictionary mismatch");
     const float* data = output.GetTensorData<float>();
-    std::string text;
-    int64_t previous = -1;
-    double confidence = 0;
-    size_t count = 0;
-    for (int64_t t = 0; t < shape[1]; ++t) {
-        auto row = data + t * shape[2];
-        auto best = std::max_element(row, row + shape[2]);
-        int64_t index = best - row;
-        if (index && index != previous) {
-            text += alphabet[size_t(index)];
-            confidence += *best;
-            ++count;
+    const int64_t steps = shape[1], vocab = shape[2];
+    std::vector<std::pair<std::string, float>> results;
+    results.reserve(size_t(expectedBatch));
+    for (int b = 0; b < expectedBatch; ++b) {
+        const float* item = data + int64_t(b) * steps * vocab;
+        std::string text;
+        int64_t previous = -1;
+        double confidence = 0;
+        size_t count = 0;
+        for (int64_t t = 0; t < steps; ++t) {
+            const float* row = item + t * vocab;
+            auto best = std::max_element(row, row + vocab);
+            int64_t index = best - row;
+            if (index && index != previous) {
+                text += alphabet[size_t(index)];
+                confidence += *best;
+                ++count;
+            }
+            previous = index;
         }
-        previous = index;
+        results.emplace_back(std::move(text), count ? float(confidence / count) : 0.f);
     }
-    return {text, count ? float(confidence / count) : 0.f};
+    return results;
+}
+std::pair<std::string, float> Decode(const Ort::Value& output, const std::vector<std::string>& alphabet) {
+    return std::move(DecodeBatch(output, alphabet, 1)[0]);
 }
 void AppendUtf8(std::string& out, char32_t code) {
     if (code < 0x80) {
@@ -1260,6 +1301,55 @@ bool HasGreekScript(std::string_view utf8) {
     }
     return false;
 }
+bool HasGreekWord(std::string_view utf8) {
+    int count = 0;
+    for (size_t i = 0; i < utf8.size();) {
+        const char32_t code = NextCodePoint(utf8, i);
+        if ((code >= 0x0370 && code <= 0x03FF) || (code >= 0x1F00 && code <= 0x1FFF)) {
+            if (++count >= 2)
+                return true;
+        }
+    }
+    return false;
+}
+bool HasCjkOrKanaOrHangul(std::string_view utf8) {
+    for (size_t i = 0; i < utf8.size();) {
+        const char32_t code = NextCodePoint(utf8, i);
+        if ((code >= 0x2E80 && code <= 0x9FFF) || (code >= 0xAC00 && code <= 0xD7AF) ||
+            (code >= 0xF900 && code <= 0xFAFF))
+            return true;
+    }
+    return false;
+}
+bool HasAnyLetterOrCjk(std::string_view utf8) {
+    for (size_t i = 0; i < utf8.size();) {
+        const char32_t code = NextCodePoint(utf8, i);
+        if (IsStrongLtrCodePoint(code) || IsRtlCodePoint(code) || (code >= 0x3040 && code <= 0x30FF))
+            return true;
+    }
+    return false;
+}
+bool IsPureAsciiNumber(std::string_view utf8) {
+    bool hasDigit = false;
+    for (unsigned char ch : utf8) {
+        if (ch >= '0' && ch <= '9') {
+            hasDigit = true;
+        } else if (ch != ' ' && ch != '\t' && ch != ',' && ch != '.' && ch != '+' && ch != '-' &&
+                   ch != ':' && ch != '/' && ch != '%') {
+            return false;
+        }
+    }
+    return hasDigit;
+}
+bool IsKnownMixedCaseToken(std::string_view word) {
+    static constexpr std::string_view kKnown[]{
+        "KiB", "MiB", "GiB", "TiB", "PiB", "kHz", "MHz", "GHz", "mAh", "kWh",
+        "mWs", "iOS", "macOS", "iPadOS", "tvOS", "watchOS", "dBm", "eBay", "mV", "kW", "mW"};
+    for (auto token : kKnown)
+        if (word == token)
+            return true;
+    return false;
+}
 bool HasCyrillicScript(std::string_view utf8) {
     for (size_t i = 0; i < utf8.size();) {
         const char32_t code = NextCodePoint(utf8, i);
@@ -1279,35 +1369,49 @@ bool HasLatinLetters(std::string_view utf8) {
 }
 // PP-OCRv6_rec_small maps Cyrillic letters onto visually similar ASCII letters (e.g. В->B, Т->T,
 // М->M, р->p, и->u, с->c), producing words with mid-word lowercase->uppercase jumps like "IpuBeT".
+// Distinguish genuine multi-jump / terminal-uppercase Cyrillic artifacts from normal English camelCase
+// identifiers (e.g. "SkipTests", "LeBrain", "GitHub") and standard SI units ("MiB").
 bool LooksLikeMisreadCyrillic(std::string_view utf8) {
-    int suspiciousWords = 0;
-    bool inWord = false, seenLower = false, wordSuspicious = false;
-    int wordLen = 0;
-    for (unsigned char ch : utf8) {
-        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
-            const bool upper = ch >= 'A' && ch <= 'Z';
-            if (!inWord) {
-                inWord = true;
-                seenLower = !upper;
-                wordSuspicious = false;
-                wordLen = 1;
-            } else {
-                ++wordLen;
-                if (!upper)
-                    seenLower = true;
-                else if (seenLower)
-                    wordSuspicious = true;
-            }
-        } else {
-            if (inWord && wordSuspicious && wordLen >= 3)
-                ++suspiciousWords;
-            inWord = seenLower = wordSuspicious = false;
-            wordLen = 0;
+    if (HasCjkOrKanaOrHangul(utf8))
+        return false;
+    int strongWords = 0, mildCamelWords = 0;
+    for (size_t i = 0; i < utf8.size();) {
+        const auto isAsciiAlpha = [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        };
+        if (!isAsciiAlpha(static_cast<unsigned char>(utf8[i]))) {
+            ++i;
+            continue;
         }
+        const size_t start = i;
+        while (i < utf8.size() && isAsciiAlpha(static_cast<unsigned char>(utf8[i])))
+            ++i;
+        const std::string_view word = utf8.substr(start, i - start);
+        if (word.size() < 3 || IsKnownMixedCaseToken(word))
+            continue;
+        bool seenLower = false;
+        int jumps = 0;
+        size_t lastJumpPos = 0;
+        for (size_t k = 0; k < word.size(); ++k) {
+            const bool upper = word[k] >= 'A' && word[k] <= 'Z';
+            if (!upper) {
+                seenLower = true;
+            } else if (seenLower) {
+                ++jumps;
+                lastJumpPos = k;
+                seenLower = false;
+            }
+        }
+        if (jumps == 0)
+            continue;
+        const size_t tailAfterJump = word.size() - 1 - lastJumpPos;
+        const bool endsUpper = word.back() >= 'A' && word.back() <= 'Z';
+        if (jumps >= 2 || endsUpper || (tailAfterJump <= 1 && word.size() >= 4))
+            ++strongWords;
+        else
+            ++mildCamelWords;
     }
-    if (inWord && wordSuspicious && wordLen >= 3)
-        ++suspiciousWords;
-    return suspiciousWords >= 1;
+    return strongWords >= 1 || mildCamelWords >= 3;
 }
 // Arabic CTC recognition runs left-to-right across the image, producing visual order.
 // Applying UBA L2/L4 converts visual order back to logical reading order while keeping
@@ -1435,9 +1539,15 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
     CheckStop(stop);
     // Scope sessions to this OCR request; success, cancellation and failure all
     // release weights, execution buffers and worker threads before network I/O.
-    DiagnosticSpan loading("ocr_detector_load");
-    auto engine = std::make_unique<Engine>();
-    loading.End("ok", {{"model", engine->detectorVariant}});
+    const bool needDetector = !precomputedLines && !precomputedBoxes;
+    std::unique_ptr<Engine> engine;
+    if (needDetector) {
+        DiagnosticSpan loading("ocr_detector_load");
+        engine = std::make_unique<Engine>(true);
+        loading.End("ok", {{"model", engine->detectorVariant}});
+    } else {
+        engine = std::make_unique<Engine>(false);
+    }
     CheckStop(stop);
     Ort::RunOptions run;
     std::stop_callback cancel(stop, [&] { run.SetTerminate(); });
@@ -1496,32 +1606,44 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
             bool classified = false;
             try {
                 if (auto* classifier = engine->Classifier()) {
-                    for (size_t i = 0; i < boxes.size(); ++i) {
+                    const int maxBatch = classifier->SupportsBatch() ? 16 : 1;
+                    for (size_t start = 0; start < boxes.size();) {
                         CheckStop(stop);
+                        const int batch = int(std::min<size_t>(size_t(maxBatch), boxes.size() - start));
                         bool done = false;
                         for (int attempt = 0; attempt < 2 && !done; ++attempt) {
                             const int height = engine->orientationHeight, width = engine->orientationWidth;
                             try {
-                                auto pixels = Tensor(image, boxes[i], width, height, width, false);
-                                auto output = classifier->Run(pixels, width, height, run);
+                                const size_t plane = size_t(width) * size_t(height) * 3;
+                                std::vector<float> batchPixels(size_t(batch) * plane);
+                                for (int b = 0; b < batch; ++b) {
+                                    auto single =
+                                        Tensor(image, boxes[start + size_t(b)], width, height, width, false);
+                                    std::memcpy(batchPixels.data() + size_t(b) * plane, single.data(),
+                                                plane * sizeof(float));
+                                }
+                                auto output = classifier->RunBatch(batchPixels, batch, width, height, run);
                                 auto shape = output.GetTensorTypeAndShapeInfo().GetShape();
-                                if (shape.size() != 2 || shape[0] != 1 || shape[1] != 2)
+                                if (shape.size() != 2 || shape[0] != batch || shape[1] != 2)
                                     throw AppError("ocr", "Invalid orientation output");
-                                upsideDown[i] = UpsideDownScore(output.GetTensorData<float>()) >= .9f;
-                                flipped += upsideDown[i];
+                                const float* data = output.GetTensorData<float>();
+                                for (int b = 0; b < batch; ++b) {
+                                    upsideDown[start + size_t(b)] = UpsideDownScore(data + size_t(b) * 2) >= .9f;
+                                    flipped += upsideDown[start + size_t(b)];
+                                }
                                 // Lock the working geometry so later lines skip the fallback.
                                 engine->orientationShapeKnown = true;
                                 done = true;
                             } catch (const Ort::Exception&) {
                                 // An unknown exported geometry falls back once to the
                                 // PaddleOCR 48x192 text-line classifier layout.
-                                if (engine->orientationShapeKnown ||
-                                    (height == 48 && width == 192))
+                                if (engine->orientationShapeKnown || (height == 48 && width == 192))
                                     throw;
                                 engine->orientationHeight = 48;
                                 engine->orientationWidth = 192;
                             }
                         }
+                        start += size_t(batch);
                     }
                     classified = true;
                 }
@@ -1607,6 +1729,105 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
             auto turned = attempt(false, true, 1);
             return turned.confidence > best.confidence ? turned : best;
         };
+        struct RecTask {
+            RECT box{};
+            OrientedBox obb{};
+            bool rotated{};
+        };
+        auto recognizeBatch = [&](Model& model, const std::vector<RecTask>& tasks, bool rtlOrder) {
+            std::vector<TextLine> out(tasks.size());
+            if (tasks.empty())
+                return out;
+            const int inputHeight = model.InputHeight(48);
+            const int fixedWidth = model.InputWidth();
+            if (!model.SupportsBatch() || tasks.size() == 1) {
+                for (size_t i = 0; i < tasks.size(); ++i)
+                    out[i] = recognize(model, tasks[i].box, tasks[i].obb, tasks[i].rotated, rtlOrder);
+                return out;
+            }
+            struct BatchEntry {
+                size_t taskIdx{};
+                int contentWidth{};
+                int paddedWidth{};
+                bool oriented{};
+                bool verticalObb{};
+            };
+            std::vector<BatchEntry> entries;
+            entries.reserve(tasks.size());
+            for (size_t i = 0; i < tasks.size(); ++i) {
+                const auto& t = tasks[i];
+                if (t.obb.valid()) {
+                    const bool vertical = t.obb.height > t.obb.width * 1.5f;
+                    const float spanW = vertical ? t.obb.height : t.obb.width;
+                    const float spanH = vertical ? t.obb.width : t.obb.height;
+                    int contentWidth = fixedWidth;
+                    if (fixedWidth <= 0)
+                        contentWidth =
+                            std::max(8, int(std::ceil(float(inputHeight) * spanW / std::max(1.f, spanH))));
+                    if (contentWidth <= 4096) {
+                        const int paddedWidth = fixedWidth > 0 ? fixedWidth : std::max(320, contentWidth);
+                        entries.push_back({i, contentWidth, paddedWidth, true, vertical});
+                        continue;
+                    }
+                }
+                const bool tall = Height(t.box) > Width(t.box) * 3 / 2;
+                if (tall) {
+                    out[i] = recognize(model, t.box, t.obb, t.rotated, rtlOrder);
+                    continue;
+                }
+                int contentWidth = fixedWidth;
+                if (fixedWidth <= 0)
+                    contentWidth =
+                        std::max(8, int(std::ceil(float(inputHeight) * Width(t.box) / Height(t.box))));
+                if (contentWidth > 4096) {
+                    out[i] = TextLine{t.box, " ", 0.f};
+                    continue;
+                }
+                const int paddedWidth = fixedWidth > 0 ? fixedWidth : std::max(320, contentWidth);
+                entries.push_back({i, contentWidth, paddedWidth, false, false});
+            }
+            if (entries.empty())
+                return out;
+            std::stable_sort(entries.begin(), entries.end(),
+                             [](const BatchEntry& a, const BatchEntry& b) { return a.paddedWidth < b.paddedWidth; });
+            constexpr size_t kMaxRecBatch = 8;
+            constexpr int kMaxBatchWidthSum = 4096;
+            for (size_t bStart = 0; bStart < entries.size();) {
+                CheckStop(stop);
+                size_t bEnd = bStart + 1;
+                const int minW = entries[bStart].paddedWidth;
+                const int maxAllowedW = (minW * 5) / 4;
+                while (bEnd < entries.size() && (bEnd - bStart) < kMaxRecBatch &&
+                       entries[bEnd].paddedWidth <= maxAllowedW &&
+                       int(bEnd - bStart + 1) * entries[bEnd].paddedWidth <= kMaxBatchWidthSum)
+                    ++bEnd;
+                const int batch = int(bEnd - bStart);
+                const int batchW = entries[bEnd - 1].paddedWidth;
+                const size_t plane = size_t(batchW) * size_t(inputHeight) * 3;
+                std::vector<float> batchPixels(size_t(batch) * plane);
+                for (int b = 0; b < batch; ++b) {
+                    const auto& e = entries[bStart + size_t(b)];
+                    const auto& t = tasks[e.taskIdx];
+                    auto single =
+                        e.oriented ? OrientedTensor(image, t.obb, batchW, inputHeight, e.contentWidth, e.verticalObb)
+                                   : Tensor(image, t.box, batchW, inputHeight, e.contentWidth, false, t.rotated,
+                                            false, false, 1);
+                    std::memcpy(batchPixels.data() + size_t(b) * plane, single.data(), plane * sizeof(float));
+                }
+                auto output = model.RunBatch(batchPixels, batch, batchW, inputHeight, run);
+                auto decoded = DecodeBatch(output, model.alphabet, batch);
+                for (int b = 0; b < batch; ++b) {
+                    const auto& e = entries[bStart + size_t(b)];
+                    const auto& t = tasks[e.taskIdx];
+                    auto [text, score] = std::move(decoded[size_t(b)]);
+                    if (rtlOrder && !text.empty())
+                        text = ReorderVisualToLogical(text);
+                    out[e.taskIdx] = TextLine{t.box, std::move(text), score, e.oriented ? t.obb : OrientedBox{}};
+                }
+                bStart = bEnd;
+            }
+            return out;
+        };
         try {
             auto quality = [](const TextLine& line) {
                 double units = 0;
@@ -1630,7 +1851,7 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                 const float q = quality(lines[i]);
                 if (q < .90f)
                     return true;
-                if (!triedGreek && HasGreekScript(lines[i].text) && lineLanguages[i] != OcrGreek)
+                if (!triedGreek && HasGreekWord(lines[i].text) && lineLanguages[i] != OcrGreek)
                     return true;
                 if (!triedRussian && LooksLikeMisreadCyrillic(lines[i].text) &&
                     lineLanguages[i] != OcrRussian)
@@ -1651,20 +1872,34 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                     lineLanguages[idx] = language;
                 }
             };
+            auto isIconOrDigitNoise = [&](const TextLine& line) {
+                if (lines.size() < 4)
+                    return false;
+                const int bw = Width(line.rect), bh = Height(line.rect);
+                if (bw <= 36 && bh <= 36 && bw * 2 <= bh * 3 && !HasAnyLetterOrCjk(line.text))
+                    return true;
+                if (IsPureAsciiNumber(line.text) && line.confidence >= .60f)
+                    return true;
+                return false;
+            };
             auto satisfied = [&] {
                 double score = 0, weight = 0, lowWeight = 0;
                 for (size_t i = 0; i < lines.size(); ++i) {
-                    if ((!triedGreek && HasGreekScript(lines[i].text) && lineLanguages[i] != OcrGreek) ||
+                    if ((!triedGreek && HasGreekWord(lines[i].text) && lineLanguages[i] != OcrGreek) ||
                         (!triedRussian && LooksLikeMisreadCyrillic(lines[i].text) &&
                          lineLanguages[i] != OcrRussian))
                         return false;
-                    const double importance = std::sqrt(double(std::max(1, Width(lines[i].rect))));
+                    const double importance = double(std::max(1, Width(lines[i].rect)));
                     const float confidence = quality(lines[i]);
+                    if (isIconOrDigitNoise(lines[i]))
+                        continue;
                     score += confidence * importance;
                     weight += importance;
                     if (confidence < .72f)
                         lowWeight += importance;
                 }
+                if (weight <= 0.0)
+                    return true;
                 return score / std::max(1., weight) >= .88 && lowWeight <= weight * .10;
             };
             auto runAll = [&](int language) {
@@ -1676,25 +1911,25 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                 auto& model = engine->Recognizer(language);
                 recognitionLoad.End("ok", {{"model", engine->recognizerVariant}});
                 DiagnosticSpan recognition("ocr_recognize", {{"ocr_mode", language}});
-                std::vector<TextLine> candidate;
-                candidate.reserve(boxes.size());
-                size_t recognized = 0;
                 const bool rtl = language == OcrArabic;
+                std::vector<size_t> toRun;
+                std::vector<RecTask> tasks;
+                toRun.reserve(boxes.size());
+                tasks.reserve(boxes.size());
                 for (size_t i = 0; i < boxes.size(); ++i) {
-                    if (mode == OcrLocalAuto && !lines.empty() && !lineNeedsRefine(i)) {
-                        candidate.push_back(lines[i]);
-                    } else {
-                        candidate.push_back(recognize(model, boxes[i], obbs[i], upsideDown[i], rtl));
-                        ++recognized;
-                    }
+                    if (mode == OcrLocalAuto && !lines.empty() && !lineNeedsRefine(i))
+                        continue;
+                    toRun.push_back(i);
+                    tasks.push_back({boxes[i], obbs[i], upsideDown[i]});
                 }
-                recognition.End("ok", {{"recognized_lines", recognized}});
+                auto batchOut = recognizeBatch(model, tasks, rtl);
+                recognition.End("ok", {{"recognized_lines", toRun.size()}});
                 if (lines.empty()) {
-                    lineLanguages.assign(candidate.size(), language);
-                    lines = std::move(candidate);
+                    lineLanguages.assign(boxes.size(), language);
+                    lines = std::move(batchOut);
                 } else {
-                    for (size_t i = 0; i < lines.size(); ++i)
-                        acceptCandidate(i, std::move(candidate[i]), language);
+                    for (size_t k = 0; k < toRun.size(); ++k)
+                        acceptCandidate(toRun[k], std::move(batchOut[k]), language);
                 }
             };
             if (mode != OcrLocalAuto) {
@@ -1754,11 +1989,14 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                         const bool rtl = language == OcrArabic;
                         size_t recognized = 0;
                         if (uncertain.size() <= 4) {
-                            for (size_t idx : uncertain) {
-                                auto cand = recognize(model, boxes[idx], obbs[idx], upsideDown[idx], rtl);
-                                ++recognized;
-                                acceptCandidate(idx, std::move(cand), language);
-                            }
+                            std::vector<RecTask> tasks;
+                            tasks.reserve(uncertain.size());
+                            for (size_t idx : uncertain)
+                                tasks.push_back({boxes[idx], obbs[idx], upsideDown[idx]});
+                            auto batchOut = recognizeBatch(model, tasks, rtl);
+                            recognized += tasks.size();
+                            for (size_t k = 0; k < uncertain.size(); ++k)
+                                acceptCandidate(uncertain[k], std::move(batchOut[k]), language);
                         } else {
                             // Probe up to 3 representative uncertain lines first so non-matching
                             // script models exit quickly without running every box on the page.
@@ -1781,12 +2019,18 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                             if (probes.empty())
                                 for (size_t k = 0; k < std::min<size_t>(3, ranked.size()); ++k)
                                     probes.push_back(ranked[k]);
+                            std::vector<RecTask> probeTasks;
+                            probeTasks.reserve(probes.size());
+                            for (size_t idx : probes)
+                                probeTasks.push_back({boxes[idx], obbs[idx], upsideDown[idx]});
+                            auto probeOut = recognizeBatch(model, probeTasks, rtl);
+                            recognized += probeTasks.size();
                             bool promoted = false;
-                            for (size_t idx : probes) {
+                            for (size_t k = 0; k < probes.size(); ++k) {
+                                const size_t idx = probes[k];
                                 const float oldQ = quality(lines[idx]);
                                 const std::string oldText = lines[idx].text;
-                                auto cand = recognize(model, boxes[idx], obbs[idx], upsideDown[idx], rtl);
-                                ++recognized;
+                                auto& cand = probeOut[k];
                                 const float newQ = quality(cand);
                                 if ((newQ >= .75f && newQ > oldQ + .05f) ||
                                     (oldQ < .60f && newQ >= .68f) ||
@@ -1798,13 +2042,18 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                                 acceptCandidate(idx, std::move(cand), language);
                             }
                             if (promoted) {
+                                std::vector<size_t> restIdx;
+                                std::vector<RecTask> restTasks;
                                 for (size_t idx : uncertain) {
                                     if (std::find(probes.begin(), probes.end(), idx) != probes.end())
                                         continue;
-                                    auto cand = recognize(model, boxes[idx], obbs[idx], upsideDown[idx], rtl);
-                                    ++recognized;
-                                    acceptCandidate(idx, std::move(cand), language);
+                                    restIdx.push_back(idx);
+                                    restTasks.push_back({boxes[idx], obbs[idx], upsideDown[idx]});
                                 }
+                                auto restOut = recognizeBatch(model, restTasks, rtl);
+                                recognized += restTasks.size();
+                                for (size_t k = 0; k < restIdx.size(); ++k)
+                                    acceptCandidate(restIdx[k], std::move(restOut[k]), language);
                             }
                         }
                         recognition.End("ok", {{"recognized_lines", recognized}});
@@ -1825,6 +2074,7 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
             // Detach leading/trailing UI icons (bug, cloud, chat bubble, info badge, chevron) that DB
             // grouped into the same horizontal crop as adjacent button or label text.
             {
+                DiagnosticSpan affixSpan("ocr_affix_trim");
                 auto trimAscii = [](std::string_view s) {
                     while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
                         s.remove_prefix(1);
@@ -1843,137 +2093,163 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                             return true;
                     return false;
                 };
-                // Group line indices by recognizer language (starting with the loaded model) to avoid
-                // redundant ONNX session reloads during affix-icon verification.
-                std::vector<size_t> order(lines.size());
-                for (size_t i = 0; i < lines.size(); ++i)
-                    order[i] = i;
+                auto extractSpans = [&](RECT r, int& outInkH) {
+                    struct InkSpan {
+                        int x0{}, x1{};
+                    };
+                    std::vector<InkSpan> spans;
+                    const int rw = Width(r), rh = Height(r);
+                    outInkH = std::max(8, (rh * 3) / 5);
+                    if (rw < 16 || rh < 8)
+                        return spans;
+                    std::array<size_t, 4096> hist{};
+                    for (int y = r.top; y < r.bottom; ++y)
+                        for (int x = r.left; x < r.right; ++x) {
+                            const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                            ++hist[(int(p[2] >> 4) << 8) | (int(p[1] >> 4) << 4) | int(p[0] >> 4)];
+                        }
+                    const int m = int(std::max_element(hist.begin(), hist.end()) - hist.begin());
+                    const int br = ((m >> 8) & 15) * 16 + 8;
+                    const int bg = ((m >> 4) & 15) * 16 + 8;
+                    const int bb = (m & 15) * 16 + 8;
+                    std::vector<int> colInk(size_t(rw), 0);
+                    int minY = rh, maxY = 0;
+                    for (int x = 0; x < rw; ++x) {
+                        for (int y = 0; y < rh; ++y) {
+                            const auto* p = &image.bgra[(size_t(r.top + y) * image.width + (r.left + x)) * 4];
+                            if (std::abs(int(p[2]) - br) + std::abs(int(p[1]) - bg) +
+                                    std::abs(int(p[0]) - bb) >=
+                                46) {
+                                ++colInk[size_t(x)];
+                                minY = std::min(minY, y);
+                                maxY = std::max(maxY, y + 1);
+                            }
+                        }
+                    }
+                    if (maxY > minY)
+                        outInkH = std::max(7, maxY - minY);
+                    for (int x = 0; x < rw;) {
+                        if (colInk[size_t(x)] == 0) {
+                            ++x;
+                            continue;
+                        }
+                        const int x0 = x;
+                        int gap = 0;
+                        while (x < rw) {
+                            if (colInk[size_t(x)] > 0) {
+                                gap = 0;
+                                ++x;
+                            } else if (gap == 0 && x + 1 < rw && colInk[size_t(x + 1)] > 0) {
+                                gap = 1;
+                                ++x;
+                            } else {
+                                break;
+                            }
+                        }
+                        const int x1 = (x > x0 && colInk[size_t(x - 1)] == 0) ? x - 1 : x;
+                        if (x1 > x0)
+                            spans.push_back({x0, x1});
+                    }
+                    return spans;
+                };
+                enum class BodyVerdict { Reject, Accept, NeedIcon };
+                auto evaluateBodyOnly = [&](const TextLine& fullLine, const TextLine& bodyLine,
+                                            bool trailing) -> BodyVerdict {
+                    const auto fullT = trimAscii(fullLine.text);
+                    const auto bodyT = trimAscii(bodyLine.text);
+                    if (bodyT.empty() || bodyLine.confidence < .70f)
+                        return BodyVerdict::Reject;
+                    if (bodyT == fullT)
+                        return BodyVerdict::Accept;
+                    if (trailing && !fullT.empty() && isTrailingPunct(fullT.back()) &&
+                        (bodyT.empty() || bodyT.back() != fullT.back()))
+                        return BodyVerdict::Reject;
+                    const float fullRawConf = fullLine.confidence;
+                    const float bodyQ = mode == OcrLocalAuto ? quality(bodyLine) : bodyLine.confidence;
+                    if (bodyQ >= fullRawConf + .08f)
+                        return BodyVerdict::Accept;
+                    if (bodyQ >= fullRawConf - .06f)
+                        return BodyVerdict::NeedIcon;
+                    if (!trailing && fullT.size() > bodyT.size() &&
+                        fullT.substr(fullT.size() - bodyT.size()) == bodyT) {
+                        auto prefix = trimAscii(fullT.substr(0, fullT.size() - bodyT.size()));
+                        if (!prefix.empty() && bodyLine.confidence >= .85f)
+                            return BodyVerdict::NeedIcon;
+                    }
+                    if (trailing && !fullT.empty() && !isTrailingPunct(fullT.back()) &&
+                        fullT.size() > bodyT.size() + 1 && fullT.substr(0, bodyT.size()) == bodyT &&
+                        fullT[bodyT.size()] == ' ') {
+                        auto suffix = trimAscii(fullT.substr(bodyT.size()));
+                        if (!suffix.empty() && !hasAlnum(suffix) && bodyLine.confidence >= .82f)
+                            return BodyVerdict::NeedIcon;
+                    }
+                    return BodyVerdict::Reject;
+                };
+                auto shouldDetach = [&](const TextLine& fullLine, const TextLine& iconLine,
+                                        const TextLine& bodyLine, bool trailing) -> bool {
+                    const auto fullT = trimAscii(fullLine.text);
+                    const auto bodyT = trimAscii(bodyLine.text);
+                    const auto iconT = trimAscii(iconLine.text);
+                    if (bodyT.empty() || bodyLine.confidence < .70f)
+                        return false;
+                    if (bodyT == fullT)
+                        return true;
+                    if (trailing && !fullT.empty() && isTrailingPunct(fullT.back()) &&
+                        (bodyT.empty() || bodyT.back() != fullT.back()))
+                        return false;
+                    const float fullRawConf = fullLine.confidence;
+                    const float bodyQ = mode == OcrLocalAuto ? quality(bodyLine) : bodyLine.confidence;
+                    if ((iconT.empty() || iconLine.confidence < .68f) && bodyQ >= fullRawConf - .06f)
+                        return true;
+                    if (bodyQ >= fullRawConf + .08f)
+                        return true;
+                    // Detect hallucination instability on leading icons (e.g. full="Jo Auto" vs icon="gro").
+                    if (!trailing && fullT.size() > bodyT.size() &&
+                        fullT.substr(fullT.size() - bodyT.size()) == bodyT) {
+                        auto prefix = trimAscii(fullT.substr(0, fullT.size() - bodyT.size()));
+                        if (!prefix.empty() && !iconT.empty() && prefix[0] != iconT[0] &&
+                            bodyLine.confidence >= .85f)
+                            return true;
+                    }
+                    // Detach a trailing isolated non-alphanumeric symbol/arrow (e.g. '->' read as '+').
+                    if (trailing && !fullT.empty() && !isTrailingPunct(fullT.back()) &&
+                        fullT.size() > bodyT.size() + 1 && fullT.substr(0, bodyT.size()) == bodyT &&
+                        fullT[bodyT.size()] == ' ') {
+                        auto suffix = trimAscii(fullT.substr(bodyT.size()));
+                        if (!suffix.empty() && !hasAlnum(suffix) && !hasAlnum(iconT) &&
+                            bodyLine.confidence >= .82f)
+                            return true;
+                    }
+                    return false;
+                };
                 const int loadedLang = engine->recognizerMode;
                 auto langOf = [&](size_t idx) {
                     return (idx < lineLanguages.size() && lineLanguages[idx] != OcrLocalAuto)
                                ? lineLanguages[idx]
                                : (loadedLang > 0 ? loadedLang : OcrJapanese);
                 };
-                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                    const int la = langOf(a), lb = langOf(b);
-                    if ((la == loadedLang) != (lb == loadedLang))
-                        return la == loadedLang;
-                    return la < lb;
-                });
-                for (size_t i : order) {
-                    CheckStop(stop);
-                    if (isBlank(lines[i].text) || lines[i].obb.valid())
-                        continue;
-                    RECT box = lines[i].rect;
-                    const int bw = Width(box), bh = Height(box);
-                    if (bw < 24 || bh < 10 || bh > 68 || bw <= bh)
-                        continue;
-                    const int lang = langOf(i);
-                    const bool rtl = lang == OcrArabic;
-                    auto extractSpans = [&](RECT r, int& outInkH) {
-                        struct InkSpan {
-                            int x0{}, x1{};
-                        };
-                        std::vector<InkSpan> spans;
-                        const int rw = Width(r), rh = Height(r);
-                        outInkH = std::max(8, (rh * 3) / 5);
-                        if (rw < 16 || rh < 8)
-                            return spans;
-                        std::array<size_t, 4096> hist{};
-                        for (int y = r.top; y < r.bottom; ++y)
-                            for (int x = r.left; x < r.right; ++x) {
-                                const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
-                                ++hist[(int(p[2] >> 4) << 8) | (int(p[1] >> 4) << 4) | int(p[0] >> 4)];
-                            }
-                        const int m = int(std::max_element(hist.begin(), hist.end()) - hist.begin());
-                        const int br = ((m >> 8) & 15) * 16 + 8;
-                        const int bg = ((m >> 4) & 15) * 16 + 8;
-                        const int bb = (m & 15) * 16 + 8;
-                        std::vector<int> colInk(size_t(rw), 0);
-                        int minY = rh, maxY = 0;
-                        for (int x = 0; x < rw; ++x) {
-                            for (int y = 0; y < rh; ++y) {
-                                const auto* p = &image.bgra[(size_t(r.top + y) * image.width + (r.left + x)) * 4];
-                                if (std::abs(int(p[2]) - br) + std::abs(int(p[1]) - bg) +
-                                        std::abs(int(p[0]) - bb) >=
-                                    46) {
-                                    ++colInk[size_t(x)];
-                                    minY = std::min(minY, y);
-                                    maxY = std::max(maxY, y + 1);
-                                }
-                            }
-                        }
-                        if (maxY > minY)
-                            outInkH = std::max(7, maxY - minY);
-                        for (int x = 0; x < rw;) {
-                            if (colInk[size_t(x)] == 0) {
-                                ++x;
-                                continue;
-                            }
-                            const int x0 = x;
-                            int gap = 0;
-                            while (x < rw) {
-                                if (colInk[size_t(x)] > 0) {
-                                    gap = 0;
-                                    ++x;
-                                } else if (gap == 0 && x + 1 < rw && colInk[size_t(x + 1)] > 0) {
-                                    gap = 1;
-                                    ++x;
-                                } else {
-                                    break;
-                                }
-                            }
-                            const int x1 = (x > x0 && colInk[size_t(x - 1)] == 0) ? x - 1 : x;
-                            if (x1 > x0)
-                                spans.push_back({x0, x1});
-                        }
-                        return spans;
+                size_t totalCandidates = 0, totalDetached = 0;
+                // Check trailing icon/chevron first so removing a wide trailing dropdown gap does
+                // not skew inner-gap statistics when subsequently checking a leading icon.
+                for (int pass : {1, 0}) {
+                    struct AffixCand {
+                        size_t idx{};
+                        int lang{};
+                        RECT iconRect{}, bodyRect{};
                     };
-                    auto shouldDetach = [&](const TextLine& fullLine, const TextLine& iconLine,
-                                            const TextLine& bodyLine, bool trailing) -> bool {
-                        const auto fullT = trimAscii(fullLine.text);
-                        const auto bodyT = trimAscii(bodyLine.text);
-                        const auto iconT = trimAscii(iconLine.text);
-                        if (bodyT.empty() || bodyLine.confidence < .70f)
-                            return false;
-                        if (bodyT == fullT)
-                            return true;
-                        if (trailing && !fullT.empty() && isTrailingPunct(fullT.back()) &&
-                            (bodyT.empty() || bodyT.back() != fullT.back()))
-                            return false;
-                        const float fullRawConf = fullLine.confidence;
-                        const float bodyQ = mode == OcrLocalAuto ? quality(bodyLine) : bodyLine.confidence;
-                        if ((iconT.empty() || iconLine.confidence < .68f) && bodyQ >= fullRawConf - .06f)
-                            return true;
-                        if (bodyQ >= fullRawConf + .08f)
-                            return true;
-                        // Detect hallucination instability on leading icons (e.g. full="Jo Auto" vs icon="gro").
-                        if (!trailing && fullT.size() > bodyT.size() &&
-                            fullT.substr(fullT.size() - bodyT.size()) == bodyT) {
-                            auto prefix = trimAscii(fullT.substr(0, fullT.size() - bodyT.size()));
-                            if (!prefix.empty() && !iconT.empty() && prefix[0] != iconT[0] &&
-                                bodyLine.confidence >= .85f)
-                                return true;
-                        }
-                        // Detach a trailing isolated non-alphanumeric symbol/arrow (e.g. '->' read as '+').
-                        if (trailing && !fullT.empty() && !isTrailingPunct(fullT.back()) &&
-                            fullT.size() > bodyT.size() + 1 && fullT.substr(0, bodyT.size()) == bodyT &&
-                            fullT[bodyT.size()] == ' ') {
-                            auto suffix = trimAscii(fullT.substr(bodyT.size()));
-                            if (!suffix.empty() && !hasAlnum(suffix) && !hasAlnum(iconT) &&
-                                bodyLine.confidence >= .82f)
-                                return true;
-                        }
-                        return false;
-                    };
-                    // Check trailing icon/chevron first so removing a wide trailing dropdown gap does
-                    // not skew inner-gap statistics when subsequently checking a leading icon.
-                    for (int pass : {1, 0}) {
+                    std::vector<AffixCand> candidates;
+                    for (size_t i = 0; i < lines.size(); ++i) {
+                        CheckStop(stop);
+                        if (isBlank(lines[i].text) || lines[i].obb.valid())
+                            continue;
                         RECT curBox = lines[i].rect;
+                        const int bw = Width(curBox), bh = Height(curBox);
+                        if (bw < 24 || bh < 10 || bh > 68 || bw <= bh)
+                            continue;
                         int inkH = 12;
                         auto spans = extractSpans(curBox, inkH);
                         if (spans.size() < 2)
-                            break;
+                            continue;
                         const int minIconGap = std::max(5, int(std::lround(inkH * .45f)));
                         const int maxIconW = std::max(22, int(std::lround(inkH * 1.85f)));
                         if (pass == 0) {
@@ -1991,22 +2267,14 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                             if (w0 >= 4 && w0 <= maxIconW && gap0 >= minIconGap &&
                                 restW >= std::max(12, int(inkH * .90f)) &&
                                 (spans.size() == 2 || gap0 >= medInner + 2)) {
-                                auto& activeModel = engine->Recognizer(lang);
                                 const LONG splitX = curBox.left + (spans.front().x1 + spans[1].x0) / 2;
                                 const RECT iconRect{curBox.left, curBox.top,
                                                     std::min(curBox.right, curBox.left + spans.front().x1 + 3),
                                                     curBox.bottom};
                                 const RECT bodyRect{std::max(curBox.left + spans.front().x1 + 2, splitX),
                                                     curBox.top, curBox.right, curBox.bottom};
-                                if (Width(iconRect) >= 4 && Width(bodyRect) >= 8) {
-                                    auto iconRes = recognize(activeModel, iconRect, {}, upsideDown[i], rtl);
-                                    auto bodyRes = recognize(activeModel, bodyRect, {}, upsideDown[i], rtl);
-                                    if (shouldDetach(lines[i], iconRes, bodyRes, false)) {
-                                        if (mode == OcrLocalAuto)
-                                            bodyRes.confidence = quality(bodyRes);
-                                        lines[i] = std::move(bodyRes);
-                                    }
-                                }
+                                if (Width(iconRect) >= 4 && Width(bodyRect) >= 8)
+                                    candidates.push_back({i, langOf(i), iconRect, bodyRect});
                             }
                         } else {
                             const auto& lastS = spans.back();
@@ -2029,7 +2297,6 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                                 (!endsSentencePunct || gapLast >= minIconGap) &&
                                 bodyW >= std::max(12, int(inkH * .90f)) &&
                                 (spans.size() == 2 || gapLast >= medInner + 1)) {
-                                auto& activeModel = engine->Recognizer(lang);
                                 const LONG splitX = curBox.left + (prevS.x1 + lastS.x0 + 1) / 2;
                                 const RECT iconRect{std::max(curBox.left, curBox.left + lastS.x0 - 3),
                                                     curBox.top, curBox.right, curBox.bottom};
@@ -2037,19 +2304,67 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                                     curBox.left, curBox.top,
                                     std::min({curBox.left + lastS.x0 - 2, splitX, curBox.left + prevS.x1 + 1}),
                                     curBox.bottom};
-                                if (Width(iconRect) >= 4 && Width(bodyRect) >= 8) {
-                                    auto iconRes = recognize(activeModel, iconRect, {}, upsideDown[i], rtl);
-                                    auto bodyRes = recognize(activeModel, bodyRect, {}, upsideDown[i], rtl);
-                                    if (shouldDetach(lines[i], iconRes, bodyRes, true)) {
-                                        if (mode == OcrLocalAuto)
-                                            bodyRes.confidence = quality(bodyRes);
-                                        lines[i] = std::move(bodyRes);
-                                    }
-                                }
+                                if (Width(iconRect) >= 4 && Width(bodyRect) >= 8)
+                                    candidates.push_back({i, langOf(i), iconRect, bodyRect});
                             }
                         }
                     }
+                    if (candidates.empty())
+                        continue;
+                    totalCandidates += candidates.size();
+                    std::stable_sort(candidates.begin(), candidates.end(), [&](const AffixCand& a, const AffixCand& b) {
+                        const bool ha = engine->HasRecognizer(a.lang), hb = engine->HasRecognizer(b.lang);
+                        if (ha != hb)
+                            return ha;
+                        return a.lang < b.lang;
+                    });
+                    const bool trailing = pass == 1;
+                    for (size_t gStart = 0; gStart < candidates.size();) {
+                        const int lang = candidates[gStart].lang;
+                        size_t gEnd = gStart + 1;
+                        while (gEnd < candidates.size() && candidates[gEnd].lang == lang)
+                            ++gEnd;
+                        auto& activeModel = engine->Recognizer(lang);
+                        const bool rtl = lang == OcrArabic;
+                        std::vector<RecTask> bodyTasks;
+                        bodyTasks.reserve(gEnd - gStart);
+                        for (size_t k = gStart; k < gEnd; ++k)
+                            bodyTasks.push_back({candidates[k].bodyRect, {}, upsideDown[candidates[k].idx]});
+                        auto bodyResults = recognizeBatch(activeModel, bodyTasks, rtl);
+                        std::vector<size_t> needIconPos;
+                        std::vector<RecTask> iconTasks;
+                        for (size_t k = gStart; k < gEnd; ++k) {
+                            auto& bodyRes = bodyResults[k - gStart];
+                            const size_t lineIdx = candidates[k].idx;
+                            const auto verdict = evaluateBodyOnly(lines[lineIdx], bodyRes, trailing);
+                            if (verdict == BodyVerdict::Accept) {
+                                if (mode == OcrLocalAuto)
+                                    bodyRes.confidence = quality(bodyRes);
+                                lines[lineIdx] = std::move(bodyRes);
+                                ++totalDetached;
+                            } else if (verdict == BodyVerdict::NeedIcon) {
+                                needIconPos.push_back(k);
+                                iconTasks.push_back({candidates[k].iconRect, {}, upsideDown[lineIdx]});
+                            }
+                        }
+                        if (!iconTasks.empty()) {
+                            auto iconResults = recognizeBatch(activeModel, iconTasks, rtl);
+                            for (size_t m = 0; m < needIconPos.size(); ++m) {
+                                const size_t k = needIconPos[m];
+                                const size_t lineIdx = candidates[k].idx;
+                                auto& bodyRes = bodyResults[k - gStart];
+                                if (shouldDetach(lines[lineIdx], iconResults[m], bodyRes, trailing)) {
+                                    if (mode == OcrLocalAuto)
+                                        bodyRes.confidence = quality(bodyRes);
+                                    lines[lineIdx] = std::move(bodyRes);
+                                    ++totalDetached;
+                                }
+                            }
+                        }
+                        gStart = gEnd;
+                    }
                 }
+                affixSpan.End("ok", {{"candidates", totalCandidates}, {"detached", totalDetached}});
             }
         } catch (const std::exception&) {
             CheckStop(stop);
@@ -2104,7 +2419,7 @@ std::vector<TextLine> RecognizeMangaBundled(const Image& image, std::stop_token 
     while (!lock.try_lock_for(std::chrono::milliseconds(20)))
         CheckStop(stop);
     CheckStop(stop);
-    auto engine = std::make_unique<Engine>();
+    auto engine = std::make_unique<Engine>(false);
     auto* detector = engine->MangaDetector();
     auto* recognizer = engine->MangaRecognizer();
     // A machine without the manga weights keeps the general engine; the caller routes accordingly.
