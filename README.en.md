@@ -2,7 +2,7 @@
 
 # 你给我翻译翻译什么叫翻译 (Screen AI Translator)
 
-A Windows screen and text translation tool supporting region screenshot translation, continuous page-turn translation, and text chat translation for articles, tables, games, and comics.
+A Windows screen and text translation tool supporting screenshot translation, continuous page-turn translation, and text chat translation for articles, tables, games, and comics.
 
 ## Examples
 
@@ -22,7 +22,7 @@ Select a screen region to recognize text and layout locally, group passages or s
 
 - **Layout Adaptation**: Automatically groups horizontal pages and vertical comics with consistent font sizing per passage/bubble, arranges vertical columns along source columns, and preserves table borders, dividers, and underlines.
 - **Source Languages**: Supports local auto-detection, English, Japanese, Korean, Chinese, Latin-script European languages, Russian/Cyrillic, Thai, Arabic, Greek, and Hindi/Devanagari; when local recognition finds no text, vision-capable models fall back to reading the screenshot directly.
-- **Single & Reused Regions**: Supports **Region Translate** and **Translate Last Region**, with an overlay toolbar to switch between **Overlay**, **Original**, **Reader**, **AI Vision**, and **Reselect**. Recognized text in all views supports interactive selection (drag, `Shift` range extension, `Ctrl` non-contiguous multi-selection, double/triple-click, and `Ctrl+A`), copying via the floating **Copy** button or `Ctrl+C` / `Ctrl+X`.
+- **Single & Reused Captures**: Supports **Screenshot Translate** and **Translate Last Region**, with a floating overlay toolbar to switch between **Overlay**, **Original**, **Reader**, **AI Vision**, and reselect. Recognized text in all views supports interactive selection (drag, `Shift` range extension, `Ctrl` non-contiguous multi-selection, double/triple-click, and `Ctrl+A`), copying via the floating **Copy** button or `Ctrl+C` / `Ctrl+X`.
 
 ### Continuous Translation
 
@@ -52,12 +52,13 @@ Download the installer or portable archive from [GitHub Releases](https://github
 
 ## Usage
 
-1. **Configure Connection**: Open **Settings → Model Connection**, select a provider, and fill in the Base URL, API Key, and Model (plus Service Region for Azure). Use **Fetch Models** or **Test API** to verify connectivity.
-2. **General & UI Language**: In **Settings → General**, configure startup, tray icon, global hotkeys (**Region Translate**, **Continuous**, **Last Region**, **Open Settings**), interface language (Simplified Chinese / English), and default OCR source language.
-3. **Text Translation**: Select source/target languages in the top bar, enter text or attach images, and send (`Enter` by default, configurable to `Ctrl+Enter`).
-4. **Screenshot Translation**: Click **Region Translate** or press its hotkey, drag to select (`Esc` or right-click to cancel), and use the overlay toolbar to switch views or run **AI Vision**.
-5. **Continuous Translation**: Click **Continuous** or press its hotkey and select a region; interact with the underlying app to turn pages and refresh translations automatically.
-6. **Appearance & Logs**: Adjust font, auto/fixed sizing, color matching, outline style, and background opacity in **Settings → General**. Enable **Record Logs** and use **Export Logs** to save recent traces.
+1. **Configure Connection**: Open **Connections**, select a provider, and fill in the Base URL, API Key, and Model (plus Service Region for Azure). Use **Fetch Models** or **Test API** to verify connectivity.
+2. **General & Hotkeys**: In **Settings**, configure startup, tray icon, interface language (Simplified Chinese / English), and global hotkeys (**Screenshot Translate**, **Continuous Translate**, **Translate Last Region**, **Open Main Window**). Capture hotkeys can also be edited directly on the **Screen Capture** page cards.
+3. **Text Translation**: In **Translate**, select source/target languages in the top bar, enter text or attach images, and send (`Enter` to send, `Shift+Enter` for newline).
+4. **Screenshot Translation**: Click **Screenshot** / **Screenshot Translate** or press its hotkey, drag to capture (`Esc` or right-click to cancel), and use the floating overlay toolbar to switch views or run **AI Vision**.
+5. **Continuous Translation**: Click **Continuous** or press its hotkey and select an area; interact with the underlying app to turn pages and refresh translations automatically.
+6. **OCR & Appearance**: In **Screen Capture**, choose the default OCR source language and adjust font, auto/fixed sizing, color matching, outline style, and backdrop opacity.
+7. **Diagnostics & Logs**: In **Settings**, enable **Record translation logs** and use **Export Logs** (or the tray menu) to export recent traces as a ZIP archive.
 
 ## Data & Privacy
 
