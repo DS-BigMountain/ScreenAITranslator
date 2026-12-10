@@ -998,67 +998,83 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
             const int gap = line.rect.top - last.bottom;
             const float h = region.lineHeight;
             const int overlap = std::min(last.right, line.rect.right) - std::max(last.left, line.rect.left);
-            const bool sentenceEnded = EndsSentence(region.text);
-            const bool tightLeftContinuation =
-                !columnPage && !sentenceEnded &&
-                std::abs(line.rect.left - last.left) <= std::max<LONG>(6, LONG(std::lround(h * .35f))) &&
-                Width(last) >= Width(line.rect) * .72f;
-            const float maxGap = columnPage ? h * .9f : (tightLeftContinuation ? h * .68f : h * .55f);
-            const float minRatio = columnPage ? .65f : (sentenceEnded ? .80f : .55f);
-            const float maxRatio = columnPage ? 1.45f : (tightLeftContinuation ? 1.45f : 1.24f);
-            if (gap < -h * .25f || gap > maxGap || gap >= bestGap || Height(line.rect) < h * minRatio ||
-                Height(line.rect) > h * maxRatio)
-                continue;
-            const LONG centerLast = (last.left + last.right) / 2;
-            const LONG centerLine = (line.rect.left + line.rect.right) / 2;
-            const bool centerAligned =
-                std::abs(centerLast - centerLine) <= std::max<LONG>(6, LONG(std::lround(h * .75f)));
-            const bool alignedHorizontally =
-                std::abs(line.rect.left - last.left) <= h * 2 ||
-                std::abs(line.rect.right - last.right) <= h || centerAligned;
-            if (!alignedHorizontally ||
-                overlap < (centerAligned ? .50f : .65f) * std::min(Width(last), Width(line.rect)))
-                continue;
-            if (!columnPage) {
-                if (!AppearanceMatches(regionAppearances[regionIndex], lineApp))
+            const bool verticalPair =
+                columnPage && Width(last) > 0 && Height(last) * 5 > Width(last) * 6 &&
+                Width(line.rect) > 0 && Height(line.rect) * 5 > Width(line.rect) * 6;
+            if (verticalPair) {
+                // Two tall vertical strips only stack into one column when separated by less than a single
+                // glyph width (split column), never across a stacked speech-bubble neck or boundary.
+                const float colW = float(std::min(Width(last), Width(line.rect)));
+                const float maxColW = float(std::max(Width(last), Width(line.rect)));
+                const LONG cLast = (last.left + last.right) / 2;
+                const LONG cLine = (line.rect.left + line.rect.right) / 2;
+                if (gap < -colW * .35f || gap > colW * .85f || gap >= bestGap ||
+                    maxColW > colW * 1.50f || std::abs(cLast - cLine) > colW * .45f ||
+                    overlap < colW * .55f || !AppearanceMatches(regionAppearances[regionIndex], lineApp))
                     continue;
-                const bool rtlRegion = HasRtlScript(region.text) || HasRtlScript(line.text);
-                // An indented next line or a short preceding heading marks a paragraph boundary, unless
-                // the lines are center-aligned inside the same speech bubble or centered caption.
-                if (!centerAligned &&
-                    (rtlRegion ? (last.right - line.rect.right > h * 1.1f ||
-                                  (region.lines.size() >= 2 && line.rect.right - last.right > h * 1.1f))
-                               : (line.rect.left - last.left > h * 1.1f ||
-                                  (region.lines.size() >= 2 && last.left - line.rect.left > h * 1.1f))))
+            } else {
+                const bool sentenceEnded = EndsSentence(region.text);
+                const bool tightLeftContinuation =
+                    !columnPage && !sentenceEnded &&
+                    std::abs(line.rect.left - last.left) <= std::max<LONG>(6, LONG(std::lround(h * .35f))) &&
+                    Width(last) >= Width(line.rect) * .72f;
+                const float maxGap = columnPage ? h * .9f : (tightLeftContinuation ? h * .68f : h * .55f);
+                const float minRatio = columnPage ? .65f : (sentenceEnded ? .80f : .55f);
+                const float maxRatio = columnPage ? 1.45f : (tightLeftContinuation ? 1.45f : 1.24f);
+                if (gap < -h * .25f || gap > maxGap || gap >= bestGap || Height(line.rect) < h * minRatio ||
+                    Height(line.rect) > h * maxRatio)
                     continue;
-                if (Width(line.rect) > h * 4 && Width(last) < Width(line.rect) * .72f &&
-                    (!centerAligned || sentenceEnded || gap > h * .45f))
+                const LONG centerLast = (last.left + last.right) / 2;
+                const LONG centerLine = (line.rect.left + line.rect.right) / 2;
+                const bool centerAligned =
+                    std::abs(centerLast - centerLine) <= std::max<LONG>(6, LONG(std::lround(h * .75f)));
+                const bool alignedHorizontally =
+                    std::abs(line.rect.left - last.left) <= h * 2 ||
+                    std::abs(line.rect.right - last.right) <= h || centerAligned;
+                if (!alignedHorizontally ||
+                    overlap < (centerAligned ? .50f : .65f) * std::min(Width(last), Width(line.rect)))
                     continue;
-                // A substantially shorter trailing line in a multi-line region marks paragraph end.
-                if (region.lines.size() >= 2 && !centerAligned &&
-                    (rtlRegion ? (last.left > region.rect.left + LONG(h * 1.2f))
-                               : (last.right < region.rect.right - LONG(h * 1.2f))))
-                    continue;
-                // A sentence-ending line that stops noticeably short of the paragraph width ends the block;
-                // a completed single-sentence description above a short non-sentence UI label also ends it.
-                if (sentenceEnded &&
-                    (StartsListMarker(line.text) ||
-                     Width(last) < std::max(Width(region.rect), Width(line.rect)) * .88f ||
-                     (region.lines.size() == 1 && !EndsSentence(line.text) &&
-                      Width(line.rect) < Width(last) * .75f && gap >= h * .28f)))
-                    continue;
-                // Short stacked UI labels/menu items with noticeable vertical spacing remain separate.
-                if (Width(last) < h * 5.5f && Width(line.rect) < h * 5.5f && gap > h * .32f)
-                    continue;
-                if (region.lines.size() >= 2) {
-                    std::vector<int> intraGaps;
-                    intraGaps.reserve(region.lines.size() - 1);
-                    for (size_t k = 1; k < region.lines.size(); ++k)
-                        intraGaps.push_back(std::max(0, int(region.lines[k].top - region.lines[k - 1].bottom)));
-                    std::sort(intraGaps.begin(), intraGaps.end());
-                    const int medianIntra = intraGaps[intraGaps.size() / 2];
-                    if (gap > std::max(h * .45f, float(medianIntra) * 1.45f + 2.f))
+                if (!columnPage) {
+                    if (!AppearanceMatches(regionAppearances[regionIndex], lineApp))
                         continue;
+                    const bool rtlRegion = HasRtlScript(region.text) || HasRtlScript(line.text);
+                    // An indented next line or a short preceding heading marks a paragraph boundary, unless
+                    // the lines are center-aligned inside the same speech bubble or centered caption.
+                    if (!centerAligned &&
+                        (rtlRegion ? (last.right - line.rect.right > h * 1.1f ||
+                                      (region.lines.size() >= 2 && line.rect.right - last.right > h * 1.1f))
+                                   : (line.rect.left - last.left > h * 1.1f ||
+                                      (region.lines.size() >= 2 && last.left - line.rect.left > h * 1.1f))))
+                        continue;
+                    if (Width(line.rect) > h * 4 && Width(last) < Width(line.rect) * .72f &&
+                        (!centerAligned || sentenceEnded || gap > h * .45f))
+                        continue;
+                    // A substantially shorter trailing line in a multi-line region marks paragraph end.
+                    if (region.lines.size() >= 2 && !centerAligned &&
+                        (rtlRegion ? (last.left > region.rect.left + LONG(h * 1.2f))
+                                   : (last.right < region.rect.right - LONG(h * 1.2f))))
+                        continue;
+                    // A sentence-ending line that stops noticeably short of the paragraph width ends the block;
+                    // a completed single-sentence description above a short non-sentence UI label also ends it.
+                    if (sentenceEnded &&
+                        (StartsListMarker(line.text) ||
+                         Width(last) < std::max(Width(region.rect), Width(line.rect)) * .88f ||
+                         (region.lines.size() == 1 && !EndsSentence(line.text) &&
+                          Width(line.rect) < Width(last) * .75f && gap >= h * .28f)))
+                        continue;
+                    // Short stacked UI labels/menu items with noticeable vertical spacing remain separate.
+                    if (Width(last) < h * 5.5f && Width(line.rect) < h * 5.5f && gap > h * .32f)
+                        continue;
+                    if (region.lines.size() >= 2) {
+                        std::vector<int> intraGaps;
+                        intraGaps.reserve(region.lines.size() - 1);
+                        for (size_t k = 1; k < region.lines.size(); ++k)
+                            intraGaps.push_back(std::max(0, int(region.lines[k].top - region.lines[k - 1].bottom)));
+                        std::sort(intraGaps.begin(), intraGaps.end());
+                        const int medianIntra = intraGaps[intraGaps.size() / 2];
+                        if (gap > std::max(h * .45f, float(medianIntra) * 1.45f + 2.f))
+                            continue;
+                    }
                 }
             }
             if (region.text.size() + line.text.size() + 1 > 8192 || HasSeparator(image, last, line.rect))

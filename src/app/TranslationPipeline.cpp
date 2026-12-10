@@ -170,11 +170,24 @@ PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& 
         for (const auto& source : detected.regions)
             detectedAreas.push_back(source.rect);
         std::erase_if(detected.regions, [](const auto& source) { return source.text.empty(); });
-        std::vector<TextRegion> sourceRegions = detected.regions;
+        std::vector<TextRegion> allRegions = detected.regions;
+        std::vector<TextRegion> sourceRegions;
+        std::vector<TextRegion> skippedRegions;
+        if (!allRegions.empty()) {
+            auto partitioned =
+                PartitionRegionsForTranslation(allRegions, routed.screenTargetLanguage, routed.ocrMode);
+            sourceRegions = std::move(partitioned.toTranslate);
+            skippedRegions = std::move(partitioned.skipped);
+            DiagnosticEvent("target_language_skip", {{"total", allRegions.size()},
+                                                     {"translate", sourceRegions.size()},
+                                                     {"skipped", skippedRegions.size()},
+                                                     {"target", routed.screenTargetLanguage}});
+        }
+        const bool allSkippedTargetLanguage = !allRegions.empty() && sourceRegions.empty();
         // Nothing recognized at all is different from a doubtful recognition: the local pass found no
         // usable passage, so the capture itself goes to the model. A text service has no way to read
         // the capture, so it keeps the recognition error instead of failing on a capability it never had.
-        if (sourceRegions.empty()) {
+        if (allRegions.empty()) {
             if (IsTextService(options.provider, options.model))
                 throw AppError("ocr", "本地 OCR 未获得可翻译文字，请检查原文语言设置");
             prepared.textOnly = false;
@@ -185,37 +198,82 @@ PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& 
                              {"provider", connection.provider},
                              {"model", connection.model}});
         }
-        Secret selectedKey(key);
+        const std::string screenHint =
+            (routed.ocrMode == OcrLocalAuto || routed.ocrMode == OcrLatin)
+                ? std::string{}
+                : std::string(TargetIdFromOcrMode(routed.ocrMode));
+        auto appendSkippedRegions = [&](TranslationResult& targetResult) {
+            if (skippedRegions.empty())
+                return;
+            for (const auto& skipped : skippedRegions) {
+                Segment seg;
+                seg.original = skipped.text;
+                seg.translated = skipped.text;
+                seg.box = skipped.imageBox;
+                seg.sourcePixels = skipped.rect;
+                seg.sourceLines = skipped.lines;
+                seg.sourceLineHeight = skipped.lineHeight;
+                seg.obb = skipped.obb;
+                seg.sourceId = skipped.id;
+                seg.skippedTargetLanguage = true;
+                targetResult.segments.push_back(std::move(seg));
+                if (skipped.id &&
+                    std::find(targetResult.resolvedSourceIds.begin(), targetResult.resolvedSourceIds.end(),
+                              skipped.id) == targetResult.resolvedSourceIds.end())
+                    targetResult.resolvedSourceIds.push_back(skipped.id);
+            }
+            const bool hasAdditional =
+                std::any_of(targetResult.segments.begin(), targetResult.segments.end(),
+                            [](const Segment& s) { return s.sourceId == 0; });
+            auto orderPos = [&](const Segment& s) -> std::pair<int, int> {
+                if (s.sourceId) {
+                    const auto it = std::find_if(allRegions.begin(), allRegions.end(),
+                                                 [&](const TextRegion& r) { return r.id == s.sourceId; });
+                    if (it != allRegions.end())
+                        return {it->imageBox.y, it->imageBox.x};
+                }
+                return {s.box.y, s.box.x};
+            };
+            std::stable_sort(targetResult.segments.begin(), targetResult.segments.end(),
+                             [&](const Segment& a, const Segment& b) {
+                                 return hasAdditional ? orderPos(a) < orderPos(b) : a.sourceId < b.sourceId;
+                             });
+        };
         std::string data;
-        if (!prepared.textOnly)
-            // The upload bound is fixed: the resolution selector is gone, and a long edge of 1600 px keeps
-            // a full-screen selection inside one request while small selections upload at their own size.
-            data = EncodeForVision(image, 1, stop);
-        CheckStop(stop);
+        if (allSkippedTargetLanguage) {
+            appendSkippedRegions(prepared.result);
+            PopulateDetectedLanguages(prepared.result, allRegions, routed.ocrMode, screenHint);
+            prepared.apiMs = 0;
+        } else {
+            Secret selectedKey(key);
+            if (!prepared.textOnly)
+                // The upload bound is fixed: the resolution selector is gone, and a long edge of 1600 px keeps
+                // a full-screen selection inside one request while small selections upload at their own size.
+                data = EncodeForVision(image, 1, stop);
+            CheckStop(stop);
 
-        phaseChanged(TranslationPhase::Requesting);
-        auto provider = createProvider(connection.provider, connection.model);
-        auto apiStart = Clock::now();
-        DiagnosticSpan api("api");
-        try {
-            prepared.result =
-                provider->TranslateLocated(data, history, connection, selectedKey.value, stop, sourceRegions);
-            FlagUntranslatedPassages(prepared.result);
-            const std::string screenHint =
-                (routed.ocrMode == OcrLocalAuto || routed.ocrMode == OcrLatin)
-                    ? std::string{}
-                    : std::string(TargetIdFromOcrMode(routed.ocrMode));
-            PopulateDetectedLanguages(prepared.result, sourceRegions, routed.ocrMode, screenHint);
-            api.End("ok", {{"request_count", prepared.result.requestCount},
-                           {"segments", prepared.result.segments.size()}});
-        } catch (const AppError& error) {
-            api.Fail(error);
-            throw;
-        } catch (const Cancelled&) {
-            api.End("cancelled");
-            throw;
+            phaseChanged(TranslationPhase::Requesting);
+            auto provider = createProvider(connection.provider, connection.model);
+            auto apiStart = Clock::now();
+            DiagnosticSpan api("api");
+            try {
+                prepared.result = provider->TranslateLocated(data, history, connection, selectedKey.value, stop,
+                                                             sourceRegions);
+                FlagUntranslatedPassages(prepared.result, routed.screenTargetLanguage);
+                appendSkippedRegions(prepared.result);
+                PopulateDetectedLanguages(prepared.result, allRegions, routed.ocrMode, screenHint);
+                api.End("ok", {{"request_count", prepared.result.requestCount},
+                               {"segments", prepared.result.segments.size()},
+                               {"skipped_target_language", skippedRegions.size()}});
+            } catch (const AppError& error) {
+                api.Fail(error);
+                throw;
+            } catch (const Cancelled&) {
+                api.End("cancelled");
+                throw;
+            }
+            prepared.apiMs = ElapsedMs(apiStart);
         }
-        prepared.apiMs = ElapsedMs(apiStart);
         if (prepared.textOnly)
             prepared.result.protectedRegions = std::move(detectedAreas);
         data.clear();

@@ -76,8 +76,8 @@ TextBlock MessageText(const std::string& text) {
     TextBlock block;
     block.TextWrapping(xaml::TextWrapping::Wrap);
     block.IsTextSelectionEnabled(true);
-    block.FontSize(16);
-    block.LineHeight(25);
+    block.FontSize(14);
+    block.LineHeight(20);
     block.Text(Wide(text));
     return block;
 }
@@ -237,6 +237,9 @@ void TextTranslationPage::RenderAttachments() {
         StackPanel tile;
         tile.Spacing(5);
         tile.Width(110);
+        Border previewFrame;
+        previewFrame.CornerRadius({4, 4, 4, 4});
+        previewFrame.Height(74);
         Grid preview;
         preview.Height(74);
         xaml::Controls::Image image;
@@ -248,16 +251,16 @@ void TextTranslationPage::RenderAttachments() {
         Button remove;
         FontIcon close;
         close.Glyph(L"\uE711");
-        close.FontSize(11);
+        close.FontSize(10);
         remove.Content(close);
         remove.Style(ui_->root.Resources().Lookup(winrt::box_value(L"IconButton")).as<xaml::Style>());
         remove.Width(24);
         remove.Height(24);
         remove.MinHeight(24);
-        remove.Padding({4, 4, 4, 4});
+        remove.Padding({0, 0, 0, 0});
         remove.HorizontalAlignment(xaml::HorizontalAlignment::Right);
         remove.VerticalAlignment(xaml::VerticalAlignment::Top);
-        remove.Margin({2, 2, 2, 2});
+        remove.Margin({4, 4, 4, 4});
         ToolTipService::SetToolTip(remove, winrt::box_value(Tr(L"移除图片", L"Remove image")));
         remove.Click([this, i](auto const&, auto const&) {
             if (busy_ || loading_ || i >= images_.size())
@@ -267,7 +270,8 @@ void TextTranslationPage::RenderAttachments() {
             Refresh();
         });
         preview.Children().Append(remove);
-        tile.Children().Append(preview);
+        previewFrame.Child(preview);
+        tile.Children().Append(previewFrame);
         TextBlock label;
         label.Text(Wide(images_[i].name));
         label.FontSize(12);

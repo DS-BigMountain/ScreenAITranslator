@@ -633,15 +633,47 @@ bool IsHexColorLiteral(std::string_view text) {
     return !hasLower || hasDigit;
 }
 bool ShouldKeepOriginalPixels(const Segment& s, bool cjkTarget) {
-    if (!s.sourcePixels.has_value() || s.translated.empty())
+    if (!s.sourcePixels.has_value() || s.translated.empty() || s.untranslated)
         return false;
+    if (s.skippedTargetLanguage)
+        return true;
     if (IsHexColorLiteral(s.original))
         return true;
     const std::wstring wTrans = Wide(s.translated);
+    const std::wstring wOrig = Wide(s.original);
+    // Compare linguistic core (letters, CJK scripts, digits; ASCII case-folded) so an AI reply
+    // that only adjusts punctuation width (e.g. '(' -> '（') keeps crisp original pixels intact.
+    auto linguisticCore = [](std::wstring_view sv) {
+        std::wstring out;
+        out.reserve(sv.size());
+        for (wchar_t ch : sv) {
+            if (ch >= L'A' && ch <= L'Z') {
+                out.push_back(wchar_t(ch - L'A' + L'a'));
+            } else if (ch >= 0xFF21 && ch <= 0xFF3A) {
+                out.push_back(wchar_t(ch - 0xFF21 + L'a'));
+            } else if (ch >= 0xFF41 && ch <= 0xFF5A) {
+                out.push_back(wchar_t(ch - 0xFF41 + L'a'));
+            } else if (ch >= 0xFF10 && ch <= 0xFF19) {
+                out.push_back(wchar_t(ch - 0xFF10 + L'0'));
+            } else if ((ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9') ||
+                       (ch >= 0x3400 && ch <= 0x9FFF) || (ch >= 0xF900 && ch <= 0xFAFF) ||
+                       (ch >= 0x3041 && ch <= 0x30FA) || (ch >= 0x30FC && ch <= 0x30FF) ||
+                       (ch >= 0xAC00 && ch <= 0xD7AF) || (ch >= 0x00C0 && ch <= 0x024F) ||
+                       (ch >= 0x0370 && ch <= 0x052F) || (ch >= 0x0590 && ch <= 0x06FF) ||
+                       (ch >= 0x0900 && ch <= 0x0E7F) || (ch >= 0x1E00 && ch <= 0x1EFF)) {
+                out.push_back(ch);
+            }
+        }
+        return out;
+    };
+    const std::wstring coreOrig = linguisticCore(wOrig);
+    const std::wstring coreTrans = linguisticCore(wTrans);
+    if (!coreTrans.empty() && coreTrans == coreOrig)
+        return true;
     if (cjkTarget && HasTargetScript(wTrans))
         return false;
     const std::wstring normTrans = NormalizeAsciiAlnum(wTrans);
-    const std::wstring normOrig = NormalizeAsciiAlnum(Wide(s.original));
+    const std::wstring normOrig = NormalizeAsciiAlnum(wOrig);
     if (cjkTarget && normTrans.empty())
         return true;
     if (!normTrans.empty() && normTrans == normOrig)
@@ -939,7 +971,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         auto& item = output[i];
         const auto& segment = segments[i];
         const RECT source = item.sourceRect;
-        if (!Valid(source) || segment.untranslated) {
+        if (!Valid(source) || segment.untranslated || item.suppressed) {
             item.suppressed = true;
             continue;
         }
@@ -960,7 +992,11 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                                         Height(output[j].sourceRect);
                 // A smaller fragment that already stepped aside does not disable the passage that
                 // displaced it; equal passages still both stand down, because neither owns the pixels.
+                // Likewise, a much larger keepOriginal decorative headline does not suppress a small
+                // translated subtitle tucked inside its bounding box.
                 if (output[j].suppressed && other < own)
+                    continue;
+                if (output[j].keepOriginal && !item.keepOriginal && other >= own * 3)
                     continue;
                 if (other >= own)
                     item.suppressed = true;
@@ -1158,7 +1194,16 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 const long long own = static_cast<long long>(Width(source)) * Height(source);
                 const long long rival =
                     static_cast<long long>(Width(other)) * Height(other);
-                if (segment.sourcePixels && rival >= own)
+                bool rivalIsGiantKeepOrig = false;
+                if (rival >= own * 3) {
+                    for (size_t k = 0; k < output.size(); ++k) {
+                        if (output[k].keepOriginal && EqualRect(&output[k].sourceRect, &other)) {
+                            rivalIsGiantKeepOrig = true;
+                            break;
+                        }
+                    }
+                }
+                if (segment.sourcePixels && rival >= own && !rivalIsGiantKeepOrig)
                     item.suppressed = true;
                 continue;
             }
@@ -2287,6 +2332,34 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             std::sort(prep.strips.begin(), prep.strips.end(), [](const RECT& a, const RECT& b) {
                 return (a.left + a.right) > (b.left + b.right);
             });
+            // Coalesce vertically stacked fragments that belong to the same X column into a single
+            // vertical strip so top-to-bottom glyph placement never overlaps within one column.
+            if (prep.strips.size() >= 2) {
+                std::vector<RECT> coalesced;
+                coalesced.reserve(prep.strips.size());
+                for (const RECT& st : prep.strips) {
+                    bool merged = false;
+                    for (RECT& existing : coalesced) {
+                        const LONG hOv = std::min(existing.right, st.right) - std::max(existing.left, st.left);
+                        const LONG minW = std::max(1, std::min(Width(existing), Width(st)));
+                        const LONG vGap = std::max(st.top - existing.bottom, existing.top - st.bottom);
+                        const LONG maxW = std::max(Width(existing), Width(st));
+                        if (hOv * 100 >= minW * 55 && vGap <= maxW * 2) {
+                            RECT u{};
+                            UnionRect(&u, &existing, &st);
+                            existing = u;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged)
+                        coalesced.push_back(st);
+                }
+                prep.strips = std::move(coalesced);
+                std::sort(prep.strips.begin(), prep.strips.end(), [](const RECT& a, const RECT& b) {
+                    return (a.left + a.right) > (b.left + b.right);
+                });
+            }
             prep.stripTops.reserve(prep.strips.size());
             prep.stripBottoms.reserve(prep.strips.size());
             for (const auto& strip : prep.strips) {
@@ -2527,6 +2600,17 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                         high = mid;
                 }
                 size = low;
+                if (capacity(size) < prep.glyphs.size()) {
+                    float fLow = 6.2f, fHigh = size;
+                    for (int step = 0; step < 10; ++step) {
+                        const float mid = (fLow + fHigh) / 2;
+                        if (capacity(mid) >= prep.glyphs.size())
+                            fLow = mid;
+                        else
+                            fHigh = mid;
+                    }
+                    size = fLow;
+                }
             }
             item.fontSize = size;
             item.overflow = capacity(size) < prep.glyphs.size();
@@ -2701,6 +2785,79 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 }
                 item.fontSize = low;
                 metrics = measure(prep.text, low, pitchFor(low), item.layout, wrap);
+
+                // Secondary graceful shrink for tight labels/cards/captions that still overflow at the
+                // primary 12pt / 60% floor: try fitting via 2-line wrap (if vertical room allows) or
+                // shrinking down to max(7.5pt, 40% of preferred) so translations never clip.
+                if (!holdsBox(metrics, item.fontSize) || exceedsRows(metrics, item.fontSize, maxRows)) {
+                    const float floorSize = std::min(low, std::max(7.5f * scale, targetPreferred * .40f));
+                    float bestSize = floorSize;
+                    bool bestWrap = wrap;
+                    ComPtr<IDWriteTextLayout> bestLayout;
+                    DWRITE_TEXT_METRICS bestMetrics{};
+                    bool foundFit = false;
+
+                    // Candidate A: shrink with current wrapping mode down to floorSize.
+                    {
+                        float sLow = floorSize, sHigh = low;
+                        ComPtr<IDWriteTextLayout> checkLayout;
+                        auto cm = measure(prep.text, sLow, pitchFor(sLow), checkLayout, wrap);
+                        const bool floorFits = holdsBox(cm, sLow) && !exceedsRows(cm, sLow, maxRows);
+                        if (floorFits) {
+                            for (int step = 0; step < 10; ++step) {
+                                const float mid = (sLow + sHigh) / 2;
+                                ComPtr<IDWriteTextLayout> trial;
+                                auto m = measure(prep.text, mid, pitchFor(mid), trial, wrap);
+                                if (holdsBox(m, mid) && !exceedsRows(m, mid, maxRows))
+                                    sLow = mid;
+                                else
+                                    sHigh = mid;
+                            }
+                            bestSize = sLow;
+                            bestWrap = wrap;
+                            bestMetrics = measure(prep.text, sLow, pitchFor(sLow), bestLayout, wrap);
+                            foundFit = true;
+                        } else {
+                            bestSize = sLow;
+                            bestWrap = wrap;
+                            bestMetrics = cm;
+                            bestLayout = std::move(checkLayout);
+                        }
+                    }
+
+                    // Candidate B: for tall compact badges/headings (e.g. ICC -> 国际刑事法院), allow
+                    // 2-line wrapping when the box has enough height for two readable lines.
+                    if (!wrap && prep.height >= 2.f * std::max(8.5f * scale, targetPreferred * .45f)) {
+                        const float wFloor = std::min(targetPreferred, std::max(8.5f * scale, targetPreferred * .45f));
+                        ComPtr<IDWriteTextLayout> checkWrap;
+                        auto wm = measure(prep.text, wFloor, pitchFor(wFloor), checkWrap, true);
+                        if (holdsBox(wm, wFloor) && wm.lineCount <= 2) {
+                            float wLow = wFloor, wHigh = targetPreferred;
+                            for (int step = 0; step < 10; ++step) {
+                                const float mid = (wLow + wHigh) / 2;
+                                ComPtr<IDWriteTextLayout> trial;
+                                auto m = measure(prep.text, mid, pitchFor(mid), trial, true);
+                                if (holdsBox(m, mid) && m.lineCount <= 2)
+                                    wLow = mid;
+                                else
+                                    wHigh = mid;
+                            }
+                            if (!foundFit || wLow > bestSize * 1.08f) {
+                                bestSize = wLow;
+                                bestWrap = true;
+                                bestMetrics = measure(prep.text, wLow, pitchFor(wLow), bestLayout, true);
+                                foundFit = true;
+                            }
+                        }
+                    }
+
+                    if (bestLayout) {
+                        item.fontSize = bestSize;
+                        wrap = bestWrap;
+                        metrics = bestMetrics;
+                        item.layout = std::move(bestLayout);
+                    }
+                }
             }
         }
         UINT32 lines{};

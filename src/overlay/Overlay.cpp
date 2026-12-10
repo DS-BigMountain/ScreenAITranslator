@@ -21,17 +21,96 @@ ComPtr<IDWriteFactory> WriteFactory() {
 D2D1_COLOR_F ColorF(COLORREF c, float a = 1) {
     return D2D1::ColorF(GetRValue(c) / 255.f, GetGValue(c) / 255.f, GetBValue(c) / 255.f, a);
 }
+COLORREF ScaleLuminance(COLORREF c, float factor) {
+    auto ch = [factor](int v) -> BYTE {
+        return static_cast<BYTE>(std::clamp(int(std::lround(v * factor)), 0, 255));
+    };
+    return RGB(ch(GetRValue(c)), ch(GetGValue(c)), ch(GetBValue(c)));
+}
+COLORREF MixColor(COLORREF a, COLORREF b, float t) {
+    auto lerp = [t](int x, int y) -> BYTE {
+        return static_cast<BYTE>(std::clamp(int(std::lround(x + (y - x) * t)), 0, 255));
+    };
+    return RGB(lerp(GetRValue(a), GetRValue(b)), lerp(GetGValue(a), GetGValue(b)),
+               lerp(GetBValue(a), GetBValue(b)));
+}
+float PerceivedLuminance(COLORREF c) {
+    return 0.299f * GetRValue(c) + 0.587f * GetGValue(c) + 0.114f * GetBValue(c);
+}
+void DrawSnipSelectionFrame(ID2D1RenderTarget* rt, ID2D1Factory* factory, float w, float h, float scale) {
+    if (!rt || !factory || w < 4.f || h < 4.f)
+        return;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, 0.36f), &brush)))
+        return;
+
+    const float dashStroke = std::max(1.2f, 1.5f * scale);
+    const float inset = dashStroke * 0.5f + 0.5f;
+    const D2D1_RECT_F borderRect =
+        D2D1::RectF(inset, inset, std::max(inset + 1.f, w - inset), std::max(inset + 1.f, h - inset));
+
+    // Subtle dark backing line ensures crisp white dashes over bright backgrounds.
+    rt->DrawRectangle(borderRect, brush.Get(), dashStroke + 1.2f);
+
+    ComPtr<ID2D1StrokeStyle> dashStyle;
+    const float dashes[2]{3.2f, 2.4f};
+    const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10.f,
+        D2D1_DASH_STYLE_CUSTOM, 0.f);
+    factory->CreateStrokeStyle(props, dashes, 2, &dashStyle);
+    brush->SetColor(D2D1::ColorF(1.f, 1.f, 1.f, 0.94f));
+    rt->DrawRectangle(borderRect, brush.Get(), dashStroke, dashStyle.Get());
+
+    // Windows 11 Snipping Tool white rounded corner brackets and midpoint edge handles.
+    const float thick = std::max(2.5f, 3.2f * scale);
+    const float arm = std::min(std::max(8.f, 12.f * scale), std::min(w, h) * 0.28f);
+    const float midLen = std::min(std::max(10.f, 15.f * scale), std::min(w, h) * 0.24f);
+    const float rad = std::max(1.5f, 1.8f * scale);
+    auto drawHandle = [&](D2D1_RECT_F r) {
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, rad, rad);
+        brush->SetColor(D2D1::ColorF(0.f, 0.f, 0.f, 0.28f));
+        rt->DrawRoundedRectangle(rr, brush.Get(), 1.2f);
+        brush->SetColor(D2D1::ColorF(1.f, 1.f, 1.f, 0.98f));
+        rt->FillRoundedRectangle(rr, brush.Get());
+    };
+
+    if (w >= 18.f * scale && h >= 18.f * scale) {
+        // Top-left
+        drawHandle(D2D1::RectF(0.f, 0.f, arm, thick));
+        drawHandle(D2D1::RectF(0.f, 0.f, thick, arm));
+        // Top-right
+        drawHandle(D2D1::RectF(w - arm, 0.f, w, thick));
+        drawHandle(D2D1::RectF(w - thick, 0.f, w, arm));
+        // Bottom-left
+        drawHandle(D2D1::RectF(0.f, h - thick, arm, h));
+        drawHandle(D2D1::RectF(0.f, h - arm, thick, h));
+        // Bottom-right
+        drawHandle(D2D1::RectF(w - arm, h - thick, w, h));
+        drawHandle(D2D1::RectF(w - thick, h - arm, w, h));
+    }
+    if (w >= 64.f * scale) {
+        const float mx = w * 0.5f;
+        drawHandle(D2D1::RectF(mx - midLen * 0.5f, 0.f, mx + midLen * 0.5f, thick));
+        drawHandle(D2D1::RectF(mx - midLen * 0.5f, h - thick, mx + midLen * 0.5f, h));
+    }
+    if (h >= 64.f * scale) {
+        const float my = h * 0.5f;
+        drawHandle(D2D1::RectF(0.f, my - midLen * 0.5f, thick, my + midLen * 0.5f));
+        drawHandle(D2D1::RectF(w - thick, my - midLen * 0.5f, w, my + midLen * 0.5f));
+    }
+}
 void DrawSelectionHighlights(ID2D1RenderTarget* rt, const std::vector<HighlightRun>& runs,
                              bool overlayOnImage) {
     if (!rt || runs.empty())
         return;
+    const auto palette = ResolveOverlayPalette();
     ComPtr<ID2D1SolidColorBrush> fillBrush;
-    if (FAILED(rt->CreateSolidColorBrush(ColorF(overlay_theme::Accent, overlayOnImage ? .34f : .44f),
+    if (FAILED(rt->CreateSolidColorBrush(ColorF(palette.accent, overlayOnImage ? .32f : .38f),
                                          &fillBrush)))
         return;
     ComPtr<ID2D1SolidColorBrush> edgeBrush;
     if (overlayOnImage)
-        rt->CreateSolidColorBrush(ColorF(overlay_theme::Accent, .72f), &edgeBrush);
+        rt->CreateSolidColorBrush(ColorF(palette.accent, .75f), &edgeBrush);
     for (const auto& run : runs) {
         const bool rotated = run.obb.valid() && std::abs(run.obb.angleDeg) > 4.f;
         D2D1_MATRIX_3X2_F prev{};
@@ -68,6 +147,69 @@ RECT Clamp(RECT r, RECT screen) {
     return r;
 }
 } // namespace
+OverlayPalette ResolveOverlayPalette() {
+    OverlayPalette p;
+    DWORD lightVal = 1;
+    DWORD size = sizeof(lightVal);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &lightVal, &size) == ERROR_SUCCESS) {
+        p.light = lightVal != 0;
+    }
+
+    bool hasSystemAccent = false;
+    COLORREF sysAccent = p.light ? RGB(0, 103, 192) : RGB(96, 205, 255);
+    DWORD abgr = 0;
+    size = sizeof(abgr);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"AccentColor",
+                     RRF_RT_REG_DWORD, nullptr, &abgr, &size) == ERROR_SUCCESS) {
+        sysAccent = RGB(abgr & 0xFF, (abgr >> 8) & 0xFF, (abgr >> 16) & 0xFF);
+        hasSystemAccent = true;
+    }
+
+    if (p.light) {
+        p.surface = RGB(251, 251, 251);
+        p.header = RGB(243, 243, 243);
+        p.elevated = RGB(240, 240, 240);
+        p.hover = RGB(236, 236, 236);
+        p.pressed = RGB(226, 226, 226);
+        p.border = RGB(214, 214, 214);
+        p.divider = RGB(224, 224, 224);
+        p.textPrimary = RGB(27, 27, 27);
+        p.textSecondary = RGB(95, 95, 95);
+        p.warningText = RGB(157, 93, 0);
+        p.surfaceAlpha = 0.97f;
+        p.shadowAlpha = 0.16f;
+        if (hasSystemAccent && PerceivedLuminance(sysAccent) > 170.f)
+            sysAccent = ScaleLuminance(sysAccent, 0.78f);
+        p.accent = sysAccent;
+        p.accentHover = MixColor(p.accent, RGB(255, 255, 255), 0.10f);
+        p.accentPressed = ScaleLuminance(p.accent, 0.86f);
+    } else {
+        p.surface = RGB(44, 44, 44);
+        p.header = RGB(36, 36, 36);
+        p.elevated = RGB(56, 56, 56);
+        p.hover = RGB(60, 60, 60);
+        p.pressed = RGB(52, 52, 52);
+        p.border = RGB(74, 74, 74);
+        p.divider = RGB(68, 68, 68);
+        p.textPrimary = RGB(245, 245, 245);
+        p.textSecondary = RGB(175, 175, 175);
+        p.warningText = RGB(252, 225, 0);
+        p.surfaceAlpha = 0.96f;
+        p.shadowAlpha = 0.36f;
+        if (hasSystemAccent && PerceivedLuminance(sysAccent) < 120.f)
+            sysAccent = MixColor(sysAccent, RGB(255, 255, 255), 0.32f);
+        p.accent = sysAccent;
+        p.accentHover = MixColor(p.accent, RGB(255, 255, 255), 0.12f);
+        p.accentPressed = ScaleLuminance(p.accent, 0.88f);
+    }
+    p.accentLabel = PerceivedLuminance(p.accent) > 165.f ? RGB(18, 18, 18) : RGB(255, 255, 255);
+    p.closeHover = RGB(196, 43, 28);
+    p.closePressed = RGB(178, 39, 25);
+    p.closeHoverLabel = RGB(255, 255, 255);
+    return p;
+}
 std::vector<OverlayBlock> BuildOverlay(const TranslationResult& result, Image roi, RECT screenRoi,
                                        const Monitor& monitor, const Settings& settings, bool retainSource) {
     if (result.segments.empty())
@@ -110,9 +252,8 @@ std::vector<OverlayBlock> BuildOverlay(const TranslationResult& result, Image ro
     const bool readingPanel =
         !settings.spatialOverlay && Width(block.viewport) >= 320 && Height(block.viewport) >= 240;
     if (readingPanel) {
-        // Reading panel uses a solid theme plate: any translucency lets large source glyphs behind the
-        // capture show through as ghosts, which reads as text overlap rather than context.
-        block.background = overlay_theme::Surface;
+        const auto palette = ResolveOverlayPalette();
+        block.background = palette.surface;
         block.opacity = 1.f;
         const float margin = std::max(12.f, std::round(18 * scale));
         const float bodySize = std::clamp((settings.autoFont ? 18.f : settings.fontSize) * scale, 14.f, 40.f);
@@ -284,6 +425,8 @@ void Overlay::Close() {
     moved_ = {};
     toolbarStandby_ = false;
     toolbarBusy_ = false;
+    toolbarGlowActive_ = false;
+    toolbarGlowStart_ = 0;
     toolbarAnchor_ = {};
     toolbarWorkArea_ = {};
     noticeActive_ = false;
@@ -299,6 +442,11 @@ void Overlay::Close() {
         DestroyWindow(focusShade_);
         focusShade_ = nullptr;
     }
+    if (tooltip_) {
+        DestroyWindow(tooltip_);
+        tooltip_ = nullptr;
+    }
+    tooltipAction_ = -1;
     if (toolbar_) {
         DestroyWindow(toolbar_);
         toolbar_ = nullptr;
@@ -495,9 +643,10 @@ void Overlay::Render(WindowData& window) {
         CheckHR(rt->BindDC(dc, &r), "overlay");
         ComPtr<ID2D1SolidColorBrush> background, fill, edge;
         CheckHR(rt->CreateSolidColorBrush(ColorF(block.background, block.opacity), &background), "overlay");
-        auto foreground = settings.textColor;
-        // Default white switches to dark on a light cover; explicitly chosen colors remain honored.
-        foreground = ReadableTextColor(foreground, block.background);
+        const auto activePalette = ResolveOverlayPalette();
+        auto foreground = (!block.image || window.mode == 2 || noticeActive_)
+                              ? activePalette.textPrimary
+                              : ReadableTextColor(settings.textColor, block.background);
         CheckHR(rt->CreateSolidColorBrush(ColorF(foreground), &fill), "overlay");
         // The inverse mode derives the rim from the rendered face colour, so the rim keeps its
         // contrast when the face flips between a dark cover and a light one.
@@ -522,18 +671,13 @@ void Overlay::Render(WindowData& window) {
             // Processing retains the selected frame; moving a result keeps the desktop visible.
             if (window.progressFrame && !passthrough_ && block.image)
                 drawSource();
-            edge->SetColor(ColorF(overlay_theme::Accent));
-            const float stroke = std::min(std::max(1.5f, 1.5f * dpi / 96.f), float(std::min(w, h)) / 2);
-            rt->DrawRectangle(D2D1::RectF(stroke / 2, stroke / 2, w - stroke / 2, h - stroke / 2), edge.Get(),
-                              stroke);
+            DrawSnipSelectionFrame(rt.Get(), factory.Get(), float(w), float(h), dpi / 96.f);
         } else {
             rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             if (block.image && window.mode != 2) {
                 rt->FillRectangle(D2D1::RectF(0, 0, static_cast<float>(w), static_cast<float>(h)),
                                   background.Get());
                 drawSource();
-                // Both the recognized result and the one-off vision result paint the override layer; the
-                // original view and the reading panel keep their own drawings.
                 if (window.mode == 0 || window.mode == 3) {
                     DrawPositioned(
                         rt.Get(), block.positioned, block.image.get(), settings.textColor, settings, dpi,
@@ -548,20 +692,16 @@ void Overlay::Render(WindowData& window) {
                     if (window.selection && !noticeActive_)
                         DrawSelectionHighlights(rt.Get(), window.selection->ComputeHighlights(true), true);
                 }
-                edge->SetColor(ColorF(overlay_theme::Accent));
-                const float stroke = std::max(1.5f, 1.5f * dpi / 96.f);
-                rt->DrawRectangle(D2D1::RectF(stroke / 2, stroke / 2, float(w) - stroke / 2,
-                                              float(h) - stroke / 2),
-                                  edge.Get(), stroke);
+                DrawSnipSelectionFrame(rt.Get(), factory.Get(), float(w), float(h), dpi / 96.f);
             } else {
+                const auto palette = ResolveOverlayPalette();
                 const float scale = dpi / 96.f;
                 const float radius = std::min(8.f * scale, float(std::min(w, h)) * .25f);
-                const float stroke = std::min(std::max(1.f, 1.5f * scale), float(std::min(w, h)) / 2);
+                const float stroke = std::min(std::max(1.f, 1.f * scale), float(std::min(w, h)) / 2);
                 const D2D1_ROUNDED_RECT card{
                     D2D1::RectF(stroke / 2, stroke / 2, float(w) - stroke / 2, float(h) - stroke / 2),
                     radius, radius};
                 rt->FillRoundedRectangle(card, background.Get());
-                // Clip all translated text to the selected region's content area. Long text scrolls.
                 auto area = D2D1::RectF(float(block.viewport.left), float(block.viewport.top),
                                         float(block.viewport.right), float(block.viewport.bottom));
                 rt->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -569,7 +709,6 @@ void Overlay::Render(WindowData& window) {
                     DrawSelectionHighlights(rt.Get(), window.selection->ComputeHighlights(false), false);
                 const float outline = (window.reading && window.mode == 2) ? 0.f : settings.outlineWidth * scale;
                 if (!block.paragraphs.empty()) {
-                    // Reading panel: every paragraph owns its layout so headings centre independently.
                     for (const auto& paragraph : block.paragraphs) {
                         auto renderer = CreateRimRenderer(rt.Get(), factory.Get(), fill.Get(), edge.Get(),
                                                           outline, settings.outlineStyle, scale);
@@ -585,16 +724,17 @@ void Overlay::Render(WindowData& window) {
                             "overlay");
                 }
                 rt->PopAxisAlignedClip();
-                ComPtr<ID2D1SolidColorBrush> frame, header, divider, button, white, muted;
-                CheckHR(rt->CreateSolidColorBrush(ColorF(overlay_theme::Accent), &frame), "overlay");
-                CheckHR(rt->CreateSolidColorBrush(ColorF(overlay_theme::Header), &header), "overlay");
-                CheckHR(rt->CreateSolidColorBrush(ColorF(overlay_theme::Border), &divider), "overlay");
-                const COLORREF closeColor =
-                    window.pressed ? overlay_theme::CloseHeld
-                                   : (window.closeHover ? overlay_theme::CloseHover : overlay_theme::CloseRest);
-                CheckHR(rt->CreateSolidColorBrush(ColorF(closeColor), &button), "overlay");
-                CheckHR(rt->CreateSolidColorBrush(ColorF(overlay_theme::TextPrimary), &white), "overlay");
-                CheckHR(rt->CreateSolidColorBrush(ColorF(overlay_theme::TextSecondary), &muted), "overlay");
+                ComPtr<ID2D1SolidColorBrush> frame, header, divider, button, closeGlyph, muted;
+                CheckHR(rt->CreateSolidColorBrush(ColorF(palette.border), &frame), "overlay");
+                CheckHR(rt->CreateSolidColorBrush(ColorF(palette.header), &header), "overlay");
+                CheckHR(rt->CreateSolidColorBrush(ColorF(palette.divider), &divider), "overlay");
+                const bool closeActive = window.pressed || window.closeHover;
+                const COLORREF closeBg = window.pressed ? palette.closePressed : palette.closeHover;
+                CheckHR(rt->CreateSolidColorBrush(ColorF(closeBg, closeActive ? 1.f : 0.f), &button), "overlay");
+                CheckHR(rt->CreateSolidColorBrush(
+                            ColorF(closeActive ? palette.closeHoverLabel : palette.textPrimary), &closeGlyph),
+                        "overlay");
+                CheckHR(rt->CreateSolidColorBrush(ColorF(palette.textSecondary), &muted), "overlay");
                 const float headerBottom = float(block.closeButton.bottom + 1);
                 rt->PushAxisAlignedClip(D2D1::RectF(0, 0, float(w), headerBottom), D2D1_ANTIALIAS_MODE_ALIASED);
                 rt->FillRoundedRectangle(
@@ -610,19 +750,20 @@ void Overlay::Render(WindowData& window) {
                 auto closeRect = D2D1::RectF(float(close.left) + btnPad, float(close.top) + btnPad,
                                              float(close.right) - btnPad, float(close.bottom) - btnPad);
                 const float btnRadius = std::min(4.f * scale, (closeRect.right - closeRect.left) * .3f);
-                rt->FillRoundedRectangle(D2D1::RoundedRect(closeRect, btnRadius, btnRadius), button.Get());
+                if (closeActive)
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(closeRect, btnRadius, btnRadius), button.Get());
                 float inset = std::max(1.5f, (closeRect.right - closeRect.left) * 0.32f);
                 rt->DrawLine(D2D1::Point2F(closeRect.left + inset, closeRect.top + inset),
-                             D2D1::Point2F(closeRect.right - inset, closeRect.bottom - inset), white.Get(),
-                             std::max(1.f, 1.4f * scale));
+                             D2D1::Point2F(closeRect.right - inset, closeRect.bottom - inset), closeGlyph.Get(),
+                             std::max(1.f, 1.3f * scale));
                 rt->DrawLine(D2D1::Point2F(closeRect.right - inset, closeRect.top + inset),
-                             D2D1::Point2F(closeRect.left + inset, closeRect.bottom - inset), white.Get(),
-                             std::max(1.f, 1.4f * scale));
+                             D2D1::Point2F(closeRect.left + inset, closeRect.bottom - inset), closeGlyph.Get(),
+                             std::max(1.f, 1.3f * scale));
                 if (w > 100 * scale && headerBottom > 16 * scale) {
                     ComPtr<IDWriteTextFormat> title;
                     auto writer = WriteFactory();
                     CheckHR(writer->CreateTextFormat(settings.font.c_str(), nullptr,
-                                                     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
+                                                     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
                                                      DWRITE_FONT_STRETCH_NORMAL, 12 * scale, L"zh-CN",
                                                      &title),
                             "overlay");
@@ -634,7 +775,7 @@ void Overlay::Render(WindowData& window) {
                                       : (window.mode == 2 ? Tr(L"全文阅读", L"Reader")
                                                           : Tr(L"译文", L"Translation"));
                     rt->DrawText(caption, static_cast<UINT32>(wcslen(caption)), title.Get(),
-                                 D2D1::RectF(10 * scale, 0, float(close.left) - 4 * scale, headerBottom),
+                                 D2D1::RectF(12 * scale, 0, float(close.left) - 4 * scale, headerBottom),
                                  muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
                 if (block.contentHeight > Height(block.viewport)) {
@@ -647,7 +788,7 @@ void Overlay::Render(WindowData& window) {
                         D2D1::RoundedRect(
                             D2D1::RectF(float(w) - 6 * scale, top, float(w) - 2 * scale, top + thumb),
                             2 * scale, 2 * scale),
-                        frame.Get());
+                        muted.Get());
                 }
                 rt->DrawRoundedRectangle(card, frame.Get(), stroke);
             }
@@ -718,20 +859,20 @@ void Overlay::Show(const std::vector<OverlayBlock>& blocks, const Settings& sett
 }
 void Overlay::Notice(const std::wstring& text, RECT anchor, const Monitor& m,
                      std::function<void()> dismissed, bool excludeFromCapture) {
+    const auto palette = ResolveOverlayPalette();
     Settings s;
     s.spatialOverlay = false;
     s.autoFont = false;
-    s.fontSize = 17;
+    s.fontSize = 15;
     s.outlineWidth = 0;
-    // A notice carries the whole status line. Its box grows with the message instead of cutting the
-    // tail off at a fixed height, which used to hide the end of every longer status.
-    const int width = std::max(420, Width(anchor));
+    s.textColor = palette.textPrimary;
+    const int width = std::max(400, Width(anchor));
     int rows = 1;
     {
-        const int usable = width - 20;
+        const int usable = width - 24;
         int used = 0;
         for (wchar_t ch : text) {
-            const int unit = ch < 128 ? 9 : 17;
+            const int unit = ch < 128 ? 8 : 15;
             if (used + unit > usable) {
                 ++rows;
                 used = 0;
@@ -739,14 +880,14 @@ void Overlay::Notice(const std::wstring& text, RECT anchor, const Monitor& m,
             used += unit;
         }
     }
-    const int height = std::min(240, 48 + rows * 22);
+    const int height = std::min(220, 50 + rows * 22);
     Image image;
     image.width = width;
     image.height = height;
     image.bgra.resize(static_cast<size_t>(image.width) * image.height * 4);
-    constexpr auto surfaceB = static_cast<unsigned char>((overlay_theme::Surface >> 16) & 0xFF);
-    constexpr auto surfaceG = static_cast<unsigned char>((overlay_theme::Surface >> 8) & 0xFF);
-    constexpr auto surfaceR = static_cast<unsigned char>(overlay_theme::Surface & 0xFF);
+    const auto surfaceB = static_cast<unsigned char>((palette.surface >> 16) & 0xFF);
+    const auto surfaceG = static_cast<unsigned char>((palette.surface >> 8) & 0xFF);
+    const auto surfaceR = static_cast<unsigned char>(palette.surface & 0xFF);
     for (size_t i = 0; i < image.bgra.size(); i += 4) {
         image.bgra[i] = surfaceB;
         image.bgra[i + 1] = surfaceG;
@@ -782,7 +923,7 @@ void Overlay::SetProgressText(const std::wstring& text) {
         return;
     noticeText_ = text;
     if (toolbar_) {
-        PaintToolbar();
+        RefreshToolbar();
         return;
     }
     if (windows_.empty())
@@ -812,6 +953,8 @@ void Overlay::Progress(RECT region, const Monitor& monitor, Image frozen,
         workArea = info.rcWork;
     toolbarStandby_ = true;
     toolbarBusy_ = true;
+    toolbarGlowActive_ = true;
+    toolbarGlowStart_ = GetTickCount64();
     toolbarAnchor_ = region;
     toolbarWorkArea_ = workArea;
     toolbarDpi_ = monitor.dpi;
@@ -926,7 +1069,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                             data->selection->Clear();
                             data->owner->HideCopyButton();
                             data->owner->Render(*data);
-                            data->owner->PaintToolbar();
+                            data->owner->RefreshToolbar();
                         }
                         return 0;
                     }
@@ -946,7 +1089,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                                   data->clickCount);
                     data->owner->HideCopyButton();
                     data->owner->Render(*data);
-                    data->owner->PaintToolbar();
+                    data->owner->RefreshToolbar();
                     SetCapture(h);
                     return 0;
                 }
@@ -972,7 +1115,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                             ReleaseCapture();
                         data->owner->Render(*data);
                         data->owner->UpdateCopyButton();
-                        data->owner->PaintToolbar();
+                        data->owner->RefreshToolbar();
                         return 0;
                     }
                     const float threshold =
@@ -982,7 +1125,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if (data->selection->MovePointer({float(point.x), float(point.y)}, threshold)) {
                         data->owner->HideCopyButton();
                         data->owner->Render(*data);
-                        data->owner->PaintToolbar();
+                        data->owner->RefreshToolbar();
                     }
                     if (data->selection->IsDragging())
                         SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
@@ -1031,7 +1174,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                         ReleaseCapture();
                     data->owner->Render(*data);
                     data->owner->UpdateCopyButton();
-                    data->owner->PaintToolbar();
+                    data->owner->RefreshToolbar();
                     return 0;
                 }
                 const auto& active = data->owner->Active(*data);
@@ -1061,7 +1204,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                         ReleaseCapture();
                     data->owner->Render(*data);
                     data->owner->UpdateCopyButton();
-                    data->owner->PaintToolbar();
+                    data->owner->RefreshToolbar();
                     return 0;
                 }
                 SetCapture(h);
@@ -1126,7 +1269,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     data->selection->CancelDrag();
                     data->owner->Render(*data);
                     data->owner->UpdateCopyButton();
-                    data->owner->PaintToolbar();
+                    data->owner->RefreshToolbar();
                 }
                 if (m == WM_CANCELMODE && GetCapture() == h)
                     ReleaseCapture();

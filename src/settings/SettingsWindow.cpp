@@ -17,6 +17,7 @@
 #include <winrt/Windows.UI.h>
 #include <winrt/Microsoft.UI.h>
 #include <winrt/Microsoft.UI.Text.h>
+#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
 #include <winrt/Microsoft.UI.Content.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 #include <winrt/Microsoft.UI.Xaml.h>
@@ -32,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <propsys.h>
 #include <propkey.h>
@@ -42,6 +44,7 @@ namespace sat {
 namespace xaml = winrt::Microsoft::UI::Xaml;
 using namespace xaml::Controls;
 namespace {
+constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 struct ColorSwatchPreset {
     const wchar_t* name;
     const wchar_t* englishName;
@@ -112,10 +115,23 @@ const PROPERTYKEY TaskbarProperties[]{PKEY_AppUserModel_ID, PKEY_AppUserModel_Re
                                       PKEY_AppUserModel_RelaunchDisplayNameResource};
 void ShowForUser(HWND window, int command) {
     ShowWindow(window, command);
-    // A background launch's STARTF_USESHOWWINDOW/SW_HIDE can override the first ShowWindow.
-    // An explicit settings request must still reveal the window on that same request.
     SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW);
     SetForegroundWindow(window);
+}
+int NavPageFromState(const PersistentState& state) {
+    if (state.tab == 1)
+        return 1;
+    if (state.tab == 2)
+        return state.settingsTab == 1 ? 2 : 3;
+    return 0;
+}
+std::pair<int, int> StateFromNavPage(int navPage) {
+    switch (navPage) {
+    case 1: return {1, 0};
+    case 2: return {2, 1};
+    case 3: return {2, 0};
+    default: return {0, 0};
+    }
 }
 } // namespace
 struct SettingsWindow::Impl {
@@ -129,6 +145,8 @@ struct SettingsWindow::Impl {
     bool focusPending{};
     bool hotkeyFocusPending{};
     bool customCaption{};
+    bool micaActive{};
+    bool captureStacked{};
     std::map<std::string, ConnectionProfile> profiles;
     std::string activeProvider;
     std::vector<std::pair<std::wstring, std::wstring>> fontNames;
@@ -136,6 +154,7 @@ struct SettingsWindow::Impl {
     std::vector<std::pair<COLORREF, Button>> colorButtons;
     std::vector<TextBlock> colorLabels;
     std::function<void()> refreshPreview;
+    std::function<void()> refreshSwatches;
     std::function<void()> rebuildLanguagePickers;
     std::function<void()> refreshFontItems;
     template <class T> T Get(const wchar_t* name) const {
@@ -151,23 +170,34 @@ struct SettingsWindow::Impl {
         for (; element; element = xaml::Media::VisualTreeHelper::GetParent(element)) {
             if (auto control = element.try_as<TextBox>()) {
                 auto name = control.Name();
-                if (name == L"Hotkey0" || name == L"Hotkey1" || name == L"Hotkey2" || name == L"Hotkey3")
+                if (name == L"Hotkey0" || name == L"Hotkey1" || name == L"Hotkey2" || name == L"Hotkey3" ||
+                    name == L"CaptureHotkey0" || name == L"CaptureHotkey1" || name == L"CaptureHotkey3")
                     return true;
             }
         }
         return false;
     }
     bool FocusedHotkey() const {
-        return Get<SplitView>(L"MainSplit").IsPaneOpen() &&
-               Get<StackPanel>(L"SettingsGeneral").Visibility() == xaml::Visibility::Visible &&
-               root.XamlRoot() &&
+        const bool onHotkeyPage =
+            Get<ScrollViewer>(L"PageSettingsScroll").Visibility() == xaml::Visibility::Visible ||
+            Get<ScrollViewer>(L"PageCaptureScroll").Visibility() == xaml::Visibility::Visible;
+        return onHotkeyPage && root.XamlRoot() &&
                IsHotkeyEditor(xaml::Input::FocusManager::GetFocusedElement(root.XamlRoot())
                                   .try_as<xaml::DependencyObject>());
     }
     xaml::Media::Brush ThemeBrush(const wchar_t* key) const {
-        if (auto found = root.Resources().TryLookup(winrt::box_value(key))) {
-            if (auto b = found.try_as<xaml::Media::Brush>())
-                return b;
+        const auto boxed = winrt::box_value(key);
+        if (root) {
+            if (auto found = root.Resources().TryLookup(boxed)) {
+                if (auto b = found.try_as<xaml::Media::Brush>())
+                    return b;
+            }
+        }
+        if (auto app = xaml::Application::Current()) {
+            if (auto found = app.Resources().TryLookup(boxed)) {
+                if (auto b = found.try_as<xaml::Media::Brush>())
+                    return b;
+            }
         }
         return xaml::Media::SolidColorBrush(winrt::Microsoft::UI::Colors::Transparent());
     }
@@ -244,8 +274,6 @@ struct SettingsWindow::Impl {
             throw AppError("settings", "请填写有效数值。");
         return value;
     }
-    // A float setting carries binary rounding, so the stored 0.88 reaches the box as 0.8799999952. The
-    // box shows stored values through this helper, which trims them to two decimals first.
     static double Displayed(double value) {
         return std::round(value * 100) / 100;
     }
@@ -275,7 +303,7 @@ void SettingsWindow::Show(const Settings& s, const std::string& key, const Persi
     settings_ = s;
     SetUiLanguage(settings_.uiLanguage);
     callbacks_ = std::move(cb);
-    page_ = std::clamp(state.tab, 0, 2);
+    page_ = NavPageFromState(state);
     settingsTab_ = std::clamp(state.settingsTab, 0, 3);
     apiBusy_ = false;
     WNDCLASSEXW wc{sizeof(wc)};
@@ -294,8 +322,9 @@ void SettingsWindow::Show(const Settings& s, const std::string& key, const Persi
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
     auto dpi = GetDpiForSystem();
-    int width = std::min(MulDiv(1200, dpi, 96), Width(mi.rcWork)),
-        height = std::min(MulDiv(1000, dpi, 96), Height(mi.rcWork));
+    // Default desktop geometry aligned with the 1008+ epx Large responsive breakpoint.
+    int width = std::min(MulDiv(1080, dpi, 96), Width(mi.rcWork)),
+        height = std::min(MulDiv(760, dpi, 96), Height(mi.rcWork));
     int x = mi.rcWork.left + (Width(mi.rcWork) - width) / 2,
         y = mi.rcWork.top + (Height(mi.rcWork) - height) / 2;
     if (state.window) {
@@ -304,8 +333,8 @@ void SettingsWindow::Show(const Settings& s, const std::string& key, const Persi
         if (savedMon) {
             mi.cbSize = sizeof(mi);
             GetMonitorInfoW(savedMon, &mi);
-            width = std::min(std::max(width, Width(r)), Width(mi.rcWork));
-            height = std::min(std::max(height, Height(r)), Height(mi.rcWork));
+            width = std::min(std::max(MulDiv(680, dpi, 96), Width(r)), Width(mi.rcWork));
+            height = std::min(std::max(MulDiv(520, dpi, 96), Height(r)), Height(mi.rcWork));
             x = std::clamp(r.left, mi.rcWork.left, mi.rcWork.right - width);
             y = std::clamp(r.top, mi.rcWork.top, mi.rcWork.bottom - height);
         }
@@ -372,28 +401,43 @@ void SettingsWindow::UpdateIcons() {
         ui_->Get<xaml::Controls::Image>(L"CaptionIcon").Source(source);
         UpdateCaptionTheme();
     }
-    // Set both per-window icon slots after XAML hosting has been initialized.
     SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(large));
     SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
 }
 void SettingsWindow::UpdateCaptionTheme() {
-    if (!ui_ || !ui_->customCaption)
+    if (!ui_ || !ui_->root)
         return;
-    using UiColor = winrt::Windows::UI::Color;
-    auto reference = [](UiColor color) {
-        return winrt::box_value(color).as<winrt::Windows::Foundation::IReference<UiColor>>();
-    };
-    bool dark = ui_->root.ActualTheme() == xaml::ElementTheme::Dark;
-    auto title = winrt::Microsoft::UI::Windowing::AppWindow::GetFromWindowId(
-                     winrt::Microsoft::UI::GetWindowIdFromWindow(hwnd_))
-                     .TitleBar();
-    title.ButtonBackgroundColor(reference({0, 0, 0, 0}));
-    title.ButtonInactiveBackgroundColor(reference({0, 0, 0, 0}));
-    title.ButtonForegroundColor(reference(dark ? UiColor{255, 242, 242, 242} : UiColor{255, 27, 27, 27}));
-    title.ButtonInactiveForegroundColor(
-        reference(dark ? UiColor{255, 150, 150, 150} : UiColor{255, 110, 110, 110}));
-    title.ButtonHoverBackgroundColor(
-        reference(dark ? UiColor{255, 54, 54, 54} : UiColor{255, 234, 234, 234}));
+    const bool dark = ui_->root.ActualTheme() == xaml::ElementTheme::Dark;
+    const BOOL darkFlag = dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd_, kDwmUseImmersiveDarkMode, &darkFlag, sizeof(darkFlag));
+    if (!ui_->micaActive) {
+        ui_->Get<Grid>(L"RootShell").Background(ui_->ThemeBrush(L"SolidBackgroundFillColorBaseBrush"));
+    }
+    if (ui_->customCaption) {
+        using UiColor = winrt::Windows::UI::Color;
+        auto reference = [](UiColor color) {
+            return winrt::box_value(color).as<winrt::Windows::Foundation::IReference<UiColor>>();
+        };
+        auto title = winrt::Microsoft::UI::Windowing::AppWindow::GetFromWindowId(
+                         winrt::Microsoft::UI::GetWindowIdFromWindow(hwnd_))
+                         .TitleBar();
+        title.ButtonBackgroundColor(reference({0, 0, 0, 0}));
+        title.ButtonInactiveBackgroundColor(reference({0, 0, 0, 0}));
+        title.ButtonForegroundColor(reference(dark ? UiColor{255, 245, 245, 245} : UiColor{255, 25, 25, 25}));
+        title.ButtonInactiveForegroundColor(
+            reference(dark ? UiColor{255, 145, 145, 145} : UiColor{255, 118, 118, 118}));
+        title.ButtonHoverBackgroundColor(
+            reference(dark ? UiColor{16, 255, 255, 255} : UiColor{10, 0, 0, 0}));
+        title.ButtonHoverForegroundColor(reference(dark ? UiColor{255, 255, 255, 255} : UiColor{255, 25, 25, 25}));
+        title.ButtonPressedBackgroundColor(
+            reference(dark ? UiColor{10, 255, 255, 255} : UiColor{6, 0, 0, 0}));
+        title.ButtonPressedForegroundColor(
+            reference(dark ? UiColor{255, 200, 200, 200} : UiColor{255, 95, 95, 95}));
+    }
+    if (ui_->refreshSwatches)
+        ui_->refreshSwatches();
+    if (ui_->refreshPreview)
+        ui_->refreshPreview();
 }
 void SettingsWindow::Close() {
     SetUiLanguage(settings_.uiLanguage);
@@ -407,6 +451,7 @@ void SettingsWindow::Close() {
         if (ui_->root)
             ui_->Get<PasswordBox>(L"Key").Password(L"");
         if (ui_->island) {
+            ui_->island.SystemBackdrop(nullptr);
             ui_->island.Content(nullptr);
             ui_->island.Close();
         }
@@ -431,20 +476,67 @@ void SettingsWindow::Layout() {
     auto dpi = GetDpiForWindow(hwnd_);
     const double logicalW = MulDiv(Width(r), 96, dpi);
     const double logicalH = MulDiv(Height(r), 96, dpi);
-    const bool compact = logicalH < 720 || logicalW < 960;
-    ui_->Get<Grid>(L"TextPage")
-        .Padding(compact ? xaml::Thickness{16, 10, 16, 14} : xaml::Thickness{24, 14, 24, 18});
-    ui_->Get<Grid>(L"TextPage").RowSpacing(compact ? 10 : 12);
-    ui_->Get<Border>(L"LanguageCard")
-        .Padding(compact ? xaml::Thickness{12, 8, 12, 8} : xaml::Thickness{16, 10, 16, 10});
-    ui_->Get<SplitView>(L"MainSplit").OpenPaneLength(std::clamp(logicalW * 0.44, 380.0, 500.0));
+    const bool compact = logicalW < 840 || logicalH < 640;
+    const xaml::Thickness pagePad = compact ? xaml::Thickness{16, 12, 16, 20} : xaml::Thickness{36, 20, 36, 28};
+    ui_->Get<Grid>(L"TextPageContent")
+        .Padding(compact ? xaml::Thickness{16, 12, 16, 16} : xaml::Thickness{36, 20, 36, 24});
+    ui_->Get<StackPanel>(L"PageCapture").Padding(pagePad);
+    ui_->Get<StackPanel>(L"PageConnection").Padding(pagePad);
+    ui_->Get<StackPanel>(L"PageSettings").Padding(pagePad);
+    ui_->Get<Grid>(L"SettingsFooterInner")
+        .Padding(compact ? xaml::Thickness{16, 10, 16, 10} : xaml::Thickness{36, 12, 36, 12});
+
+    // Responsive quick-action labels in the translation workbench command bar.
+    const double paneW = logicalW >= 1008.0 ? 240.0 : (logicalW >= 641.0 ? 48.0 : 0.0);
+    const double availCardW = logicalW - paneW - (compact ? 32.0 : 72.0);
+    const bool narrowActions = availCardW < 680.0;
+    ui_->Get<TextBlock>(L"ContinuousBtnLabel")
+        .Visibility(narrowActions ? xaml::Visibility::Collapsed : xaml::Visibility::Visible);
+    ui_->Get<TextBlock>(L"FixedBtnLabel")
+        .Visibility(narrowActions ? xaml::Visibility::Collapsed : xaml::Visibility::Visible);
+
+    // Responsive 3-column to 1-column reorder for Capture Mode action cards.
+    const bool shouldStack = logicalW < 860;
+    if (shouldStack != ui_->captureStacked) {
+        ui_->captureStacked = shouldStack;
+        auto grid = ui_->Get<Grid>(L"CaptureActionGrid");
+        grid.ColumnDefinitions().Clear();
+        grid.RowDefinitions().Clear();
+        if (shouldStack) {
+            ColumnDefinition col;
+            col.Width(xaml::GridLength{1, xaml::GridUnitType::Star});
+            grid.ColumnDefinitions().Append(col);
+            for (int i = 0; i < 3; ++i) {
+                RowDefinition rowDef;
+                rowDef.Height(xaml::GridLength{0, xaml::GridUnitType::Auto});
+                grid.RowDefinitions().Append(rowDef);
+                if (i < int(grid.Children().Size())) {
+                    auto child = grid.Children().GetAt(i).as<xaml::FrameworkElement>();
+                    Grid::SetColumn(child, 0);
+                    Grid::SetRow(child, i);
+                }
+            }
+        } else {
+            for (int i = 0; i < 3; ++i) {
+                ColumnDefinition col;
+                col.Width(xaml::GridLength{1, xaml::GridUnitType::Star});
+                grid.ColumnDefinitions().Append(col);
+                if (i < int(grid.Children().Size())) {
+                    auto child = grid.Children().GetAt(i).as<xaml::FrameworkElement>();
+                    Grid::SetRow(child, 0);
+                    Grid::SetColumn(child, i);
+                }
+            }
+        }
+    }
+
     textPage_.AdaptLayout(compact);
     if (ui_->customCaption) {
         auto title = winrt::Microsoft::UI::Windowing::AppWindow::GetFromWindowId(
                          winrt::Microsoft::UI::GetWindowIdFromWindow(hwnd_))
                          .TitleBar();
         std::array<winrt::Windows::Graphics::RectInt32, 1> drag{
-            {{0, 0, std::max(1, Width(r) - title.RightInset()), MulDiv(46, dpi, 96)}}};
+            {{0, 0, std::max(1, Width(r) - title.RightInset()), MulDiv(48, dpi, 96)}}};
         title.SetDragRectangles(drag);
     }
     ui_->island.SiteBridge().MoveAndResize({0, 0, Width(r), Height(r)});
@@ -471,12 +563,21 @@ void SettingsWindow::Build(const std::string& key) {
         title.IconShowOptions(winrt::Microsoft::UI::Windowing::IconShowOptions::HideIconAndSystemMenu);
         ui_->customCaption = true;
         ui_->Get<Grid>(L"CaptionBar").Visibility(xaml::Visibility::Visible);
-        ui_->themeChanged = ui_->root.ActualThemeChanged(
-            winrt::auto_revoke, [this](auto const&, auto const&) { UpdateCaptionTheme(); });
     }
+    ui_->themeChanged = ui_->root.ActualThemeChanged(
+        winrt::auto_revoke, [this](auto const&, auto const&) { UpdateCaptionTheme(); });
     ui_->island = xaml::Hosting::DesktopWindowXamlSource();
     ui_->island.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(hwnd_));
     ui_->island.Content(ui_->root);
+    try {
+        if (winrt::Microsoft::UI::Composition::SystemBackdrops::MicaController::IsSupported()) {
+            ui_->island.SystemBackdrop(xaml::Media::MicaBackdrop());
+            ui_->micaActive = true;
+        }
+    } catch (...) {
+        ui_->micaActive = false;
+    }
+    UpdateCaptionTheme();
     ui_->island.TakeFocusRequested([this](auto const&, auto const& args) {
         auto reason = args.Request().Reason();
         if (!ui_->focusPending && (reason == xaml::Hosting::XamlSourceFocusNavigationReason::First ||
@@ -563,37 +664,40 @@ void SettingsWindow::Build(const std::string& key) {
     auto swatches = ui_->Get<Grid>(L"ColorSwatches");
     auto refreshSwatches = [this] {
         auto normalBg = xaml::Media::SolidColorBrush(winrt::Microsoft::UI::Colors::Transparent());
-        auto selectedBg = ui_->ThemeBrush(L"UiUser");
-        auto selectedBorder = ui_->ThemeBrush(L"UiAccent");
-        auto normalBorder = ui_->ThemeBrush(L"UiBorder");
+        auto selectedBg = ui_->ThemeBrush(L"SubtleFillColorSecondaryBrush");
+        auto selectedBorder = ui_->ThemeBrush(L"AccentFillColorDefaultBrush");
+        auto normalBorder = ui_->ThemeBrush(L"ControlStrokeColorDefaultBrush");
         for (const auto& [col, btn] : ui_->colorButtons) {
             const bool active = col == ui_->selectedTextColor;
             btn.Background(active ? selectedBg : normalBg);
             btn.BorderBrush(active ? selectedBorder : normalBorder);
         }
     };
+    ui_->refreshSwatches = refreshSwatches;
     for (size_t k = 0; k < std::size(kTextColorPresets); ++k) {
         const auto& preset = kTextColorPresets[k];
         Button btn;
         btn.HorizontalAlignment(xaml::HorizontalAlignment::Stretch);
         btn.HorizontalContentAlignment(xaml::HorizontalAlignment::Left);
-        btn.Padding({10, 6, 10, 6});
-        btn.CornerRadius({6, 6, 6, 6});
+        btn.MinHeight(32);
+        btn.Padding({10, 4, 10, 4});
+        btn.CornerRadius({4, 4, 4, 4});
         btn.BorderThickness({1, 1, 1, 1});
         StackPanel inner;
         inner.Orientation(Orientation::Horizontal);
-        inner.Spacing(6);
+        inner.Spacing(8);
         Border dot;
         dot.Width(12);
         dot.Height(12);
         dot.CornerRadius({6, 6, 6, 6});
         dot.BorderThickness({1, 1, 1, 1});
-        dot.BorderBrush(ui_->ThemeBrush(L"UiBorder"));
+        dot.BorderBrush(ui_->ThemeBrush(L"ControlStrokeColorDefaultBrush"));
         dot.Background(xaml::Media::SolidColorBrush(winrt::Windows::UI::Color{
             255, GetRValue(preset.color), GetGValue(preset.color), GetBValue(preset.color)}));
         TextBlock lbl;
         lbl.Text(IsEnglishUi() ? preset.englishName : preset.name);
-        lbl.FontSize(13);
+        lbl.FontSize(12);
+        lbl.VerticalAlignment(xaml::VerticalAlignment::Center);
         inner.Children().Append(dot);
         inner.Children().Append(lbl);
         ui_->colorLabels.push_back(lbl);
@@ -602,8 +706,7 @@ void SettingsWindow::Build(const std::string& key) {
         btn.Click([this, col, refreshSwatches](auto const&, auto const&) {
             ui_->selectedTextColor = col;
             refreshSwatches();
-            const bool autoCol = ui_->On(L"MatchTextColor");
-            if (!autoCol) {
+            if (!ui_->On(L"MatchTextColor")) {
                 ui_->Get<TextBlock>(L"FontPreview")
                     .Foreground(xaml::Media::SolidColorBrush(
                         winrt::Windows::UI::Color{255, GetRValue(col), GetGValue(col), GetBValue(col)}));
@@ -615,12 +718,10 @@ void SettingsWindow::Build(const std::string& key) {
         ui_->colorButtons.emplace_back(col, btn);
     }
     refreshSwatches();
-    for (int i = 0; i < 4; ++i) {
-        ui_->hotkeys[i] = settings_.hotkeys[i];
-        auto name = L"Hotkey" + std::to_wstring(i);
-        auto control = ui_->Get<TextBox>(name.c_str());
-        control.Text(HotkeyLabel(ui_->hotkeys[i]));
-        control.PreviewKeyDown([this, i](auto const& sender, xaml::Input::KeyRoutedEventArgs const& e) {
+    auto bindHotkeyEditor = [this](const wchar_t* controlName, int index) {
+        auto control = ui_->Get<TextBox>(controlName);
+        control.Text(HotkeyLabel(ui_->hotkeys[index]));
+        control.PreviewKeyDown([this, index](auto const&, xaml::Input::KeyRoutedEventArgs const& e) {
             auto key = static_cast<UINT>(e.Key());
             if (key == VK_TAB)
                 return;
@@ -639,13 +740,21 @@ void SettingsWindow::Build(const std::string& key) {
                 if (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0)
                     next.modifiers |= MOD_WIN;
             }
-            ui_->hotkeys[i] = next;
-            sender.template as<TextBox>().Text(HotkeyLabel(next));
+            ui_->hotkeys[index] = next;
+            UpdateCaptureHotkeyBadges();
+            Status(Tr(L"快捷键已修改，点击“保存设置”生效。", L"Hotkey updated. Click Save to apply."));
         });
+    };
+    for (int i = 0; i < 4; ++i) {
+        ui_->hotkeys[i] = settings_.hotkeys[i];
+        auto name = L"Hotkey" + std::to_wstring(i);
+        bindHotkeyEditor(name.c_str(), i);
     }
+    bindHotkeyEditor(L"CaptureHotkey0", 0);
+    bindHotkeyEditor(L"CaptureHotkey3", 3);
+    bindHotkeyEditor(L"CaptureHotkey1", 1);
     auto focusChanged = [this](auto const&, auto const&) {
         if (ui_ && !ui_->hotkeyFocusPending) {
-            // FocusManager notifications precede the committed focus state.
             ui_->hotkeyFocusPending = true;
             PostMessageW(hwnd_, WM_APP + 44, 0, 0);
         }
@@ -661,21 +770,26 @@ void SettingsWindow::Build(const std::string& key) {
             }
         });
     ui_->root.AddHandler(xaml::UIElement::PointerPressedEvent(), winrt::box_value(leaveEditor), true);
-    ui_->Get<Button>(L"SettingsTab0").Click([this](auto const&, auto const&) { SelectSettingsTab(0); });
-    ui_->Get<Button>(L"SettingsTab1").Click([this](auto const&, auto const&) { SelectSettingsTab(1); });
-    SelectSettingsTab(settingsTab_);
-    ui_->Get<HyperlinkButton>(L"TextConnection").Click([this](auto const&, auto const&) {
-        SelectSettingsTab(1);
-        ui_->Get<SplitView>(L"MainSplit").IsPaneOpen(true);
+
+    // NavigationView selection handler
+    auto nav = ui_->Get<NavigationView>(L"MainNav");
+    nav.SelectionChanged([this](auto const&, NavigationViewSelectionChangedEventArgs const& args) {
+        if (ui_->updating)
+            return;
+        if (auto item = args.SelectedItemContainer().try_as<NavigationViewItem>()) {
+            const auto tag = winrt::unbox_value_or<winrt::hstring>(item.Tag(), L"");
+            if (tag == L"translate")
+                SelectPage(0);
+            else if (tag == L"capture")
+                SelectPage(1);
+            else if (tag == L"connection")
+                SelectPage(2);
+            else if (tag == L"settings")
+                SelectPage(3);
+        }
     });
-    ui_->Get<Button>(L"OpenSettingsDrawer").Click([this](auto const&, auto const&) {
-        SelectSettingsTab(settingsTab_);
-        ui_->Get<SplitView>(L"MainSplit").IsPaneOpen(true);
-    });
-    ui_->Get<Button>(L"CloseDrawer").Click([this](auto const&, auto const&) {
-        ui_->Get<SplitView>(L"MainSplit").IsPaneOpen(false);
-        SetHotkeyEditing(false);
-    });
+    ui_->Get<HyperlinkButton>(L"TextConnection").Click([this](auto const&, auto const&) { SelectPage(2); });
+
     ui_->Get<ToggleSwitch>(L"TraceEnabled").Toggled([this](auto const&, auto const&) {
         if (ui_->updating)
             return;
@@ -691,16 +805,9 @@ void SettingsWindow::Build(const std::string& key) {
     });
     ui_->Get<Button>(L"ExportLogs").Click([this](auto const&, auto const&) {
         try {
-            if (callbacks_.exportLogs) {
-                const auto msg = callbacks_.exportLogs(hwnd_);
-                if (!msg.empty())
-                    Status(msg);
-            }
-        } catch (const AppError& e) {
-            Status(Wide(e.what()));
+            if (callbacks_.exportLogs)
+                callbacks_.exportLogs(hwnd_);
         } catch (...) {
-            Status(Tr(L"导出日志失败，请检查保存路径权限。",
-                      L"Failed to export logs. Check write permissions for the target folder."));
         }
     });
     auto attachLanguagePicker = [this](const wchar_t* buttonName, bool includeAuto) {
@@ -717,7 +824,7 @@ void SettingsWindow::Build(const std::string& key) {
 
         Grid rootGrid;
         rootGrid.Width(520);
-        rootGrid.Height(420);
+        rootGrid.Height(400);
         rootGrid.ColumnSpacing(6);
         ColumnDefinition leftCol, rightCol;
         leftCol.Width(xaml::GridLength{1, xaml::GridUnitType::Star});
@@ -734,13 +841,13 @@ void SettingsWindow::Build(const std::string& key) {
         StackPanel listStack;
         listStack.HorizontalAlignment(xaml::HorizontalAlignment::Stretch);
         listStack.Spacing(6);
-        listStack.Padding({2, 2, 14, 6});
+        listStack.Padding({2, 2, 12, 6});
 
         TextBlock title;
         title.Text(includeAuto ? Tr(L"全部语言（识别语种）", L"All Languages (Source)")
                                : Tr(L"全部语言（目标语言）", L"All Languages (Target)"));
         title.FontSize(12);
-        title.Foreground(ui_->ThemeBrush(L"UiSecondary"));
+        title.Foreground(ui_->ThemeBrush(L"TextFillColorSecondaryBrush"));
         title.Margin({4, 0, 0, 2});
         listStack.Children().Append(title);
 
@@ -798,13 +905,13 @@ void SettingsWindow::Build(const std::string& key) {
             TextBlock hdr;
             hdr.Text(std::wstring(1, wchar_t(ch)));
             hdr.FontSize(12);
-            hdr.Foreground(ui_->ThemeBrush(L"UiSecondary"));
+            hdr.Foreground(ui_->ThemeBrush(L"TextFillColorSecondaryBrush"));
             hdr.Margin({4, 6, 0, 0});
             listStack.Children().Append(hdr);
             headers.emplace_back(ch, hdr);
             Grid groupGrid;
             groupGrid.HorizontalAlignment(xaml::HorizontalAlignment::Stretch);
-            groupGrid.ColumnSpacing(6);
+            groupGrid.ColumnSpacing(4);
             groupGrid.RowSpacing(4);
             for (int c = 0; c < 3; ++c) {
                 ColumnDefinition col;
@@ -870,7 +977,7 @@ void SettingsWindow::Build(const std::string& key) {
             jumpBtn.Background(
                 xaml::Media::SolidColorBrush(winrt::Microsoft::UI::Colors::Transparent()));
             jumpBtn.BorderThickness({0, 0, 0, 0});
-            jumpBtn.Foreground(ui_->ThemeBrush(L"UiSecondary"));
+            jumpBtn.Foreground(ui_->ThemeBrush(L"TextFillColorSecondaryBrush"));
             jumpBtn.Click([scroll, listStack, hdr](auto const&, auto const&) {
                 auto pt = hdr.TransformToVisual(listStack).TransformPoint({0.f, 0.f});
                 scroll.ChangeView(
@@ -889,9 +996,9 @@ void SettingsWindow::Build(const std::string& key) {
                                                                 : settings_.sourceLanguage)
                             : settings_.screenTargetLanguage;
             auto normalBg = xaml::Media::SolidColorBrush(winrt::Microsoft::UI::Colors::Transparent());
-            auto selectedBg = ui_->ThemeBrush(L"UiUser");
-            auto normalFg = ui_->ThemeBrush(L"UiText");
-            auto selectedFg = ui_->ThemeBrush(L"UiAccent");
+            auto selectedBg = ui_->ThemeBrush(L"SubtleFillColorSecondaryBrush");
+            auto normalFg = ui_->ThemeBrush(L"TextFillColorPrimaryBrush");
+            auto selectedFg = ui_->ThemeBrush(L"AccentTextFillColorPrimaryBrush");
             auto applyHighlight = [&](Button b, bool selected) {
                 b.Background(selected ? selectedBg : normalBg);
                 b.Foreground(selected ? selectedFg : normalFg);
@@ -960,7 +1067,10 @@ void SettingsWindow::Build(const std::string& key) {
     for (auto [name, action] : std::initializer_list<std::pair<const wchar_t*, SettingsAction>>{
              {L"Translate", SettingsAction::Translate},
              {L"ContinuousTranslate", SettingsAction::ContinuousTranslate},
-             {L"TranslateFixed", SettingsAction::FixedTranslate}}) {
+             {L"TranslateFixed", SettingsAction::FixedTranslate},
+             {L"CaptureCard0Button", SettingsAction::Translate},
+             {L"CaptureCard1Button", SettingsAction::ContinuousTranslate},
+             {L"CaptureCard2Button", SettingsAction::FixedTranslate}}) {
         button(name, [this, action] {
             if (callbacks_.action)
                 callbacks_.action(action);
@@ -1030,7 +1140,7 @@ void SettingsWindow::Build(const std::string& key) {
         preview.FontFamily(xaml::Media::FontFamily(ui_->ReadFont()));
         preview.FontSize(autoFont ? 20.0 : double(fontSize));
         if (matchColor) {
-            preview.Foreground(ui_->ThemeBrush(L"UiText"));
+            preview.Foreground(ui_->ThemeBrush(L"TextFillColorPrimaryBrush"));
         } else {
             preview.Foreground(xaml::Media::SolidColorBrush(winrt::Windows::UI::Color{
                 255, GetRValue(ui_->selectedTextColor), GetGValue(ui_->selectedTextColor),
@@ -1075,10 +1185,41 @@ void SettingsWindow::Build(const std::string& key) {
         }
     });
     ApplyUiLanguage();
+    SelectPage(page_);
     ui_->updating = false;
 }
+void SettingsWindow::UpdateCaptureHotkeyBadges() {
+    if (!ui_ || !ui_->root)
+        return;
+    for (int i = 0; i < 4; ++i) {
+        auto name = L"Hotkey" + std::to_wstring(i);
+        ui_->Get<TextBox>(name.c_str()).Text(HotkeyLabel(ui_->hotkeys[i]));
+    }
+    ui_->Get<TextBox>(L"CaptureHotkey0").Text(HotkeyLabel(ui_->hotkeys[0]));
+    ui_->Get<TextBox>(L"CaptureHotkey3").Text(HotkeyLabel(ui_->hotkeys[3]));
+    ui_->Get<TextBox>(L"CaptureHotkey1").Text(HotkeyLabel(ui_->hotkeys[1]));
+}
 void SettingsWindow::SelectPage(int page) {
-    page_ = std::clamp(page, 0, 2);
+    if (!ui_ || !ui_->root)
+        return;
+    page_ = std::clamp(page, 0, 3);
+    const wchar_t* navNames[]{L"NavTranslate", L"NavCapture", L"NavConnection", L"NavSettings"};
+    const bool prevUpdating = ui_->updating;
+    ui_->updating = true;
+    ui_->Get<NavigationView>(L"MainNav").SelectedItem(ui_->Get<NavigationViewItem>(navNames[page_]));
+    ui_->updating = prevUpdating;
+
+    ui_->Get<Grid>(L"TextPage")
+        .Visibility(page_ == 0 ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
+    ui_->Get<ScrollViewer>(L"PageCaptureScroll")
+        .Visibility(page_ == 1 ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
+    ui_->Get<ScrollViewer>(L"PageConnectionScroll")
+        .Visibility(page_ == 2 ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
+    ui_->Get<ScrollViewer>(L"PageSettingsScroll")
+        .Visibility(page_ == 3 ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
+    ui_->Get<Border>(L"SettingsFooter")
+        .Visibility(page_ == 0 ? xaml::Visibility::Collapsed : xaml::Visibility::Visible);
+    SetHotkeyEditing(GetActiveWindow() == hwnd_ && ui_->FocusedHotkey());
 }
 void SettingsWindow::ApplyUiLanguage() {
     if (!ui_ || !ui_->root)
@@ -1096,48 +1237,83 @@ void SettingsWindow::ApplyUiLanguage() {
     if (hwnd_)
         SetWindowTextW(hwnd_, Tr(AppName, L"Screen AI Translator"));
     ui_->Get<TextBlock>(L"CaptionTitle").Text(Tr(AppName, L"Screen AI Translator"));
-    ui_->Get<Button>(L"Translate").Content(winrt::box_value(Tr(L"框选翻译", L"Region")));
-    ui_->Get<Button>(L"ContinuousTranslate").Content(winrt::box_value(Tr(L"连续翻译", L"Continuous")));
-    ui_->Get<Button>(L"TranslateFixed").Content(winrt::box_value(Tr(L"上次区域", L"Last Region")));
-    ui_->Get<Button>(L"ClearConversation").Content(winrt::box_value(Tr(L"清空会话", L"Clear")));
-    ui_->Get<TextBlock>(L"OpenSettingsLabel").Text(Tr(L"设置", L"Settings"));
-    xaml::Automation::AutomationProperties::SetName(ui_->Get<Button>(L"OpenSettingsDrawer"),
-                                                    Tr(L"设置", L"Settings"));
 
-    ui_->Get<TextBlock>(L"SourceLangTitle").Text(Tr(L"识别语种", L"Source"));
-    ui_->Get<TextBlock>(L"TargetLangTitle").Text(Tr(L"目标语言", L"Target"));
+    // Navigation items
+    ui_->Get<NavigationViewItem>(L"NavTranslate").Content(winrt::box_value(Tr(L"翻译工作台", L"Translate")));
+    ui_->Get<NavigationViewItem>(L"NavCapture").Content(winrt::box_value(Tr(L"屏幕捕获", L"Screen Capture")));
+    ui_->Get<NavigationViewItem>(L"NavConnection").Content(winrt::box_value(Tr(L"模型连接", L"Connections")));
+    ui_->Get<NavigationViewItem>(L"NavSettings").Content(winrt::box_value(Tr(L"设置", L"Settings")));
+
+    // Page 0: Translation Workbench
+    ui_->Get<TextBlock>(L"TranslatePageTitle").Text(Tr(L"翻译工作台", L"Translate"));
+    ui_->Get<TextBlock>(L"TranslateBtnLabel").Text(Tr(L"截图翻译", L"Screenshot"));
+    ui_->Get<TextBlock>(L"ContinuousBtnLabel").Text(Tr(L"连续翻译", L"Continuous"));
+    ui_->Get<TextBlock>(L"FixedBtnLabel").Text(Tr(L"上次区域", L"Last Region"));
+    ToolTipService::SetToolTip(ui_->Get<Button>(L"Translate"),
+                               winrt::box_value(Tr(L"截取屏幕区域并翻译", L"Capture a screen region to translate")));
+    ToolTipService::SetToolTip(ui_->Get<Button>(L"ContinuousTranslate"),
+                               winrt::box_value(Tr(L"连续翻译（自动监测翻页）", L"Continuous translate (auto page turn)")));
+    ToolTipService::SetToolTip(ui_->Get<Button>(L"TranslateFixed"),
+                               winrt::box_value(Tr(L"翻译上次截图的区域", L"Translate the last captured region")));
+    ToolTipService::SetToolTip(ui_->Get<Button>(L"ClearConversation"),
+                               winrt::box_value(Tr(L"清空会话", L"Clear conversation")));
+    xaml::Automation::AutomationProperties::SetName(ui_->Get<Button>(L"ClearConversation"),
+                                                    Tr(L"清空会话", L"Clear conversation"));
     ToolTipService::SetToolTip(ui_->Get<Button>(L"SwapLanguages"),
                                winrt::box_value(Tr(L"互换识别语种与目标语言", L"Swap source and target")));
-    auto trace = ui_->Get<ToggleSwitch>(L"TraceEnabled");
-    trace.OnContent(winrt::box_value(Tr(L"记录日志", L"Record Logs")));
-    trace.OffContent(winrt::box_value(Tr(L"不记录日志", L"Logs Off")));
-    auto exportBtn = ui_->Get<Button>(L"ExportLogs");
-    exportBtn.Content(winrt::box_value(Tr(L"导出日志", L"Export Logs")));
-    ToolTipService::SetToolTip(
-        exportBtn, winrt::box_value(Tr(L"选择保存位置并导出最近 30 次翻译日志",
-                                       L"Choose a folder to export up to 30 recent translation logs")));
-
     ui_->Get<TextBlock>(L"TextEmptyTitle")
-        .Text(Tr(L"输入文字、添加图片，或使用上方框选翻译",
-                 L"Enter text, add images, or capture a screen region above"));
+        .Text(Tr(L"输入文字、添加图片，或使用截图翻译",
+                 L"Enter text, add images, or start screenshot translation"));
     ui_->Get<TextBlock>(L"TextEmptyHint")
-        .Text(Tr(L"已切换至单页工作台；识别语种与目标语言均可在上方自由选择与互换。",
-                 L"Single-page workbench: choose or swap source and target languages above."));
+        .Text(Tr(L"支持粘贴或拖放最多 4 张图片；可在上方自由切换识别语种与目标语言。",
+                 L"Paste or drop up to 4 images; switch or swap languages above."));
     ui_->Get<TextBlock>(L"AddImageLabel").Text(Tr(L"添加图片", L"Add Image"));
     ui_->Get<TextBlock>(L"SendTextLabel").Text(Tr(L"翻译", L"Translate"));
     ui_->Get<Button>(L"RetryText").Content(winrt::box_value(Tr(L"重试", L"Retry")));
     ui_->Get<Button>(L"StopText").Content(winrt::box_value(Tr(L"停止", L"Stop")));
 
-    ui_->Get<TextBlock>(L"SettingsDrawerTitle").Text(Tr(L"应用设置", L"Settings"));
-    ToolTipService::SetToolTip(ui_->Get<Button>(L"CloseDrawer"),
-                               winrt::box_value(Tr(L"收起设置", L"Collapse settings")));
-    ui_->Get<TextBlock>(L"SettingsTab0Label").Text(Tr(L"常规与外观", L"General"));
-    ui_->Get<TextBlock>(L"SettingsTab1Label").Text(Tr(L"模型连接", L"Connection"));
+    // Page 1: Screen Capture & Overlay Appearance
+    ui_->Get<TextBlock>(L"CapturePageTitle").Text(Tr(L"屏幕捕获", L"Screen Capture"));
+    ui_->Get<TextBlock>(L"CaptureModesSectionTitle").Text(Tr(L"捕获方式", L"Capture Modes"));
+    ui_->Get<TextBlock>(L"CaptureCard0Title").Text(Tr(L"截图翻译", L"Screenshot Translate"));
+    ui_->Get<TextBlock>(L"CaptureCard0Desc")
+        .Text(Tr(L"截取屏幕任意区域，原位覆盖译文并支持划词复制与视图切换。",
+                 L"Capture any screen area with in-place translation, text selection, and view switching."));
+    xaml::Automation::AutomationProperties::SetName(ui_->Get<Button>(L"CaptureCard0Button"),
+                                                    Tr(L"截图翻译", L"Screenshot Translate"));
+    ToolTipService::SetToolTip(ui_->Get<Button>(L"CaptureCard0Button"),
+                               winrt::box_value(Tr(L"点击开始截图翻译", L"Click to start screenshot translation")));
+    ui_->Get<TextBlock>(L"CaptureCard1Title").Text(Tr(L"连续翻译", L"Continuous Translate"));
+    ui_->Get<TextBlock>(L"CaptureCard1Desc")
+        .Text(Tr(L"适用于漫画、电子书与翻页阅读，监测选区画面变化自动重译。",
+                 L"Ideal for comics and e-books; automatically refreshes translation when page content changes."));
+    xaml::Automation::AutomationProperties::SetName(ui_->Get<Button>(L"CaptureCard1Button"),
+                                                    Tr(L"连续翻译", L"Continuous Translate"));
+    ToolTipService::SetToolTip(ui_->Get<Button>(L"CaptureCard1Button"),
+                               winrt::box_value(Tr(L"点击开始连续翻译", L"Click to start continuous translation")));
+    ui_->Get<TextBlock>(L"CaptureCard2Title").Text(Tr(L"翻译上次区域", L"Last Region"));
+    ui_->Get<TextBlock>(L"CaptureCard2Desc")
+        .Text(Tr(L"直接复用本次运行中上一次截图的位置，快速刷新当前画面译文。",
+                 L"Reuse the previous capture area from this session to quickly re-translate updated screen content."));
+    xaml::Automation::AutomationProperties::SetName(ui_->Get<Button>(L"CaptureCard2Button"),
+                                                    Tr(L"翻译上次区域", L"Last Region"));
+    ToolTipService::SetToolTip(ui_->Get<Button>(L"CaptureCard2Button"),
+                               winrt::box_value(Tr(L"点击重新翻译上次截图区域",
+                                                   L"Click to re-translate the last captured region")));
+    for (auto hk : {L"CaptureHotkey0", L"CaptureHotkey3", L"CaptureHotkey1"}) {
+        auto box = ui_->Get<TextBox>(hk);
+        box.PlaceholderText(Tr(L"设置快捷键", L"Set hotkey"));
+        ToolTipService::SetToolTip(
+            box, winrt::box_value(Tr(L"点击后按下组合键设置快捷键，退格键清除",
+                                     L"Click and press a key combo to set; Backspace clears")));
+    }
+    UpdateCaptureHotkeyBadges();
 
-    ui_->Get<TextBlock>(L"StartupTitle").Text(Tr(L"开机自动启动", L"Launch on startup"));
-    ui_->Get<TextBlock>(L"TrayTitle").Text(Tr(L"显示系统托盘图标", L"Show system tray icon"));
-    ui_->Get<TextBlock>(L"UiLanguageTitle").Text(Tr(L"界面语言", L"Interface Language"));
+    ui_->Get<TextBlock>(L"OcrSectionTitle").Text(Tr(L"文字识别", L"Text Recognition"));
     ui_->Get<TextBlock>(L"OcrModeTitle").Text(Tr(L"截图识别语种（OCR 引擎）", L"Capture OCR Language"));
+    ui_->Get<TextBlock>(L"OcrModeNote")
+        .Text(Tr(L"指定本地 OCR 检测模型偏好的源语言，自动模式可兼容多语种混合画面。",
+                 L"Preferred source script for the bundled OCR engine; Auto handles mixed-language screens."));
     {
         auto ocr = ui_->Get<ComboBox>(L"OcrMode");
         const int idx = std::max(0, ocr.SelectedIndex());
@@ -1146,47 +1322,50 @@ void SettingsWindow::ApplyUiLanguage() {
             ocr.Items().Append(winrt::box_value(OcrLanguageMenuLabel(mode)));
         ocr.SelectedIndex(idx);
     }
-    ui_->Get<TextBlock>(L"TraceHintText")
-        .Text(Tr(L"开启“记录日志”后最多自动保留最近 30 次记录，点击主界面的“导出日志”可选择位置打包导出。",
-                 L"When enabled, up to 30 recent traces are kept and can be exported from the top bar."));
-    ui_->Get<TextBlock>(L"HotkeysSectionTitle").Text(Tr(L"快捷键", L"Hotkeys"));
-    ui_->Get<TextBlock>(L"Hotkey0Label").Text(Tr(L"框选翻译", L"Region Translate"));
-    ui_->Get<TextBlock>(L"Hotkey3Label").Text(Tr(L"连续翻译", L"Continuous"));
-    ui_->Get<TextBlock>(L"Hotkey1Label").Text(Tr(L"翻译上次区域", L"Last Region"));
-    ui_->Get<TextBlock>(L"Hotkey2Label").Text(Tr(L"打开设置", L"Open Settings"));
-    for (auto hk : {L"Hotkey0", L"Hotkey1", L"Hotkey2", L"Hotkey3"})
-        ui_->Get<TextBox>(hk).PlaceholderText(Tr(L"未设置", L"Not set"));
-    ui_->Get<TextBlock>(L"HotkeysHintText")
-        .Text(Tr(L"选中输入框后按下组合键，退格键清除。编辑期间暂停全部全局快捷键。",
-                 L"Focus a field and press a key combo; Backspace clears. Global hotkeys pause while editing."));
 
     ui_->Get<TextBlock>(L"AppearanceSectionTitle").Text(Tr(L"译文外观与显示", L"Overlay Appearance"));
     ui_->Get<TextBlock>(L"PreviewTitle").Text(Tr(L"实时效果预览", L"Live Preview"));
-    ui_->Get<TextBlock>(L"PreviewBgSample").Text(Tr(L"原文背景 Original Text Sample 123", L"Source Background Sample 123"));
-    ui_->Get<TextBlock>(L"FontPreview").Text(Tr(L"译文将覆盖在此处  Aa 123", L"Translated overlay text  Aa 123"));
+    ui_->Get<TextBlock>(L"PreviewBgSample")
+        .Text(Tr(L"原文背景 Original Text Sample 123", L"Source Background Sample 123"));
+    ui_->Get<TextBlock>(L"FontPreview")
+        .Text(Tr(L"译文将覆盖在此处  Aa 123", L"Translated overlay text  Aa 123"));
     ui_->Get<TextBlock>(L"FontTitle").Text(Tr(L"显示字体", L"Display Font"));
-    ui_->Get<TextBlock>(L"FontNote").Text(Tr(L"设置覆盖译文与阅读面板的字体。", L"Font used for overlay blocks and reader view."));
+    ui_->Get<TextBlock>(L"FontNote")
+        .Text(Tr(L"设置原位覆盖译文与全文阅读面板的字体。", L"Font used for overlay blocks and reader view."));
     if (ui_->refreshFontItems)
         ui_->refreshFontItems();
     ui_->Get<TextBlock>(L"AutoFontTitle").Text(Tr(L"自动匹配原文字号", L"Auto-match source font size"));
-    ui_->Get<TextBlock>(L"AutoFontNote").Text(Tr(L"开启后按画面中原始文字大小自动调整。", L"Automatically scales to the detected source text height."));
+    ui_->Get<TextBlock>(L"AutoFontNote")
+        .Text(Tr(L"开启后按画面中原始文字高度自动调整译文字号。",
+                 L"Automatically scales to the detected source text height."));
     ui_->Get<TextBlock>(L"FixedFontSizeLabel").Text(Tr(L"固定字号", L"Fixed Size"));
     ui_->Get<TextBlock>(L"MatchColorTitle").Text(Tr(L"自动匹配原文颜色", L"Auto-match source color"));
-    ui_->Get<TextBlock>(L"MatchColorNote").Text(Tr(L"开启后自动识别原文配色并保证清晰对比度。", L"Samples source text colors with contrast protection."));
+    ui_->Get<TextBlock>(L"MatchColorNote")
+        .Text(Tr(L"开启后自动识别原文配色并保证清晰对比度。",
+                 L"Samples source text colors with contrast protection."));
     ui_->Get<TextBlock>(L"FixedColorLabel").Text(Tr(L"选择固定文字颜色", L"Fixed Text Color"));
     for (size_t k = 0; k < ui_->colorLabels.size() && k < std::size(kTextColorPresets); ++k)
         ui_->colorLabels[k].Text(IsEnglishUi() ? kTextColorPresets[k].englishName : kTextColorPresets[k].name);
     ui_->Get<TextBlock>(L"OutlineTitle").Text(Tr(L"文字描边", L"Text Outline"));
-    ui_->Get<TextBlock>(L"OutlineNote").Text(Tr(L"自动对比度轮廓，防止译文与复杂背景混淆。", L"Contrast outline for readability over busy backgrounds."));
+    ui_->Get<TextBlock>(L"OutlineNote")
+        .Text(Tr(L"自动对比度轮廓，防止译文与复杂背景混淆。",
+                 L"Contrast outline for readability over busy backgrounds."));
     ui_->Get<ComboBoxItem>(L"Outline0").Content(winrt::box_value(Tr(L"无描边", L"None")));
     ui_->Get<ComboBoxItem>(L"Outline1").Content(winrt::box_value(Tr(L"清晰细边（推荐）", L"Fine (Recommended)")));
     ui_->Get<ComboBoxItem>(L"Outline2").Content(winrt::box_value(Tr(L"醒目粗边", L"Bold")));
     ui_->Get<ComboBoxItem>(L"Outline3").Content(winrt::box_value(Tr(L"柔和光晕", L"Soft Glow")));
     ui_->Get<TextBlock>(L"OpacityTitle").Text(Tr(L"背景遮盖程度", L"Backdrop Opacity"));
-    ui_->Get<TextBlock>(L"OpacityNote").Text(Tr(L"数值越高对原图文字的遮盖越严实；100% 为完全不透明。", L"Higher values cover source text more solidly; 100% is opaque."));
+    ui_->Get<TextBlock>(L"OpacityNote")
+        .Text(Tr(L"数值越高对原图文字的遮盖越严实；100% 为完全不透明。",
+                 L"Higher values cover source text more solidly; 100% is opaque."));
 
+    // Page 2: Model & Connection
     ui_->Get<TextBlock>(L"ConnCardTitle").Text(Tr(L"模型连接", L"Model Connection"));
-    ui_->Get<TextBlock>(L"ConnCardNote").Text(Tr(L"文本翻译与截图翻译共用此连接。", L"Shared across text and screen translation."));
+    ui_->Get<TextBlock>(L"ConnCardNote")
+        .Text(Tr(L"文本翻译与屏幕截图翻译共用当前模型连接配置，各服务提供方参数独立保存。",
+                 L"Shared across text and screen translation; each provider keeps its own saved profile."));
+    ui_->Get<TextBlock>(L"ConnBasicSectionTitle").Text(Tr(L"基础配置", L"Configuration"));
+    ui_->Get<TextBlock>(L"ConnAdvancedSectionTitle").Text(Tr(L"高级选项", L"Advanced"));
     {
         auto prov = ui_->Get<ComboBox>(L"Provider");
         const int idx = std::max(0, prov.SelectedIndex());
@@ -1199,23 +1378,67 @@ void SettingsWindow::ApplyUiLanguage() {
     ui_->Get<ComboBox>(L"Model").Header(winrt::box_value(Tr(L"模型", L"Model")));
     ui_->Get<TextBox>(L"BaseUrl").Header(winrt::box_value(Tr(L"API 地址", L"API Base URL")));
     ui_->Get<PasswordBox>(L"Key").Header(winrt::box_value(Tr(L"API 密钥", L"API Key")));
-    ui_->Get<TextBox>(L"ServiceRegion").Header(winrt::box_value(Tr(L"Azure 服务区域（可选）", L"Azure Service Region (Optional)")));
+    ui_->Get<TextBox>(L"ServiceRegion")
+        .Header(winrt::box_value(Tr(L"Azure 服务区域（可选）", L"Azure Service Region (Optional)")));
     ui_->Get<Button>(L"FetchModels").Content(winrt::box_value(Tr(L"获取模型列表", L"Fetch Models")));
     ui_->Get<Button>(L"TestApi").Content(winrt::box_value(Tr(L"测试 API", L"Test API")));
-    ui_->Get<TextBlock>(L"ApiResult").Text(Tr(L"图片输入需要当前模型支持视觉识别。", L"Image input requires a vision-capable model."));
-    ui_->Get<Expander>(L"AdvancedExpander").Header(winrt::box_value(Tr(L"高级连接设置", L"Advanced Connection Settings")));
+    ui_->Get<TextBlock>(L"ApiResult")
+        .Text(Tr(L"图片输入需要当前模型支持视觉识别。", L"Image input requires a vision-capable model."));
+    ui_->Get<Expander>(L"AdvancedExpander")
+        .Header(winrt::box_value(Tr(L"网络代理与请求参数", L"Proxy & Request Parameters")));
     ui_->Get<NumberBox>(L"Timeout").Header(winrt::box_value(Tr(L"请求时限（秒）", L"Timeout (seconds)")));
     ui_->Get<ComboBox>(L"ProxyMode").Header(winrt::box_value(Tr(L"网络连接方式", L"Network Proxy")));
     ui_->Get<ComboBoxItem>(L"Proxy0").Content(winrt::box_value(Tr(L"系统代理", L"System Proxy")));
     ui_->Get<ComboBoxItem>(L"Proxy1").Content(winrt::box_value(Tr(L"直接连接", L"Direct")));
     ui_->Get<ComboBoxItem>(L"Proxy2").Content(winrt::box_value(Tr(L"自定义 HTTP 代理", L"Custom HTTP Proxy")));
-    ui_->Get<TextBox>(L"ProxyAddress").Header(winrt::box_value(Tr(L"代理地址（主机:端口）", L"Proxy Address (host:port)")));
-    ui_->Get<TextBox>(L"RequestParameters").Header(winrt::box_value(Tr(L"请求参数（JSON）", L"Request Parameters (JSON)")));
-    ui_->Get<Button>(L"FormatRequestParameters").Content(winrt::box_value(Tr(L"格式化并校验 JSON", L"Format & Validate JSON")));
+    ui_->Get<TextBox>(L"ProxyAddress")
+        .Header(winrt::box_value(Tr(L"代理地址（主机:端口）", L"Proxy Address (host:port)")));
+    ui_->Get<TextBox>(L"RequestParameters")
+        .Header(winrt::box_value(Tr(L"请求参数（JSON）", L"Request Parameters (JSON)")));
+    ui_->Get<Button>(L"FormatRequestParameters")
+        .Content(winrt::box_value(Tr(L"格式化并校验 JSON", L"Format & Validate JSON")));
     ui_->Get<TextBlock>(L"AdvancedNote")
         .Text(Tr(L"默认关闭思考；参数定义以服务文档为准。密钥由 Windows 用户凭据保护。",
                  L"Thinking is off by default. Keys are protected by Windows user credentials."));
 
+    // Page 3: System Settings
+    ui_->Get<TextBlock>(L"SettingsPageTitle").Text(Tr(L"设置", L"Settings"));
+    ui_->Get<TextBlock>(L"GeneralSectionTitle").Text(Tr(L"常规", L"General"));
+    ui_->Get<TextBlock>(L"StartupTitle").Text(Tr(L"开机自动启动", L"Launch on startup"));
+    ui_->Get<TextBlock>(L"StartupNote")
+        .Text(Tr(L"登录 Windows 后在后台自动启动程序。", L"Start automatically in the background when signing in."));
+    ui_->Get<TextBlock>(L"TrayTitle").Text(Tr(L"显示系统托盘图标", L"Show system tray icon"));
+    ui_->Get<TextBlock>(L"TrayNote")
+        .Text(Tr(L"在任务栏通知区域驻留托盘图标以便随时唤出。",
+                 L"Keep an icon in the taskbar notification area for quick access."));
+    ui_->Get<TextBlock>(L"UiLanguageTitle").Text(Tr(L"界面语言", L"Interface Language"));
+    ui_->Get<TextBlock>(L"UiLanguageNote")
+        .Text(Tr(L"切换应用窗口、托盘与截图浮层的显示语言。",
+                 L"Display language for the main window, tray menu, and capture overlays."));
+
+    ui_->Get<TextBlock>(L"HotkeysSectionTitle").Text(Tr(L"全局快捷键", L"Global Hotkeys"));
+    ui_->Get<TextBlock>(L"Hotkey0Label").Text(Tr(L"截图翻译", L"Screenshot Translate"));
+    ui_->Get<TextBlock>(L"Hotkey3Label").Text(Tr(L"连续翻译", L"Continuous Translate"));
+    ui_->Get<TextBlock>(L"Hotkey1Label").Text(Tr(L"翻译上次区域", L"Translate Last Region"));
+    ui_->Get<TextBlock>(L"Hotkey2Label").Text(Tr(L"打开主窗口", L"Open Main Window"));
+    for (auto hk : {L"Hotkey0", L"Hotkey1", L"Hotkey2", L"Hotkey3"})
+        ui_->Get<TextBox>(hk).PlaceholderText(Tr(L"未设置", L"Not set"));
+    ui_->Get<TextBlock>(L"HotkeysHintText")
+        .Text(Tr(L"选中输入框后按下组合键，退格键清除。编辑期间暂停全部全局快捷键。",
+                 L"Focus a field and press a key combo; Backspace clears. Global hotkeys pause while editing."));
+
+    ui_->Get<TextBlock>(L"DiagnosticsSectionTitle").Text(Tr(L"诊断与日志", L"Diagnostics & Logs"));
+    ui_->Get<TextBlock>(L"TraceEnabledTitle").Text(Tr(L"记录翻译日志", L"Record translation logs"));
+    ui_->Get<TextBlock>(L"TraceHintText")
+        .Text(Tr(L"开启后最多自动保留最近 30 次屏幕翻译的识别与请求记录。",
+                 L"Keeps up to 30 recent screen translation recognition and request traces."));
+    ui_->Get<TextBlock>(L"ExportLogsTitle").Text(Tr(L"导出日志压缩包", L"Export log archive"));
+    ui_->Get<TextBlock>(L"ExportLogsNote")
+        .Text(Tr(L"选择保存路径并将最近诊断与翻译日志打包为 ZIP 文件。",
+                 L"Choose a destination to bundle recent diagnostic and trace logs as a ZIP file."));
+    ui_->Get<Button>(L"ExportLogs").Content(winrt::box_value(Tr(L"导出日志", L"Export Logs")));
+
+    // Footer
     ui_->Get<TextBlock>(L"Status").Text(Tr(L"修改设置后保存生效。", L"Save changes to take effect."));
     ui_->Get<Button>(L"Apply").Content(winrt::box_value(Tr(L"保存设置", L"Save")));
     ui_->Get<Button>(L"Close").Content(winrt::box_value(Tr(L"关闭", L"Close")));
@@ -1226,29 +1449,6 @@ void SettingsWindow::ApplyUiLanguage() {
     if (ui_->refreshPreview)
         ui_->refreshPreview();
     textPage_.ApplyUiLanguage();
-}
-void SettingsWindow::SelectSettingsTab(int tab) {
-    const bool changed = settingsTab_ != tab;
-    settingsTab_ = std::clamp(tab, 0, 1);
-    const wchar_t* names[]{L"SettingsGeneral", L"SettingsConnection"};
-    const wchar_t* labels[]{L"SettingsTab0Label", L"SettingsTab1Label"};
-    const wchar_t* bars[]{L"SettingsTab0Bar", L"SettingsTab1Bar"};
-    for (int i = 0; i < 2; ++i) {
-        const bool active = i == settingsTab_;
-        ui_->Get<StackPanel>(names[i]).Visibility(active ? xaml::Visibility::Visible
-                                                         : xaml::Visibility::Collapsed);
-        ui_->Get<Border>(bars[i]).Visibility(active ? xaml::Visibility::Visible
-                                                    : xaml::Visibility::Collapsed);
-        auto label = ui_->Get<TextBlock>(labels[i]);
-        label.Foreground(ui_->ThemeBrush(active ? L"UiText" : L"UiSecondary"));
-        label.FontWeight(active ? winrt::Microsoft::UI::Text::FontWeights::SemiBold()
-                                : winrt::Microsoft::UI::Text::FontWeights::Normal());
-    }
-    SetHotkeyEditing(GetActiveWindow() == hwnd_ && ui_->FocusedHotkey());
-    if (changed)
-        ui_->Get<ScrollViewer>(L"PageScroll")
-            .ChangeView(nullptr, winrt::box_value(0.0).as<winrt::Windows::Foundation::IReference<double>>(),
-                        nullptr);
 }
 void SettingsWindow::SetHotkeyEditing(bool editing) {
     if (hotkeyEditing_ == editing)
@@ -1274,7 +1474,6 @@ void SettingsWindow::UpdateTranslationMode() {
         .IsEnabled(!apiBusy_ && ui_->Get<ComboBox>(L"ProxyMode").SelectedIndex() == 2);
 }
 void SettingsWindow::Status(const std::wstring& text) {
-    textPage_.Notify(text);
     if (ui_ && ui_->root)
         ui_->Get<TextBlock>(L"Status").Text(text);
 }
@@ -1313,7 +1512,6 @@ Settings SettingsWindow::ReadApi(bool requireModel) const {
     value.serviceRegion = Utf8(ui_->Text(L"ServiceRegion"));
     value.proxyMode = ui_->Get<ComboBox>(L"ProxyMode").SelectedIndex();
     value.proxyAddress = ui_->Text(L"ProxyAddress");
-    // Translation always covers every recognized passage, so the switch that used to restrict it is gone.
     value.translateAll = true;
     auto model = ui_->Get<ComboBox>(L"Model");
     auto name = std::wstring(model.Text());
@@ -1373,7 +1571,6 @@ void SettingsWindow::Save() {
         next.uiLanguage = ui_->Get<ComboBox>(L"UiLanguage").SelectedIndex() == 1 ? "en" : "zh-CN";
         std::copy(std::begin(ui_->hotkeys), std::end(ui_->hotkeys), std::begin(next.hotkeys));
         next.ocrMode = OcrModeFromSelection(ui_->Get<ComboBox>(L"OcrMode").SelectedIndex());
-        // Replacement in place is the only display mode now, so the stored value keeps it enabled.
         next.spatialOverlay = true;
         next.traceEnabled = ui_->On(L"TraceEnabled");
         next.font = ui_->ReadFont();
@@ -1469,7 +1666,7 @@ LRESULT CALLBACK SettingsWindow::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_GETMINMAXINFO: {
             auto info = reinterpret_cast<MINMAXINFO*>(l);
             auto dpi = GetDpiForWindow(h);
-            info->ptMinTrackSize = {MulDiv(860, dpi, 96), MulDiv(580, dpi, 96)};
+            info->ptMinTrackSize = {MulDiv(680, dpi, 96), MulDiv(520, dpi, 96)};
             return 0;
         }
         case WM_SETFOCUS:
@@ -1487,8 +1684,10 @@ LRESULT CALLBACK SettingsWindow::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_CLOSE: {
             RECT r{};
             GetWindowRect(h, &r);
-            if (self->callbacks_.closed)
-                self->callbacks_.closed(r, self->page_, self->settingsTab_);
+            if (self->callbacks_.closed) {
+                const auto [persistedTab, persistedSettingsTab] = StateFromNavPage(self->page_);
+                self->callbacks_.closed(r, persistedTab, persistedSettingsTab);
+            }
             self->Close();
             return 0;
         }

@@ -1510,8 +1510,8 @@ void TranslationContext::Add(const TranslationResult& result, int limit) {
         Clear();
     const size_t count = static_cast<size_t>(std::clamp(limit, 5, 10));
     for (const auto& segment : result.segments) {
-        if (!segment.untranslated && !segment.original.empty() && segment.original.size() <= MaxText &&
-            segment.translated.size() <= MaxText)
+        if (!segment.untranslated && !segment.skippedTargetLanguage && !segment.original.empty() &&
+            segment.original.size() <= MaxText && segment.translated.size() <= MaxText)
             items_.push_back({segment.original, segment.translated});
     }
     if (items_.size() > count)

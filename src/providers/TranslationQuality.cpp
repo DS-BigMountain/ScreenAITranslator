@@ -4,10 +4,211 @@
 #include "providers/ContentTranslation.h"
 #include <algorithm>
 #include <cctype>
+#include <cwctype>
 #include <string_view>
 
 namespace sat {
 namespace {
+struct ScriptCounts {
+    size_t han{};
+    size_t kana{};
+    size_t hangul{};
+    size_t latinAscii{};
+    size_t latinExt{};
+    size_t cyrillic{};
+    size_t greek{};
+    size_t arabic{};
+    size_t hebrew{};
+    size_t thai{};
+    size_t devanagari{};
+    size_t otherLetters{};
+    bool hasDigit{};
+    bool hasNonShiftJisHan{};
+    bool hasNonSimplifiedHan{};
+    bool hasNonTraditionalHan{};
+    bool hasNonRussianCyrillic{};
+    bool hasNonArabicScriptExt{};
+    size_t totalLetters() const {
+        return han + kana + hangul + latinAscii + latinExt + cyrillic + greek + arabic + hebrew + thai +
+               devanagari + otherLetters;
+    }
+};
+
+bool IsInGb2312(wchar_t ch) {
+    char buf[4]{};
+    BOOL usedDef = FALSE;
+    const int n = WideCharToMultiByte(936, WC_NO_BEST_FIT_CHARS, &ch, 1, buf, sizeof(buf), nullptr, &usedDef);
+    if (n != 2 || usedDef)
+        return false;
+    const auto b0 = static_cast<unsigned char>(buf[0]);
+    const auto b1 = static_cast<unsigned char>(buf[1]);
+    return b0 >= 0xB0 && b0 <= 0xF7 && b1 >= 0xA1 && b1 <= 0xFE;
+}
+
+bool IsInShiftJis(wchar_t ch) {
+    char buf[4]{};
+    BOOL usedDef = FALSE;
+    const int n = WideCharToMultiByte(932, WC_NO_BEST_FIT_CHARS, &ch, 1, buf, sizeof(buf), nullptr, &usedDef);
+    return n > 0 && !usedDef;
+}
+
+bool DiffersUnderLcMap(wchar_t ch, const wchar_t* locale, DWORD flags) {
+    wchar_t mapped[4]{};
+    const int n = LCMapStringEx(locale, flags, &ch, 1, mapped, 4, nullptr, nullptr, 0);
+    return n > 0 && (n != 1 || mapped[0] != ch);
+}
+
+bool IsStandaloneUrl(std::string_view raw) {
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front())))
+        raw.remove_prefix(1);
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())))
+        raw.remove_suffix(1);
+    if (raw.size() < 7)
+        return false;
+    auto startsCaseInsensitive = [&](std::string_view prefix) {
+        if (raw.size() < prefix.size())
+            return false;
+        for (size_t i = 0; i < prefix.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(raw[i])) != prefix[i])
+                return false;
+        return true;
+    };
+    if (!startsCaseInsensitive("http://") && !startsCaseInsensitive("https://") &&
+        !startsCaseInsensitive("ftp://") && !startsCaseInsensitive("www."))
+        return false;
+    for (unsigned char ch : raw) {
+        if (ch <= 0x20 || ch >= 0x7F)
+            return false;
+    }
+    return raw.find('.') != std::string_view::npos;
+}
+
+bool IsStandaloneHandle(std::string_view raw) {
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front())))
+        raw.remove_prefix(1);
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())))
+        raw.remove_suffix(1);
+    if (raw.size() < 2 || raw.front() != '@')
+        return false;
+    bool hasAlnum = false;
+    for (size_t i = 1; i < raw.size(); ++i) {
+        const auto ch = static_cast<unsigned char>(raw[i]);
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            hasAlnum = true;
+        } else if (ch != '_' && ch != '.' && ch != '-') {
+            return false;
+        }
+    }
+    return hasAlnum;
+}
+
+bool IsVerticalRegion(const TextRegion& region) {
+    if (!region.lines.empty()) {
+        size_t tall = 0;
+        for (const RECT& line : region.lines) {
+            if (Width(line) > 0 && Height(line) * 5 > Width(line) * 6)
+                ++tall;
+        }
+        return tall * 2 >= region.lines.size();
+    }
+    return Width(region.rect) > 0 && Height(region.rect) * 5 > Width(region.rect) * 6;
+}
+
+ScriptCounts CountScripts(const std::wstring& w) {
+    ScriptCounts c;
+    for (size_t i = 0; i < w.size(); ++i) {
+        char32_t cp = w[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < w.size() && w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + (((cp - 0xD800) << 10) | (w[i + 1] - 0xDC00));
+            ++i;
+        }
+        if ((cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) ||
+            (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x2FA1F)) {
+            ++c.han;
+            if (cp <= 0xFFFF) {
+                const auto wch = static_cast<wchar_t>(cp);
+                const bool inJis = IsInShiftJis(wch);
+                if (!inJis)
+                    c.hasNonShiftJisHan = true;
+                if (DiffersUnderLcMap(wch, L"zh-CN", LCMAP_SIMPLIFIED_CHINESE) ||
+                    (!IsInGb2312(wch) && inJis))
+                    c.hasNonSimplifiedHan = true;
+                if (DiffersUnderLcMap(wch, L"zh-TW", LCMAP_TRADITIONAL_CHINESE))
+                    c.hasNonTraditionalHan = true;
+            }
+        } else if ((cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x309D && cp <= 0x309F) ||
+                   (cp >= 0x30A1 && cp <= 0x30FA) || (cp >= 0x30FC && cp <= 0x30FF) ||
+                   (cp >= 0x31F0 && cp <= 0x31FF) || (cp >= 0xFF66 && cp <= 0xFF9F)) {
+            ++c.kana;
+        } else if ((cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0x3130 && cp <= 0x318F) ||
+                   (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0xA960 && cp <= 0xA97F) ||
+                   (cp >= 0xD7B0 && cp <= 0xD7FF)) {
+            ++c.hangul;
+        } else if ((cp >= U'A' && cp <= U'Z') || (cp >= U'a' && cp <= U'z') ||
+                   (cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A)) {
+            ++c.latinAscii;
+        } else if (((cp >= 0x00C0 && cp <= 0x024F) && cp != 0x00D7 && cp != 0x00F7) ||
+                   (cp >= 0x1E00 && cp <= 0x1EFF)) {
+            ++c.latinExt;
+        } else if ((cp >= 0x0400 && cp <= 0x052F) || (cp >= 0x2DE0 && cp <= 0x2DFF) ||
+                   (cp >= 0xA640 && cp <= 0xA69F)) {
+            ++c.cyrillic;
+            // Ukrainian, Belarusian, Serbian, Kazakh, Mongolian letters absent from Russian alphabet.
+            if (cp == 0x0404 || cp == 0x0454 || cp == 0x0406 || cp == 0x0456 || cp == 0x0407 ||
+                cp == 0x0457 || cp == 0x0490 || cp == 0x0491 || cp == 0x040E || cp == 0x045E ||
+                cp == 0x0402 || cp == 0x0452 || cp == 0x0408 || cp == 0x0458 || cp == 0x0409 ||
+                cp == 0x0459 || cp == 0x040A || cp == 0x045A || cp == 0x040B || cp == 0x045B ||
+                cp == 0x040F || cp == 0x045F || cp >= 0x0460)
+                c.hasNonRussianCyrillic = true;
+        } else if ((cp >= 0x0370 && cp <= 0x03FF) || (cp >= 0x1F00 && cp <= 0x1FFF)) {
+            ++c.greek;
+        } else if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) ||
+                   (cp >= 0x08A0 && cp <= 0x08FF) || (cp >= 0xFB50 && cp <= 0xFDFF) ||
+                   (cp >= 0xFE70 && cp <= 0xFEFF)) {
+            ++c.arabic;
+            // Persian / Urdu specific letters (پ چ ژ گ ک ی ٹ ڈ ڑ ں ہ ے).
+            if (cp == 0x067E || cp == 0x0686 || cp == 0x0698 || cp == 0x06AF || cp == 0x06A9 ||
+                cp == 0x06CC || cp == 0x0679 || cp == 0x0688 || cp == 0x0691 || cp == 0x06BA ||
+                cp == 0x06C1 || cp == 0x06D2)
+                c.hasNonArabicScriptExt = true;
+        } else if (cp >= 0x0590 && cp <= 0x05FF) {
+            ++c.hebrew;
+        } else if (cp >= 0x0E00 && cp <= 0x0E7F) {
+            ++c.thai;
+        } else if (cp >= 0x0900 && cp <= 0x097F) {
+            ++c.devanagari;
+        } else if ((cp >= U'0' && cp <= U'9') || (cp >= 0xFF10 && cp <= 0xFF19)) {
+            c.hasDigit = true;
+        } else if (cp <= 0xFFFF && std::iswalpha(static_cast<wint_t>(cp))) {
+            ++c.otherLetters;
+        }
+    }
+    return c;
+}
+
+bool HasCommonEnglishWord(std::string_view text) {
+    constexpr std::string_view kCommon[]{
+        "the",  "and",   "for",   "with",   "that",  "this",  "from",     "your",  "you",   "are",
+        "not",  "have",  "will",  "can",    "file",  "error", "settings", "open",  "save",  "close",
+        "edit", "view",  "help",  "search", "login", "sign",  "continue", "click", "press", "select",
+        "what", "when",  "where", "which",  "about", "more",  "show",     "hide",  "new",   "all"};
+    std::string word;
+    auto check = [&] {
+        const bool hit =
+            word.size() >= 3 &&
+            std::find(std::begin(kCommon), std::end(kCommon), word) != std::end(kCommon);
+        word.clear();
+        return hit;
+    };
+    for (unsigned char ch : text) {
+        if (ch < 128 && std::isalpha(ch))
+            word.push_back(static_cast<char>(std::tolower(ch)));
+        else if (check())
+            return true;
+    }
+    return check();
+}
+
 bool HasHan(const std::wstring& text) {
     return std::any_of(text.begin(), text.end(), [](wchar_t ch) { return ch >= 0x3400 && ch <= 0x9fff; });
 }
@@ -34,9 +235,117 @@ bool LooksLikeEnglishProse(const std::string& text) {
     return words >= 4 && common >= 1;
 }
 } // namespace
-void FlagUntranslatedPassages(TranslationResult& result) {
+
+TranslationPartition PartitionRegionsForTranslation(const std::vector<TextRegion>& regions,
+                                                    std::string_view targetLanguage, int ocrMode) {
+    TranslationPartition part;
+    part.toTranslate.reserve(regions.size());
+    if (regions.empty())
+        return part;
+
+    std::vector<ScriptCounts> counts;
+    counts.reserve(regions.size());
+    size_t pageKana = 0, pageHangul = 0, pageLatinExt = 0;
+    for (const auto& r : regions) {
+        auto sc = CountScripts(Wide(r.text));
+        pageKana += sc.kana;
+        pageHangul += sc.hangul;
+        pageLatinExt += sc.latinExt;
+        counts.push_back(sc);
+    }
+
+    const bool pageHasJapanese = ocrMode == OcrJapanese || pageKana >= 2;
+    const bool pageHasKorean = ocrMode == OcrKorean || pageHangul >= 2;
+    const bool pageHasExtLatin = ocrMode == OcrLatin || pageLatinExt >= 2;
+    const std::string_view target = targetLanguage.empty() ? std::string_view("zh-Hans") : targetLanguage;
+
+    auto shouldSkip = [&](const TextRegion& region, const ScriptCounts& sc) -> bool {
+        // 1. Language-neutral tokens (pure numbers, timestamps, punctuation, symbols, standalone URLs,
+        //    social @handles, and isolated single-letter ASCII icon OCR noise without digits).
+        if (sc.totalLetters() == 0 || IsStandaloneUrl(region.text) || IsStandaloneHandle(region.text))
+            return true;
+        if (sc.totalLetters() == 1 && sc.latinAscii == 1 && !sc.hasDigit)
+            return true;
+
+        const bool onlyHan = sc.han > 0 && sc.totalLetters() == sc.han;
+        if (target == "zh-Hans") {
+            if (ocrMode != OcrLocalAuto && ocrMode != OcrChinese)
+                return false;
+            if (!onlyHan || sc.hasNonSimplifiedHan)
+                return false;
+            // On pages containing Japanese Kana, require unmistakable Simplified-Chinese-only Hanzi
+            // (absent from Shift-JIS) so Japanese Kanji terms like 大丈夫 / 終了 are never skipped.
+            if (pageHasJapanese) {
+                if (!sc.hasNonShiftJisHan)
+                    return false;
+                if (IsVerticalRegion(region) && sc.han < 4)
+                    return false;
+            }
+            if (pageHasKorean && !sc.hasNonShiftJisHan && sc.han < 4)
+                return false;
+            return true;
+        }
+        if (target == "zh-Hant") {
+            if (ocrMode != OcrLocalAuto && ocrMode != OcrChinese)
+                return false;
+            if (!onlyHan || sc.hasNonTraditionalHan)
+                return false;
+            if (pageHasJapanese && (IsVerticalRegion(region) || sc.han < 4))
+                return false;
+            return true;
+        }
+        if (target == "ja") {
+            if (ocrMode != OcrLocalAuto && ocrMode != OcrJapanese)
+                return false;
+            // Require explicit Kana and no Simplified-Chinese-only Hanzi.
+            return sc.kana > 0 && sc.totalLetters() == (sc.kana + sc.han) && !sc.hasNonShiftJisHan;
+        }
+        if (target == "ko") {
+            if (ocrMode != OcrLocalAuto && ocrMode != OcrKorean)
+                return false;
+            return sc.hangul > 0 && sc.totalLetters() == sc.hangul;
+        }
+        if (target == "en") {
+            if (ocrMode != OcrLocalAuto && ocrMode != OcrEnglish)
+                return false;
+            if (sc.latinAscii == 0 || sc.totalLetters() != sc.latinAscii)
+                return false;
+            if (ocrMode == OcrEnglish)
+                return true;
+            return !pageHasExtLatin && HasCommonEnglishWord(region.text);
+        }
+        if (target == "ru") {
+            if (ocrMode != OcrLocalAuto && ocrMode != OcrRussian)
+                return false;
+            return sc.cyrillic > 0 && sc.totalLetters() == sc.cyrillic && !sc.hasNonRussianCyrillic;
+        }
+        if (target == "th")
+            return sc.thai > 0 && sc.totalLetters() == sc.thai;
+        if (target == "el")
+            return sc.greek > 0 && sc.totalLetters() == sc.greek;
+        if (target == "he")
+            return sc.hebrew > 0 && sc.totalLetters() == sc.hebrew;
+        if (target == "hi")
+            return sc.devanagari > 0 && sc.totalLetters() == sc.devanagari;
+        if (target == "ar")
+            return sc.arabic > 0 && sc.totalLetters() == sc.arabic && !sc.hasNonArabicScriptExt;
+        return false;
+    };
+
+    for (size_t i = 0; i < regions.size(); ++i) {
+        if (shouldSkip(regions[i], counts[i]))
+            part.skipped.push_back(regions[i]);
+        else
+            part.toTranslate.push_back(regions[i]);
+    }
+    return part;
+}
+
+void FlagUntranslatedPassages(TranslationResult& result, std::string_view targetLanguage) {
+    const bool chineseTarget =
+        targetLanguage.empty() || targetLanguage == "zh-Hans" || targetLanguage == "zh-Hant";
     for (auto& segment : result.segments) {
-        if (segment.untranslated || segment.original.empty())
+        if (segment.untranslated || segment.skippedTargetLanguage || segment.original.empty())
             continue;
         // An empty answer leaves the source passage in place instead of blanking the surface.
         if (segment.translated.empty()) {
@@ -45,11 +354,15 @@ void FlagUntranslatedPassages(TranslationResult& result) {
             continue;
         }
         const auto original = Wide(segment.original), translated = Wide(segment.translated);
-        const auto foreignScript = std::count_if(original.begin(), original.end(), [](wchar_t ch) {
+        const auto foreignScript = std::count_if(original.begin(), original.end(), [&](wchar_t ch) {
+            if (targetLanguage == "ja" && ch >= 0x3040 && ch <= 0x30ff)
+                return false;
+            if (targetLanguage == "ko" && ch >= 0xac00 && ch <= 0xd7af)
+                return false;
             return (ch >= 0x3040 && ch <= 0x30ff) || (ch >= 0xac00 && ch <= 0xd7af);
         });
         const bool unchangedForeign = foreignScript >= 4 && segment.original == segment.translated;
-        const bool englishOnly = !HasHan(translated) && LooksLikeEnglishProse(segment.original);
+        const bool englishOnly = chineseTarget && !HasHan(translated) && LooksLikeEnglishProse(segment.original);
         if (unchangedForeign || englishOnly) {
             segment.untranslated = true;
             ++result.untranslatedSegments;

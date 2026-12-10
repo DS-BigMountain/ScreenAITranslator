@@ -35,7 +35,7 @@ struct Segment {
     float sourceLineHeight{};
     OrientedBox obb{};
     int sourceId{};
-    bool positionUnavailable{}, untranslated{};
+    bool positionUnavailable{}, untranslated{}, skippedTargetLanguage{};
 };
 struct SourceTextSpan {
     std::string text;

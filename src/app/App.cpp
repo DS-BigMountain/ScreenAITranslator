@@ -90,9 +90,9 @@ public:
                     if (previous[j].key &&
                         RegisterHotKey(window_, j + 1, previous[j].modifiers | MOD_NOREPEAT, previous[j].key))
                         registered_.push_back(j + 1);
-                const wchar_t* names[]{Tr(L"普通截图翻译", L"Region Translate"),
+                const wchar_t* names[]{Tr(L"截图翻译", L"Screenshot Translate"),
                                        Tr(L"翻译上次区域", L"Translate Last Region"),
-                                       Tr(L"打开设置", L"Open Settings"),
+                                       Tr(L"打开主窗口", L"Open Main Window"),
                                        Tr(L"连续翻译", L"Continuous Translate")};
                 return std::wstring(names[i]) +
                        Tr(L"快捷键已被占用，设置未保存。", L" hotkey is already in use; settings were not saved.");
@@ -1011,7 +1011,7 @@ class App {
                 auto provider = providerFactory_(connection.provider, connection.model);
                 auto data = Base64(EncodeJpeg(cropped, routed.quality, stop));
                 auto result = provider->TranslateLocated(data, {}, connection, secret->value, stop, {});
-                FlagUntranslatedPassages(result);
+                FlagUntranslatedPassages(result, options.screenTargetLanguage);
                 if (result.segments.empty())
                     throw AppError("translation",
                                    TrU8("模型没有返回可翻译文字", "Model returned no translatable text"));
@@ -1271,7 +1271,7 @@ class App {
                 InitializeTrace(store_.Root() / L"logs" / L"trace", settings_.traceEnabled, 30);
         };
         cb.uiLanguageChanged = [this](const std::string&) { UpdateTray(); };
-        cb.exportLogs = [this](HWND owner) { return ExportRecentLogs(owner); };
+        cb.exportLogs = [this](HWND owner) { ExportRecentLogs(owner); };
         cb.action = [this](SettingsAction action) {
             switch (action) {
             case SettingsAction::ClearContext:
@@ -1307,11 +1307,10 @@ class App {
         PostMessageW(window_, WM_NULL, 0, 0);
         Action(action);
     }
-    std::wstring ExportRecentLogs(HWND parent = nullptr) {
+    void ExportRecentLogs(HWND parent = nullptr) {
         const auto logsRoot = store_.Root() / L"logs";
         if (!HasExportableTraces(logsRoot))
-            return Tr(L"当前暂无可导出的翻译日志，请先开启“记录日志”并进行翻译。",
-                      L"No translation logs available. Enable Record Logs and run a translation first.");
+            return;
         SYSTEMTIME st{};
         GetLocalTime(&st);
         wchar_t fileBuf[32768]{};
@@ -1330,15 +1329,11 @@ class App {
                             L"Save Translation Logs (Up to 30 Recent Traces)");
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if (!GetSaveFileNameW(&ofn))
-            return {};
+            return;
         std::filesystem::path outPath(fileBuf);
         if (outPath.extension().empty())
             outPath += L".zip";
-        const auto res = ExportRecentTracesArchive(logsRoot, outPath, 30);
-        if (res.sessions > 0)
-            return Tr(L"已导出最近 ", L"Exported ") + std::to_wstring(res.sessions) +
-                   Tr(L" 次翻译日志至：", L" recent trace(s) to: ") + outPath.wstring();
-        return std::wstring(Tr(L"已导出诊断日志至：", L"Exported diagnostic logs to: ")) + outPath.wstring();
+        (void)ExportRecentTracesArchive(logsRoot, outPath, 30);
     }
     void Action(int action) {
         switch (action) {
@@ -1351,18 +1346,11 @@ class App {
         case OpenLogs: {
             try {
                 SetForegroundWindow(window_);
-                const auto msg = ExportRecentLogs(settingsWindow_.Window());
-                if (!msg.empty()) {
-                    if (settingsWindow_.Window() && IsWindowVisible(settingsWindow_.Window()))
-                        settingsWindow_.Status(msg);
-                    else
-                        Notice(msg);
-                }
+                ExportRecentLogs(settingsWindow_.Window());
             } catch (const AppError& e) {
-                Notice(Wide(e.what()));
+                DiagnosticEvent("log_export_failed", {{"reason", e.what()}});
             } catch (...) {
-                Notice(Tr(L"导出日志失败，请检查保存路径权限。",
-                          L"Failed to export logs. Check write permissions."));
+                DiagnosticEvent("log_export_failed");
             }
             break;
         }
