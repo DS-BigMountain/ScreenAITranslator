@@ -233,9 +233,15 @@ std::vector<OverlayBlock> BuildOverlay(const TranslationResult& result, Image ro
             block.text += Tr(L"【未完成翻译，保留原文】\n", L"[Untranslated; source kept]\n");
         block.text += Wide(segment.untranslated ? segment.original : segment.translated);
     }
-    auto bg = AnalyzeBackground(roi, {0, 0, roi.width, roi.height});
-    block.background = bg.simple ? bg.color : (bg.luminance > 128 ? RGB(235, 235, 235) : RGB(20, 22, 27));
-    block.opacity = bg.simple ? 1.f : settings.backgroundOpacity;
+    if (!settings.spatialOverlay) {
+        const auto palette = ResolveOverlayPalette();
+        block.background = palette.surface;
+        block.opacity = palette.surfaceAlpha;
+    } else {
+        auto bg = AnalyzeBackground(roi, {0, 0, roi.width, roi.height});
+        block.background = bg.simple ? bg.color : (bg.luminance > 128 ? RGB(235, 235, 235) : RGB(20, 22, 27));
+        block.opacity = bg.simple ? 1.f : settings.backgroundOpacity;
+    }
     const int w = Width(screenRoi), h = Height(screenRoi);
     const int pad = std::min(std::max(2, int(std::ceil(8 * scale))), std::max(1, (std::min(w, h) - 2) / 4));
     const int header = std::min(std::max(12, int(std::ceil(30 * scale))), std::max(1, h / 3));
@@ -247,139 +253,6 @@ std::vector<OverlayBlock> BuildOverlay(const TranslationResult& result, Image ro
     block.viewport.right = std::min<LONG>(w, block.viewport.right);
     block.viewport.bottom = std::min<LONG>(h, block.viewport.bottom);
     block.fontSize = settings.autoFont ? 22 * scale : settings.fontSize * scale;
-    // Reading panel: a document-style column with centred short headings and left-aligned body text,
-    // mirroring the composed result window that dedicated translation apps use.
-    const bool readingPanel =
-        !settings.spatialOverlay && Width(block.viewport) >= 320 && Height(block.viewport) >= 240;
-    if (readingPanel) {
-        const auto palette = ResolveOverlayPalette();
-        block.background = palette.surface;
-        block.opacity = 1.f;
-        const float margin = std::max(12.f, std::round(18 * scale));
-        const float bodySize = std::clamp((settings.autoFont ? 18.f : settings.fontSize) * scale, 14.f, 40.f);
-        const float headingSize = std::min(bodySize * 1.55f, 48.f);
-        const float column = std::max(160.f, std::min(float(Width(block.viewport)) - 2 * margin, bodySize * 40.f));
-        const float left = float(block.viewport.left) + (Width(block.viewport) - column) / 2;
-        float y = float(block.viewport.top) + margin;
-        auto isHeading = [](const std::wstring& text) {
-            if (text.empty() || text.size() > 22)
-                return false;
-            const auto last = text.find_last_not_of(L" \t\r\n");
-            if (last == std::wstring::npos)
-                return false;
-            const std::wstring_view endings = L"。！？.!?；;：:…";
-            return endings.find(text[last]) == std::wstring_view::npos && text.find(L'\n') == std::wstring::npos;
-        };
-        const auto bodyOf = [](const Segment& segment) {
-            return Wide(segment.untranslated ? segment.original : segment.translated);
-        };
-        // A manga page reaches this panel as one strip per column, and a balloon wraps its sentence across
-        // neighbouring strips. Reading those strips back as one passage keeps a balloon on one paragraph.
-        // Every strip on its own would also pass the short-heading test, which turns the whole page into a
-        // centred list of fragments instead of readable prose.
-        std::vector<std::vector<size_t>> groups;
-        size_t strips = 0;
-        for (const auto& segment : result.segments) {
-            if (!segment.sourcePixels)
-                continue;
-            if (Height(*segment.sourcePixels) > Width(*segment.sourcePixels) * 6 / 5) {
-                ++strips;
-                continue;
-            }
-            // A balloon merged from neighbouring strips spans several of them, so the passage turns
-            // wide while every strip stays narrow. The strips describe the page shape.
-            if (!segment.sourceLines.empty() &&
-                std::all_of(segment.sourceLines.begin(), segment.sourceLines.end(), [](RECT line) {
-                    return Width(line) > 0 && Height(line) * 5 > Width(line) * 6;
-                }))
-                ++strips;
-        }
-        const bool columnPage =
-            strips * 2 > result.segments.size() &&
-            std::all_of(result.segments.begin(), result.segments.end(),
-                        [](const Segment& segment) { return segment.sourcePixels.has_value(); });
-        if (columnPage) {
-            std::vector<size_t> order(result.segments.size());
-            for (size_t i = 0; i < order.size(); ++i)
-                order[i] = i;
-            // A column page reads right to left, so the strips of one balloon arrive side by side.
-            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                const RECT ra = *result.segments[a].sourcePixels, rb = *result.segments[b].sourcePixels;
-                return ra.left == rb.left ? ra.top > rb.top : ra.left > rb.left;
-            });
-            for (auto index : order) {
-                if (!groups.empty()) {
-                    const RECT next = *result.segments[index].sourcePixels;
-                    const RECT tail = *result.segments[groups.back().back()].sourcePixels;
-                    const float strip = float(std::max(1, Width(tail)));
-                    const LONG overlap = std::min(tail.bottom, next.bottom) - std::max(tail.top, next.top);
-                    const LONG spacing = tail.left - next.right;
-                    // Neighbouring strips of one balloon share most of their glyph run and sit within a
-                    // little over one strip width. Separate balloons or separate panels sit further apart.
-                    if (spacing >= -LONG(strip * .5f) && spacing <= LONG(strip * 1.9f) &&
-                        overlap * 100 > std::min(Height(tail), Height(next)) * 45) {
-                        groups.back().push_back(index);
-                        continue;
-                    }
-                }
-                groups.push_back({index});
-            }
-        }
-        std::vector<std::pair<std::wstring, bool>> paragraphs;
-        if (columnPage) {
-            for (const auto& group : groups) {
-                std::wstring body;
-                for (auto index : group)
-                    body += bodyOf(result.segments[index]);
-                if (!body.empty())
-                    paragraphs.emplace_back(std::move(body), false);
-            }
-        } else {
-            for (const auto& segment : result.segments) {
-                auto body = bodyOf(segment);
-                if (body.empty())
-                    continue;
-                const bool heading = isHeading(body);
-                paragraphs.emplace_back(std::move(body), heading);
-            }
-        }
-        for (const auto& [body, heading] : paragraphs) {
-            const float size = heading ? headingSize : bodySize;
-            const bool complexVertical = HasComplexVerticalScript(body);
-            const float lineSpacing =
-                std::max(size * (heading ? 1.3f : 1.5f), complexVertical ? size * 1.45f : 0.f);
-            ComPtr<IDWriteTextFormat> paragraphFormat;
-            CheckHR(factory->CreateTextFormat(settings.font.c_str(), nullptr,
-                                              heading ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-                                              DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size,
-                                              L"zh-CN", &paragraphFormat),
-                    "layout");
-            CheckHR(paragraphFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP), "layout");
-            if (HasRtlScript(body))
-                CheckHR(paragraphFormat->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT),
-                        "layout");
-            CheckHR(paragraphFormat->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lineSpacing,
-                                                    complexVertical ? size * .95f : size * .8f),
-                    "layout");
-            CheckHR(paragraphFormat->SetTextAlignment(heading ? DWRITE_TEXT_ALIGNMENT_CENTER
-                                                              : DWRITE_TEXT_ALIGNMENT_LEADING),
-                    "layout");
-            OverlayParagraph paragraph;
-            paragraph.text = body;
-            paragraph.heading = heading;
-            paragraph.fontSize = size;
-            CheckHR(factory->CreateTextLayout(body.c_str(), UINT32(body.size()), paragraphFormat.Get(), column,
-                                              100000.f, &paragraph.layout),
-                    "layout");
-            DWRITE_TEXT_METRICS paragraphMetrics{};
-            CheckHR(paragraph.layout->GetMetrics(&paragraphMetrics), "layout");
-            paragraph.rect = {LONG(std::round(left)), LONG(std::round(y)), LONG(std::round(left + column)),
-                              LONG(std::round(y + paragraphMetrics.height))};
-            y += paragraphMetrics.height + (heading ? 6.f : 10.f) * scale;
-            block.paragraphs.push_back(std::move(paragraph));
-        }
-        block.contentHeight = y - block.viewport.top + margin;
-    }
     ComPtr<IDWriteTextFormat> format;
     CheckHR(factory->CreateTextFormat(settings.font.c_str(), nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
                                       DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, block.fontSize,
@@ -401,7 +274,7 @@ std::vector<OverlayBlock> BuildOverlay(const TranslationResult& result, Image ro
     }
     if (retainSource) {
         block.image = std::make_shared<Image>(std::move(roi));
-        // Keep the structured result so the reading panel can rebuild its paragraph hierarchy later.
+        // Keep the structured result for original-view selection, language display, and re-layout.
         block.sourceResult = std::make_shared<TranslationResult>(result);
     }
     return {std::move(block)};
@@ -492,17 +365,15 @@ void Overlay::RebuildSelection(WindowData& data) {
     SelectableDocument doc;
     if (data.mode == 0) {
         doc = BuildTranslatedSelectableItems(data.block, data.settings, data.dpi);
-    } else if (data.mode == 3 && data.ai) {
+    } else if (data.mode == 2 && data.ai) {
         doc = BuildTranslatedSelectableItems(*data.ai, data.settings, data.dpi);
     } else if (data.mode == 1) {
         const auto& src =
-            (data.lastTranslationMode == 3 && data.ai && data.ai->sourceResult) ? *data.ai : data.block;
+            (data.lastTranslationMode == 2 && data.ai && data.ai->sourceResult) ? *data.ai : data.block;
         doc = BuildOriginalSelectableItems(src, data.settings, data.dpi);
-    } else if (data.mode == 2) {
-        doc = BuildReaderSelectableItems(Active(data));
     }
     data.selection->SetDocument(std::move(doc));
-    data.selection->SyncScroll(Active(data), data.mode, data.scroll);
+    data.selection->SyncScroll(Active(data), data.mode);
     HideCopyButton();
 }
 std::shared_ptr<const Image> Overlay::SourceImage() const {
@@ -515,8 +386,7 @@ bool Overlay::DragBorder(const WindowData& data, POINT point) const {
         return false;
     const auto& active = Active(data);
     RECT client{0, 0, Width(active.screen), Height(active.screen)};
-    if (!PtInRect(&client, point) ||
-        ((!active.image || data.mode == 2) && PtInRect(&active.closeButton, point)))
+    if (!PtInRect(&client, point) || (!active.image && PtInRect(&active.closeButton, point)))
         return false;
     const int edge = std::max(4, MulDiv(6, data.dpi, 96));
     return point.x < edge || point.y < edge || point.x >= client.right - edge ||
@@ -545,10 +415,6 @@ void Overlay::MoveDrag(WindowData& data, POINT point) {
     OffsetRect(&data.block.screen, dx, dy);
     if (data.ai)
         data.ai->screen = data.block.screen;
-    if (data.reading && drag.reading) {
-        data.reading->screen = *drag.reading;
-        OffsetRect(&data.reading->screen, dx, dy);
-    }
     RECT view = drag.view;
     OffsetRect(&view, dx, dy);
     if (firstMove) {
@@ -582,8 +448,6 @@ void Overlay::CancelDrag(WindowData& data) {
     data.block.screen = drag.region;
     if (data.ai)
         data.ai->screen = data.block.screen;
-    if (data.reading && drag.reading)
-        data.reading->screen = *drag.reading;
     SetWindowPos(data.hwnd, nullptr, drag.view.left, drag.view.top, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     PositionToolbar();
@@ -594,16 +458,12 @@ void Overlay::CancelDrag(WindowData& data) {
     UpdateShadeHole();
 }
 OverlayBlock& Overlay::Active(WindowData& data) {
-    if (data.mode == 2 && data.reading)
-        return *data.reading;
-    if (data.mode == 3 && data.ai)
+    if (data.mode == 2 && data.ai)
         return *data.ai;
     return data.block;
 }
 const OverlayBlock& Overlay::Active(const WindowData& data) const {
-    if (data.mode == 2 && data.reading)
-        return *data.reading;
-    if (data.mode == 3 && data.ai)
+    if (data.mode == 2 && data.ai)
         return *data.ai;
     return data.block;
 }
@@ -642,11 +502,13 @@ void Overlay::Render(WindowData& window) {
         RECT r{0, 0, w, h};
         CheckHR(rt->BindDC(dc, &r), "overlay");
         ComPtr<ID2D1SolidColorBrush> background, fill, edge;
-        CheckHR(rt->CreateSolidColorBrush(ColorF(block.background, block.opacity), &background), "overlay");
         const auto activePalette = ResolveOverlayPalette();
-        auto foreground = (!block.image || window.mode == 2 || noticeActive_)
-                              ? activePalette.textPrimary
-                              : ReadableTextColor(settings.textColor, block.background);
+        const bool cardSurface = !block.image || noticeActive_;
+        const COLORREF bgColor = cardSurface ? activePalette.surface : block.background;
+        const float bgAlpha = cardSurface ? activePalette.surfaceAlpha : block.opacity;
+        CheckHR(rt->CreateSolidColorBrush(ColorF(bgColor, bgAlpha), &background), "overlay");
+        auto foreground =
+            cardSurface ? activePalette.textPrimary : ReadableTextColor(settings.textColor, block.background);
         CheckHR(rt->CreateSolidColorBrush(ColorF(foreground), &fill), "overlay");
         // The inverse mode derives the rim from the rendered face colour, so the rim keeps its
         // contrast when the face flips between a dark cover and a light one.
@@ -674,11 +536,11 @@ void Overlay::Render(WindowData& window) {
             DrawSnipSelectionFrame(rt.Get(), factory.Get(), float(w), float(h), dpi / 96.f);
         } else {
             rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            if (block.image && window.mode != 2) {
+            if (block.image) {
                 rt->FillRectangle(D2D1::RectF(0, 0, static_cast<float>(w), static_cast<float>(h)),
                                   background.Get());
                 drawSource();
-                if (window.mode == 0 || window.mode == 3) {
+                if (window.mode == 0 || window.mode == 2) {
                     DrawPositioned(
                         rt.Get(), block.positioned, block.image.get(), settings.textColor, settings, dpi,
                         false, [&](ID2D1RenderTarget* target) {
@@ -707,22 +569,11 @@ void Overlay::Render(WindowData& window) {
                 rt->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
                 if (window.selection && !noticeActive_)
                     DrawSelectionHighlights(rt.Get(), window.selection->ComputeHighlights(false), false);
-                const float outline = (window.reading && window.mode == 2) ? 0.f : settings.outlineWidth * scale;
-                if (!block.paragraphs.empty()) {
-                    for (const auto& paragraph : block.paragraphs) {
-                        auto renderer = CreateRimRenderer(rt.Get(), factory.Get(), fill.Get(), edge.Get(),
-                                                          outline, settings.outlineStyle, scale);
-                        CheckHR(paragraph.layout->Draw(nullptr, renderer.Get(),
-                                                       float(paragraph.rect.left),
-                                                       float(paragraph.rect.top) - window.scroll),
-                                "overlay");
-                    }
-                } else {
-                    auto renderer = CreateRimRenderer(rt.Get(), factory.Get(), fill.Get(), edge.Get(), outline,
-                                                      settings.outlineStyle, scale);
-                    CheckHR(block.layout->Draw(nullptr, renderer.Get(), area.left, area.top - window.scroll),
-                            "overlay");
-                }
+                const float outline = settings.outlineWidth * scale;
+                auto renderer = CreateRimRenderer(rt.Get(), factory.Get(), fill.Get(), edge.Get(), outline,
+                                                  settings.outlineStyle, scale);
+                CheckHR(block.layout->Draw(nullptr, renderer.Get(), area.left, area.top - window.scroll),
+                        "overlay");
                 rt->PopAxisAlignedClip();
                 ComPtr<ID2D1SolidColorBrush> frame, header, divider, button, closeGlyph, muted;
                 CheckHR(rt->CreateSolidColorBrush(ColorF(palette.border), &frame), "overlay");
@@ -772,8 +623,7 @@ void Overlay::Render(WindowData& window) {
                     const wchar_t* caption =
                         noticeActive_ ? (windows_.size() > 1 ? Tr(L"翻译进度", L"Progress")
                                                              : Tr(L"提示", L"Notice"))
-                                      : (window.mode == 2 ? Tr(L"全文阅读", L"Reader")
-                                                          : Tr(L"译文", L"Translation"));
+                                      : Tr(L"译文", L"Translation");
                     rt->DrawText(caption, static_cast<UINT32>(wcslen(caption)), title.Get(),
                                  D2D1::RectF(12 * scale, 0, float(close.left) - 4 * scale, headerBottom),
                                  muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -830,7 +680,7 @@ void Overlay::Show(const std::vector<OverlayBlock>& blocks, const Settings& sett
             data->block = b;
             data->settings = settings;
             data->dpi = dpi;
-            data->mode = (b.image || settings.spatialOverlay) ? 0 : 2;
+            data->mode = 0;
             data->lastTranslationMode = 0;
             auto ptr = data.get();
             windows_.push_back(std::move(data));
@@ -866,13 +716,14 @@ void Overlay::Notice(const std::wstring& text, RECT anchor, const Monitor& m,
     s.fontSize = 15;
     s.outlineWidth = 0;
     s.textColor = palette.textPrimary;
-    const int width = std::max(400, Width(anchor));
+    const float scale = m.dpi / 96.f;
+    const int width = std::max(int(std::ceil(400 * scale)), Width(anchor));
     int rows = 1;
     {
-        const int usable = width - 24;
+        const int usable = std::max(1, width - int(std::ceil(24 * scale)));
         int used = 0;
         for (wchar_t ch : text) {
-            const int unit = ch < 128 ? 8 : 15;
+            const int unit = std::max(1, int(std::ceil((ch < 128 ? 8.f : 15.f) * scale)));
             if (used + unit > usable) {
                 ++rows;
                 used = 0;
@@ -880,7 +731,7 @@ void Overlay::Notice(const std::wstring& text, RECT anchor, const Monitor& m,
             used += unit;
         }
     }
-    const int height = std::min(220, 50 + rows * 22);
+    const int height = std::min(int(std::ceil(220 * scale)), int(std::ceil((54 + rows * 22) * scale)));
     Image image;
     image.width = width;
     image.height = height;
@@ -933,6 +784,7 @@ void Overlay::SetProgressText(const std::wstring& text) {
     s.autoFont = false;
     s.fontSize = 17;
     s.outlineWidth = 0;
+    s.textColor = ResolveOverlayPalette().textPrimary;
     TranslationResult r;
     r.segments.push_back({"", Utf8(text), {0, 0, 1000, 1000}});
     auto& data = *windows_.front();
@@ -1021,13 +873,12 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     LPCWSTR cursor = IDC_ARROW;
                     if (data->drag || data->owner->DragBorder(*data, point)) {
                         cursor = IDC_SIZEALL;
-                    } else if ((!active.image || data->mode == 2) &&
-                               PtInRect(&active.closeButton, point) != FALSE) {
+                    } else if (!active.image && PtInRect(&active.closeButton, point) != FALSE) {
                         cursor = IDC_ARROW;
                     } else if (data->selection && !data->progressFrame && !data->owner->noticeActive_ &&
                                !data->owner->passthrough_) {
                         const bool inContent =
-                            (data->mode != 2 && active.image) || PtInRect(&active.viewport, point) != FALSE;
+                            active.image || PtInRect(&active.viewport, point) != FALSE;
                         if (data->selection->IsDragging() ||
                             (inContent &&
                              data->selection->HitTestDirect({float(point.x), float(point.y)}).has_value()))
@@ -1040,8 +891,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case WM_LBUTTONDOWN: {
                 POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 const auto& active = data->owner->Active(*data);
-                data->pressed =
-                    (!active.image || data->mode == 2) && PtInRect(&active.closeButton, point) != FALSE;
+                data->pressed = !active.image && PtInRect(&active.closeButton, point) != FALSE;
                 if (data->pressed) {
                     data->owner->Render(*data);
                     SetCapture(h);
@@ -1049,17 +899,14 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
                 if (!data->drag && data->owner->DragBorder(*data, point)) {
                     ClientToScreen(h, &point);
-                    data->drag =
-                        DragState{point, data->block.screen, active.screen,
-                                  data->reading ? std::optional<RECT>(data->reading->screen) : std::nullopt};
+                    data->drag = DragState{point, data->block.screen, active.screen};
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                     SetCapture(h);
                     return 0;
                 }
                 if (data->selection && !data->progressFrame && !data->owner->noticeActive_ &&
                     !data->owner->passthrough_) {
-                    const bool inContent =
-                        (data->mode != 2 && active.image) || PtInRect(&active.viewport, point) != FALSE;
+                    const bool inContent = active.image || PtInRect(&active.viewport, point) != FALSE;
                     const bool shift = (w & MK_SHIFT) != 0 || (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     const bool ctrl = (w & MK_CONTROL) != 0 || (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                     data->owner->EnsureKeyboardFocus(h);
@@ -1132,8 +979,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     return 0;
                 }
                 const auto& active = data->owner->Active(*data);
-                const bool hover =
-                    (!active.image || data->mode == 2) && PtInRect(&active.closeButton, point) != FALSE;
+                const bool hover = !active.image && PtInRect(&active.closeButton, point) != FALSE;
                 if (hover != data->closeHover) {
                     data->closeHover = hover;
                     data->owner->Render(*data);
@@ -1217,8 +1063,8 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case WM_MOUSEWHEEL: {
                 if (data->drag)
                     return 0;
-                if (data->owner->Active(*data).image && data->mode != 2) {
-                    if (data->mode == 0 || data->mode == 3) {
+                if (data->owner->Active(*data).image) {
+                    if (data->mode == 0 || data->mode == 2) {
                         POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                         ScreenToClient(h, &point);
                         for (auto it = data->owner->Active(*data).positioned.rbegin();
@@ -1233,8 +1079,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                                                 it->fontSize * 3,
                                                0.f, maximum);
                                 if (data->selection)
-                                    data->selection->SyncScroll(data->owner->Active(*data), data->mode,
-                                                                data->scroll);
+                                    data->selection->SyncScroll(data->owner->Active(*data), data->mode);
                                 data->owner->Render(*data);
                                 data->owner->UpdateCopyButton();
                                 break;
@@ -1248,7 +1093,7 @@ LRESULT CALLBACK Overlay::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                                              data->owner->Active(*data).fontSize * 3,
                                           0.f, maximum);
                 if (data->selection)
-                    data->selection->SyncScroll(active, data->mode, data->scroll);
+                    data->selection->SyncScroll(active, data->mode);
                 data->owner->Render(*data);
                 data->owner->UpdateCopyButton();
                 return 0;

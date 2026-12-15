@@ -47,8 +47,8 @@ std::string ModelPath(const std::string& model) {
 }
 Json NativeLlmBody(ApiProtocol protocol, const std::string& image, const std::vector<ContextItem>& context,
                    const Settings& s, const std::vector<TextRegion>& regions,
-                   const std::vector<int>& repairIds = {}) {
-    auto compatible = BuildRequest(image, context, s, false, regions, repairIds);
+                   const std::vector<int>& repairIds = {}, bool retryNonEmpty = false) {
+    auto compatible = BuildRequest(image, context, s, false, regions, repairIds, retryNonEmpty);
     auto system = compatible["messages"][0]["content"].get<std::string>();
     auto content = compatible["messages"][1]["content"];
     bool textOnly = content.is_string();
@@ -188,18 +188,21 @@ public:
                                   ? L"/models/" + Wide(ModelPath(s.model)) + L":generateContent"
                                   : L"/messages";
             auto runNativeSingle = [&](const std::vector<TextRegion>& batch, std::stop_token token,
-                                       bool recordParsed) -> TranslationResult {
+                                       bool recordParsed, bool allowAllEmpty) -> TranslationResult {
                 CoverageRepair coverage;
                 int batchCalls = 0;
+                bool retryNonEmpty = false;
                 for (int retry = 0;; ++retry) {
                     try {
-                        auto body = NativeLlmBody(protocol_, image, context, s, batch, coverage.missing);
+                        auto body = NativeLlmBody(protocol_, image, context, s, batch, coverage.missing,
+                                                  retryNonEmpty);
                         auto result = ParseTranslation(
                             NativeContent(protocol_, post(body, path, token, &batchCalls)), batch,
                             s.translationMode == TranslationOcrText,
                             batch.empty() && s.translationMode == TranslationAiVision
                                 ? UploadedImageCoordinates(image)
-                                : VisionCoordinates{});
+                                : VisionCoordinates{},
+                            allowAllEmpty);
                         result = coverage.Accept(std::move(result), batch, s.translateAll);
                         result.requestCount = batchCalls;
                         if (recordParsed)
@@ -208,9 +211,15 @@ public:
                     } catch (const AppError& error) {
                         if (error.stage != "Parsing" || batch.empty() || retry >= 1)
                             throw;
+                        const bool emptyRetry = IsEmptyTranslationError(error);
+                        if (emptyRetry)
+                            retryNonEmpty = true;
                         DiagnosticEvent(
                             "retry",
-                            {{"reason", coverage.missing.empty() ? "invalid_response" : "coverage_repair"},
+                            {{"reason",
+                              !coverage.missing.empty()
+                                  ? "coverage_repair"
+                                  : (emptyRetry ? "empty_translation" : "invalid_response")},
                              {"missing_ids", coverage.missing},
                              {"remaining_ms",
                               std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
@@ -220,11 +229,12 @@ public:
             };
             if (s.translationMode == TranslationOcrText && regions.size() > 8 && HasRecognizedText(regions)) {
                 return TranslateLocatedChunked(
-                    regions, stop, [&](const std::vector<TextRegion>& chunk, std::stop_token token) {
-                        return runNativeSingle(chunk, token, false);
+                    regions, stop,
+                    [&](const std::vector<TextRegion>& chunk, std::stop_token token, bool chunked) {
+                        return runNativeSingle(chunk, token, !chunked, chunked);
                     });
             }
-            return runNativeSingle(regions, stop, true);
+            return runNativeSingle(regions, stop, true, false);
         }
         if (s.translationMode != TranslationOcrText || !HasRecognizedText(regions))
             throw AppError("Vision", TrU8("专用翻译服务仅用于 OCR 文字翻译模式", "Dedicated translation services only support OCR text translation mode"));

@@ -732,7 +732,7 @@
                 <FontIcon Glyph="&#xE8D2;" FontSize="18" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center"/>
                 <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                   <TextBlock x:Name="FontTitle" Text="显示字体" Style="{StaticResource BodyStyle}"/>
-                  <TextBlock x:Name="FontNote" Text="设置原位覆盖译文与全文阅读面板的字体。" Style="{StaticResource CaptionStyle}"/>
+                  <TextBlock x:Name="FontNote" Text="设置原位覆盖译文的显示字体。" Style="{StaticResource CaptionStyle}"/>
                 </StackPanel>
                 <ComboBox x:Name="Font" Grid.Column="2" IsEditable="True" Width="210" VerticalAlignment="Center"/>
               </Grid>

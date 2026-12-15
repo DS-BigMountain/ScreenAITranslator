@@ -12,12 +12,15 @@
 #include <windowsx.h>
 namespace sat {
 namespace {
-constexpr int ActionCount = 6;
-constexpr int ReselectAction = 4;
-constexpr int CloseAction = 5;
-constexpr int SourceLangAction = 6;
-constexpr int TargetLangAction = 7;
-constexpr int TotalItemCount = 8;
+constexpr int OverlayAction = 0;
+constexpr int OriginalAction = 1;
+constexpr int AiVisionAction = 2;
+constexpr int ModeActionCount = 3;
+constexpr int ReselectAction = 3;
+constexpr int CloseAction = 4;
+constexpr int SourceLangAction = 5;
+constexpr int TargetLangAction = 6;
+constexpr int TotalItemCount = 7;
 
 constexpr int CardActionRow = 44;
 constexpr int CardStatusRow = 26;
@@ -35,21 +38,26 @@ constexpr DWORD ExcludeFromCapture = 0x00000011;
 
 const wchar_t* ToolbarShortLabel(int index) {
     switch (index) {
-    case 0: return Tr(L"译文", L"Overlay");
-    case 1: return Tr(L"原图", L"Original");
-    case 2: return Tr(L"阅读", L"Reader");
-    case 3: return Tr(L"AI识图", L"AI Vision");
+    case OverlayAction: return Tr(L"译文", L"Overlay");
+    case OriginalAction: return Tr(L"原图", L"Original");
+    case AiVisionAction: return Tr(L"AI识图", L"AI Vision");
     default: return L"";
     }
 }
 std::wstring ToolbarTooltipLabel(int index, const std::vector<std::string>* detectedLangs) {
     switch (index) {
-    case 0: return Tr(L"原位译文", L"In-place translation overlay");
-    case 1: return Tr(L"查看原图", L"View original screenshot");
-    case 2: return Tr(L"全文阅读", L"Reading view");
-    case 3: return Tr(L"AI 识图翻译（直接视觉识别）", L"AI Vision translate");
-    case 4: return Tr(L"重新框选区域", L"Select region again");
-    case 5: return Tr(L"关闭 (Esc)", L"Close (Esc)");
+    case OverlayAction: return Tr(L"原位译文", L"In-place translation overlay");
+    case OriginalAction: return Tr(L"查看原图", L"View original screenshot");
+    case AiVisionAction:
+        return Tr(
+            L"AI 识图翻译（直接上传截图给视觉模型识字）\r\n"
+            L"· 对比默认 OCR：不依赖本地 OCR 提字，可结合画面语境，减少艺术字/模糊字漏识别\r\n"
+            L"· 注意：需当前模型支持视觉输入，耗时与 Token 消耗高于默认 OCR 模式",
+            L"AI Vision Translation (uploads screenshot directly to a vision model)\r\n"
+            L"· vs. Default OCR: bypasses local OCR text extraction, handles stylized/blurry text with visual context\r\n"
+            L"· Note: requires a vision-capable model; slower and uses more tokens than default OCR mode");
+    case ReselectAction: return Tr(L"重新框选区域", L"Select region again");
+    case CloseAction: return Tr(L"关闭 (Esc)", L"Close (Esc)");
     case SourceLangAction: {
         std::wstring tip = Tr(L"切换截图识别语种", L"Switch OCR source language");
         if (detectedLangs && !detectedLangs->empty()) {
@@ -170,7 +178,7 @@ ToolbarGeometry ComputeToolbarLayout(const Settings& settings, const std::vector
     const std::wstring dstTxt = TargetLanguageLabel(FindTextTarget(settings.screenTargetLanguage));
 
     std::array<float, TotalItemCount> widths{};
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < ModeActionCount; ++i) {
         const float tw = MeasureTextWidth(wf.Get(), fmt.Get(), ToolbarShortLabel(i));
         widths[size_t(i)] = std::clamp(tw + 34.f * scale, 56.f * scale, 108.f * scale);
     }
@@ -181,21 +189,21 @@ ToolbarGeometry ComputeToolbarLayout(const Settings& settings, const std::vector
     widths[ReselectAction] = iconBtnW;
     widths[CloseAction] = iconBtnW;
 
-    const float fixedOverhead = padX * 2.f + divGap * 2.f + gap * 4.f + langArrowGap + iconBtnW * 2.f;
-    float flexSum = widths[0] + widths[1] + widths[2] + widths[3] + widths[SourceLangAction] +
-                    widths[TargetLangAction];
+    const float fixedOverhead = padX * 2.f + divGap * 2.f + gap * 3.f + langArrowGap + iconBtnW * 2.f;
+    float flexSum = widths[OverlayAction] + widths[OriginalAction] + widths[AiVisionAction] +
+                    widths[SourceLangAction] + widths[TargetLangAction];
     float cardW = std::ceil(fixedOverhead + flexSum);
-    const float minW = hasStatus ? 400.f * scale : 320.f * scale;
+    const float minW = hasStatus ? 360.f * scale : 280.f * scale;
     if (cardW < minW) {
-        const float extra = (minW - cardW) / 6.f;
-        for (int id : {0, 1, 2, 3, SourceLangAction, TargetLangAction})
+        const float extra = (minW - cardW) / 5.f;
+        for (int id : {OverlayAction, OriginalAction, AiVisionAction, SourceLangAction, TargetLangAction})
             widths[size_t(id)] += extra;
         cardW = std::ceil(minW);
     }
     if (maxCardW > 0 && cardW > float(maxCardW)) {
         const float availFlex = std::max(140.f * scale, float(maxCardW) - fixedOverhead);
         const float ratio = availFlex / std::max(1.f, flexSum);
-        for (int id : {0, 1, 2, 3, SourceLangAction, TargetLangAction})
+        for (int id : {OverlayAction, OriginalAction, AiVisionAction, SourceLangAction, TargetLangAction})
             widths[size_t(id)] *= ratio;
         cardW = float(maxCardW);
     }
@@ -213,11 +221,11 @@ ToolbarGeometry ComputeToolbarLayout(const Settings& settings, const std::vector
     const float top = g.card.top + padY;
     const float bottom = top + btnH;
 
-    // Group 1: View modes (0..3)
-    for (int i = 0; i < 4; ++i) {
+    // Group 1: View modes (Overlay, Original, AI Vision)
+    for (int i = 0; i < ModeActionCount; ++i) {
         g.items[size_t(i)] = D2D1::RectF(x, top, x + widths[size_t(i)], bottom);
         x += widths[size_t(i)];
-        if (i < 3)
+        if (i < ModeActionCount - 1)
             x += gap;
     }
     g.divider1X = x + divGap * 0.5f;
@@ -489,17 +497,8 @@ void DrawActionIcon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, int acti
                         brush);
         break;
     }
-    case 2: {
-        // Reader document: stacked text lines.
-        rt->DrawLine(D2D1::Point2F(cx - r * 0.85f, cy - r * 0.55f),
-                     D2D1::Point2F(cx + r * 0.85f, cy - r * 0.55f), brush, sw);
-        rt->DrawLine(D2D1::Point2F(cx - r * 0.85f, cy), D2D1::Point2F(cx + r * 0.85f, cy), brush, sw);
-        rt->DrawLine(D2D1::Point2F(cx - r * 0.85f, cy + r * 0.55f),
-                     D2D1::Point2F(cx + r * 0.38f, cy + r * 0.55f), brush, sw);
-        break;
-    }
-    case 3: {
-        // AI vision sparkle: crisp 4-point star diamond + small corner dot.
+    case AiVisionAction: {
+        // AI vision sparkle: crisp 4-point star diamond.
         const float s = r * 0.92f;
         const float mid = s * 0.28f;
         D2D1_POINT_2F pts[8]{
@@ -571,10 +570,8 @@ UINT Overlay::ActiveToolbarDpi() const {
     return toolbarDpi_ ? toolbarDpi_ : 96;
 }
 RECT Overlay::ActiveToolbarAnchor() const {
-    if (!toolbarStandby_ && !windows_.empty()) {
-        const auto& data = *windows_.front();
-        return data.mode == 2 && data.reading ? data.reading->screen : data.block.screen;
-    }
+    if (!toolbarStandby_ && !windows_.empty())
+        return windows_.front()->block.screen;
     return toolbarAnchor_;
 }
 RECT Overlay::ActiveToolbarWorkArea() const {
@@ -661,8 +658,10 @@ void Overlay::ShowToolbar() {
         ti.lpszText = const_cast<wchar_t*>(L"");
         GetClientRect(toolbar_, &ti.rect);
         SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, MulDiv(420, int(dpi), 96));
         SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
         SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_RESHOW, 100);
+        SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 12000);
         tooltipAction_ = -1;
     }
 
@@ -687,6 +686,7 @@ void Overlay::PositionToolbar() {
         ti.hwnd = toolbar_;
         ti.uId = 1;
         GetClientRect(toolbar_, &ti.rect);
+        SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, MulDiv(420, int(dpi), 96));
         SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
     }
 }
@@ -774,7 +774,7 @@ void Overlay::PaintToolbar() {
         rt->FillRoundedRectangle(panel, brush.Get());
 
         const int mode = (!toolbarBusy_ && !toolbarStandby_ && !windows_.empty()) ? windows_.front()->mode : -1;
-        const int highlighted = aiPending_ && aiHighlight_ ? 3 : mode;
+        const int highlighted = aiPending_ && aiHighlight_ ? AiVisionAction : mode;
         const int pressed = pressedAction_;
         const int hovered = hoverAction_;
 
@@ -792,7 +792,7 @@ void Overlay::PaintToolbar() {
             buttonFormat->SetTrimming(&trim, ellipsisObj.Get());
 
         // Group 1: View mode toggle pills (active pill uses Windows system Accent blue like Snipping Tool).
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < ModeActionCount; ++i) {
             const auto& r = geom.items[size_t(i)];
             const bool enabled = ToolbarActionEnabled(i);
             const bool active = enabled && i == highlighted;
@@ -1081,11 +1081,11 @@ void Overlay::ToolbarAction(int action) {
         ShowLanguageMenu(false);
         return;
     }
-    if (action >= 0 && action <= 3) {
-        if (action == 3 && !data.ai) {
+    if (action >= OverlayAction && action < ModeActionCount) {
+        if (action == AiVisionAction && !data.ai) {
             auto showOriginalWhilePending = [&] {
-                if (data.mode != 1 || data.scroll != 0) {
-                    data.mode = 1;
+                if (data.mode != OriginalAction || data.scroll != 0) {
+                    data.mode = OriginalAction;
                     data.scroll = 0;
                     copyFeedback_.clear();
                     RebuildSelection(data);
@@ -1115,42 +1115,13 @@ void Overlay::ToolbarAction(int action) {
             return;
         }
         aiHighlight_ = false;
-        const int sourceMode = (data.mode == 3 && data.ai) ? 3 : (data.mode == 1 ? data.lastTranslationMode : 0);
-        const auto& sourceBlock = (sourceMode == 3 && data.ai) ? *data.ai : data.block;
-        if (action == 0 && data.block.positioned.empty() && data.block.sourceResult && data.block.image) {
+        if (action == OverlayAction && data.block.positioned.empty() && data.block.sourceResult &&
+            data.block.image) {
             data.block.positioned =
                 LayoutPositioned(*data.block.sourceResult, *data.block.image, data.settings, data.dpi);
         }
-        if (action == 2 && (!data.reading || data.readingSourceMode != sourceMode)) {
-            const auto palette = ResolveOverlayPalette();
-            auto rect = data.block.screen;
-            rect.right = rect.left + std::max(Width(rect), MulDiv(560, data.dpi, 96));
-            rect.bottom = rect.top + std::max(Height(rect), MulDiv(420, data.dpi, 96));
-            auto readingWork = data.block.workArea;
-            readingWork.bottom -= std::min(MulDiv(72, data.dpi, 96), Height(readingWork) / 4);
-            rect = Fit(rect, readingWork);
-            auto options = data.settings;
-            options.spatialOverlay = false;
-            options.outlineWidth = 0;
-            options.textColor = palette.textPrimary;
-            options.autoFont = false;
-            options.fontSize = data.settings.autoFont ? 16 : data.settings.fontSize;
-            Image paper{1, 1,
-                        {static_cast<unsigned char>((palette.surface >> 16) & 0xFF),
-                         static_cast<unsigned char>((palette.surface >> 8) & 0xFF),
-                         static_cast<unsigned char>((palette.surface & 0xFF)), 255}};
-            TranslationResult result;
-            if (sourceBlock.sourceResult) {
-                result = *sourceBlock.sourceResult;
-            } else {
-                result.segments.push_back({"", Utf8(sourceBlock.text), {0, 0, 1000, 1000}});
-            }
-            Monitor monitor{L"reading", data.block.workArea, data.dpi};
-            data.reading = BuildOverlay(result, paper, rect, monitor, options, false).front();
-            data.readingSourceMode = sourceMode;
-        }
         data.mode = action;
-        if (action == 0 || action == 3)
+        if (action == OverlayAction || action == AiVisionAction)
             data.lastTranslationMode = action;
         data.scroll = 0;
         warning_.clear();
@@ -1176,10 +1147,8 @@ void Overlay::ShowAiResult(OverlayBlock block) {
     warning_.clear();
     copyFeedback_.clear();
     data.ai = std::move(block);
-    data.reading.reset();
-    data.readingSourceMode = -1;
-    data.mode = 3;
-    data.lastTranslationMode = 3;
+    data.mode = AiVisionAction;
+    data.lastTranslationMode = AiVisionAction;
     data.scroll = 0;
     RebuildSelection(data);
     Render(data);
@@ -1564,7 +1533,7 @@ void Overlay::UpdateShadeHole() {
         if (window->progressFrame)
             continue;
         const auto& active = Active(*window);
-        const bool sharpRect = active.image && window->mode != 2;
+        const bool sharpRect = bool(active.image);
         if (!sharpRect && !window->dragPreview && active.opacity >= 1.f)
             continue;
         RECT hole = active.screen;

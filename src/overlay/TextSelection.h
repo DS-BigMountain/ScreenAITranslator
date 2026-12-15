@@ -28,11 +28,9 @@ struct SelectableItem {
     int columnIndex{-1};
     bool verticalColumn{};
     // True when the underlying glyphs belong to the captured screenshot (Mode 1 original view or
-    // Mode 0/3 kept-original tokens) so highlights paint translucently over the image.
+    // Mode 0/2 kept-original tokens) so highlights paint translucently over the image.
     bool overlayOnImage{};
-    bool readerParagraph{};
     bool joinNoSeparatorWithPrev{};
-    bool paragraphBreakBefore{};
     std::wstring text;
     ComPtr<IDWriteTextLayout> layout;
     // For vertical columns whose DirectWrite layout inserts '\n' between glyphs, maps each logical
@@ -63,7 +61,6 @@ struct SelectableDocument {
 // Build selectable items for each overlay view mode.
 SelectableDocument BuildTranslatedSelectableItems(const OverlayBlock& block, const Settings& settings, UINT dpi);
 SelectableDocument BuildOriginalSelectableItems(const OverlayBlock& block, const Settings& settings, UINT dpi);
-SelectableDocument BuildReaderSelectableItems(const OverlayBlock& block);
 
 // Pure placement geometry for the dynamic floating "Copy" button in screen coordinates.
 RECT PlaceCopyButtonBounds(RECT selectionScreenRect, RECT workArea, std::optional<RECT> toolbarRect,
@@ -112,7 +109,7 @@ class TextSelection {
 
 public:
     void SetDocument(SelectableDocument doc);
-    void SyncScroll(const OverlayBlock& block, int mode, float readerScroll);
+    void SyncScroll(const OverlayBlock& block, int mode);
     void Clear();
     bool SelectAll();
 

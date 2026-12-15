@@ -1331,7 +1331,7 @@ void SettingsWindow::ApplyUiLanguage() {
         .Text(Tr(L"译文将覆盖在此处  Aa 123", L"Translated overlay text  Aa 123"));
     ui_->Get<TextBlock>(L"FontTitle").Text(Tr(L"显示字体", L"Display Font"));
     ui_->Get<TextBlock>(L"FontNote")
-        .Text(Tr(L"设置原位覆盖译文与全文阅读面板的字体。", L"Font used for overlay blocks and reader view."));
+        .Text(Tr(L"设置原位覆盖译文的显示字体。", L"Font used for in-place translated overlay text."));
     if (ui_->refreshFontItems)
         ui_->refreshFontItems();
     ui_->Get<TextBlock>(L"AutoFontTitle").Text(Tr(L"自动匹配原文字号", L"Auto-match source font size"));

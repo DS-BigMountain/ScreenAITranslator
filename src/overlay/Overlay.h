@@ -59,13 +59,6 @@ struct PositionedText {
     std::vector<RECT> detectedLines;
     std::vector<EraseRow> eraseLines{};
 };
-struct OverlayParagraph {
-    std::wstring text;
-    ComPtr<IDWriteTextLayout> layout;
-    RECT rect{};
-    bool heading{};
-    float fontSize{};
-};
 struct OverlayBlock {
     RECT screen{};
     COLORREF background{};
@@ -75,7 +68,6 @@ struct OverlayBlock {
     ComPtr<IDWriteTextLayout> layout;
     RECT viewport{}, closeButton{};
     float contentHeight{};
-    std::vector<OverlayParagraph> paragraphs;
     std::shared_ptr<const Image> image;
     std::shared_ptr<const TranslationResult> sourceResult;
     std::vector<PositionedText> positioned;
@@ -88,7 +80,6 @@ class Overlay {
     struct DragState {
         POINT start{};
         RECT region{}, view{};
-        std::optional<RECT> reading;
         bool moved{};
     };
     struct WindowData {
@@ -101,10 +92,9 @@ class Overlay {
         Settings settings;
         UINT dpi{96};
         float scroll{};
+        // 0 = OCR overlay translation, 1 = Original image, 2 = AI Vision translation
         int mode{};
         int lastTranslationMode{};
-        int readingSourceMode{-1};
-        std::optional<OverlayBlock> reading;
         std::optional<OverlayBlock> ai;
         std::optional<DragState> drag;
         std::unique_ptr<TextSelection> selection;

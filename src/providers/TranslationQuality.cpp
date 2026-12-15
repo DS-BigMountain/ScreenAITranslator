@@ -209,6 +209,45 @@ bool HasCommonEnglishWord(std::string_view text) {
     return check();
 }
 
+bool IsRepetitiveAsciiNoise(std::string_view text, const ScriptCounts& sc) {
+    // Only filter pure ASCII-Latin gibberish dominated by a single long repeated character
+    // (such as LED/ASCII-art OCR streaks like "SSSSSSS" or "55SSSSSSSSSSS"), while leaving
+    // expressive exclamations/onomatopoeia (e.g. "NOOOOO", "AAAAH", "wwwww", "ZZZZZ") intact.
+    if (sc.latinAscii < 5 || sc.totalLetters() != sc.latinAscii || HasCommonEnglishWord(text))
+        return false;
+    size_t counts[26]{};
+    char prev = 0;
+    size_t run = 0;
+    size_t maxRun = 0;
+    char maxRunChar = 0;
+    for (unsigned char raw : text) {
+        if (raw < 128 && std::isalpha(raw)) {
+            const char lower = static_cast<char>(std::tolower(raw));
+            ++counts[lower - 'a'];
+            run = (lower == prev) ? (run + 1) : 1;
+            prev = lower;
+            if (run > maxRun) {
+                maxRun = run;
+                maxRunChar = lower;
+            }
+        } else {
+            prev = 0;
+            run = 0;
+        }
+    }
+    if (!maxRunChar)
+        return false;
+    constexpr std::string_view kExpressive = "aeouwhmrz";
+    if (kExpressive.find(maxRunChar) != std::string_view::npos)
+        return false;
+    const size_t minRun = (maxRunChar == 'i') ? 6 : 5;
+    if (maxRun < minRun)
+        return false;
+    const size_t dominantCount = counts[maxRunChar - 'a'];
+    return dominantCount * 10 >= sc.latinAscii * 7 ||
+           (maxRun >= 7 && dominantCount * 100 >= sc.latinAscii * 65);
+}
+
 bool HasHan(const std::wstring& text) {
     return std::any_of(text.begin(), text.end(), [](wchar_t ch) { return ch >= 0x3400 && ch <= 0x9fff; });
 }
@@ -261,10 +300,12 @@ TranslationPartition PartitionRegionsForTranslation(const std::vector<TextRegion
 
     auto shouldSkip = [&](const TextRegion& region, const ScriptCounts& sc) -> bool {
         // 1. Language-neutral tokens (pure numbers, timestamps, punctuation, symbols, standalone URLs,
-        //    social @handles, and isolated single-letter ASCII icon OCR noise without digits).
+        //    social @handles, isolated single-letter ASCII icon OCR noise, and repetitive ASCII streaks).
         if (sc.totalLetters() == 0 || IsStandaloneUrl(region.text) || IsStandaloneHandle(region.text))
             return true;
         if (sc.totalLetters() == 1 && sc.latinAscii == 1 && !sc.hasDigit)
+            return true;
+        if (IsRepetitiveAsciiNoise(region.text, sc))
             return true;
 
         const bool onlyHan = sc.han > 0 && sc.totalLetters() == sc.han;

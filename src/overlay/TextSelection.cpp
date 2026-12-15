@@ -861,54 +861,6 @@ SelectableDocument BuildOriginalSelectableItems(const OverlayBlock& block, const
     return doc;
 }
 
-SelectableDocument BuildReaderSelectableItems(const OverlayBlock& block) {
-    SelectableDocument doc;
-    const D2D1_RECT_F clip = D2D1::RectF(float(block.viewport.left), float(block.viewport.top),
-                                         float(block.viewport.right), float(block.viewport.bottom));
-    if (!block.paragraphs.empty()) {
-        int groupId = 1;
-        for (size_t i = 0; i < block.paragraphs.size(); ++i) {
-            const auto& para = block.paragraphs[i];
-            if (!para.layout || para.text.empty())
-                continue;
-            SelectableItem item;
-            item.groupId = groupId++;
-            item.readerParagraph = true;
-            item.paragraphBreakBefore = (i > 0);
-            item.text = para.text;
-            item.layout = para.layout;
-            item.baseOrigin = D2D1::Point2F(float(para.rect.left), float(para.rect.top));
-            item.origin = item.baseOrigin;
-            item.baseBounds = D2D1::RectF(float(para.rect.left), float(para.rect.top),
-                                          float(para.rect.right), float(para.rect.bottom));
-            item.bounds = item.baseBounds;
-            item.clipRect = clip;
-            item.hasClip = true;
-            doc.items.push_back(std::move(item));
-        }
-        return doc;
-    }
-    if (block.layout && !block.text.empty()) {
-        DWRITE_TEXT_METRICS m{};
-        block.layout->GetMetrics(&m);
-        SelectableItem item;
-        item.groupId = 1;
-        item.readerParagraph = true;
-        item.text = block.text;
-        item.layout = block.layout;
-        item.baseOrigin = D2D1::Point2F(float(block.viewport.left), float(block.viewport.top));
-        item.origin = item.baseOrigin;
-        item.baseBounds = D2D1::RectF(float(block.viewport.left), float(block.viewport.top),
-                                      float(block.viewport.right),
-                                      float(block.viewport.top) + std::max(float(Height(block.viewport)), m.height));
-        item.bounds = item.baseBounds;
-        item.clipRect = clip;
-        item.hasClip = true;
-        doc.items.push_back(std::move(item));
-    }
-    return doc;
-}
-
 RECT PlaceCopyButtonBounds(RECT selectionScreenRect, RECT workArea, std::optional<RECT> toolbarRect,
                            int buttonWidth, int buttonHeight, int gap) {
     const int w = std::min(std::max(1, buttonWidth), std::max(1, int(Width(workArea))));
@@ -969,20 +921,8 @@ void TextSelection::SetDocument(SelectableDocument doc) {
     Clear();
 }
 
-void TextSelection::SyncScroll(const OverlayBlock& block, int mode, float readerScroll) {
-    if (mode == 2) {
-        const D2D1_RECT_F clip = D2D1::RectF(float(block.viewport.left), float(block.viewport.top),
-                                             float(block.viewport.right), float(block.viewport.bottom));
-        for (auto& item : items_) {
-            item.origin = D2D1::Point2F(item.baseOrigin.x, item.baseOrigin.y - readerScroll);
-            item.bounds = D2D1::RectF(item.baseBounds.left, item.baseBounds.top - readerScroll,
-                                      item.baseBounds.right, item.baseBounds.bottom - readerScroll);
-            item.clipRect = clip;
-            item.hasClip = true;
-        }
-        return;
-    }
-    if (mode == 0 || mode == 3) {
+void TextSelection::SyncScroll(const OverlayBlock& block, int mode) {
+    if (mode == 0 || mode == 2) {
         for (auto& item : items_) {
             if (item.positionedIndex < 0 || size_t(item.positionedIndex) >= block.positioned.size())
                 continue;
@@ -1582,8 +1522,6 @@ std::wstring TextSelection::SelectedText() const {
                     items_[size_t(i - 1)].groupId == item.groupId) {
                     if (IsAsciiAlnum(piece.back()) && IsAsciiAlnum(seg.front()))
                         piece += L' ';
-                } else if (item.readerParagraph && item.paragraphBreakBefore) {
-                    piece += L"\n\n";
                 } else {
                     piece += L'\n';
                 }

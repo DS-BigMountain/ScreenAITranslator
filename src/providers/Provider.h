@@ -12,12 +12,13 @@ bool HasRecognizedText(const std::vector<TextRegion>& regions);
 int EffectiveTranslationMode(const Settings& options);
 Settings SelectTranslationConnection(const Settings& options);
 TranslationResult ParseTranslation(const std::string& json, const std::vector<TextRegion>& regions = {},
-                                   bool textOnly = false, VisionCoordinates coordinates = {});
+                                   bool textOnly = false, VisionCoordinates coordinates = {},
+                                   bool allowAllEmpty = false);
 nlohmann::json TranslationSchema(bool located = false, bool textOnly = false,
                                  VisionCoordinates coordinates = {});
 nlohmann::json BuildRequest(const std::string& imageBase64, const std::vector<ContextItem>& context,
                             const Settings& options, bool strict, const std::vector<TextRegion>& regions = {},
-                            const std::vector<int>& repairIds = {});
+                            const std::vector<int>& repairIds = {}, bool retryNonEmpty = false);
 class ITranslationProvider {
 public:
     virtual ~ITranslationProvider() = default;

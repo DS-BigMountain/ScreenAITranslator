@@ -87,6 +87,8 @@ const char* ErrorReason(const AppError& error) noexcept {
         return "incomplete_response";
     if (text.find("缺失") != text.npos || text.find("missing") != text.npos)
         return "missing_regions";
+    if (text.find("未返回有效译文") != text.npos || text.find("no translated text") != text.npos)
+        return "empty_translation";
     if (error.stage == "Parsing")
         return "invalid_response";
     if (error.stage == "Authentication")
