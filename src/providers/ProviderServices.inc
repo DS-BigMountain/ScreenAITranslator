@@ -47,8 +47,9 @@ std::string ModelPath(const std::string& model) {
 }
 Json NativeLlmBody(ApiProtocol protocol, const std::string& image, const std::vector<ContextItem>& context,
                    const Settings& s, const std::vector<TextRegion>& regions,
-                   const std::vector<int>& repairIds = {}, bool retryNonEmpty = false) {
-    auto compatible = BuildRequest(image, context, s, false, regions, repairIds, retryNonEmpty);
+                   const std::vector<int>& repairIds = {}, bool retryNonEmpty = false,
+                   bool retryFormat = false) {
+    auto compatible = BuildRequest(image, context, s, false, regions, repairIds, retryNonEmpty, retryFormat);
     auto system = compatible["messages"][0]["content"].get<std::string>();
     auto content = compatible["messages"][1]["content"];
     bool textOnly = content.is_string();
@@ -192,10 +193,11 @@ public:
                 CoverageRepair coverage;
                 int batchCalls = 0;
                 bool retryNonEmpty = false;
+                bool retryFormat = false;
                 for (int retry = 0;; ++retry) {
                     try {
                         auto body = NativeLlmBody(protocol_, image, context, s, batch, coverage.missing,
-                                                  retryNonEmpty);
+                                                  retryNonEmpty, retryFormat);
                         auto result = ParseTranslation(
                             NativeContent(protocol_, post(body, path, token, &batchCalls)), batch,
                             s.translationMode == TranslationOcrText,
@@ -214,6 +216,8 @@ public:
                         const bool emptyRetry = IsEmptyTranslationError(error);
                         if (emptyRetry)
                             retryNonEmpty = true;
+                        else if (coverage.missing.empty())
+                            retryFormat = true;
                         DiagnosticEvent(
                             "retry",
                             {{"reason",

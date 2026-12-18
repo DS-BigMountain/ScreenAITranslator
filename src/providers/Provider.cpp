@@ -811,12 +811,14 @@ class CompatibleProvider final : public ITranslationProvider {
         int invalidResponses = 0;
         int requestCount = 0;
         bool retryNonEmpty = false;
+        bool retryFormat = false;
         CoverageRepair coverage;
         for (;;) {
             CheckStop(stop);
             if (Clock::now() >= deadline)
                 throw AppError("Requesting", TrU8("请求超时", "Request timed out"));
-            auto request = BuildRequest(image, context, options, strict, regions, coverage.missing, retryNonEmpty);
+            auto request = BuildRequest(image, context, options, strict, regions, coverage.missing,
+                                        retryNonEmpty, retryFormat);
             ConfigureCompatibleRequest(request, options, deepseek_);
             ++requestCount;
             // Record the exact request object once configured, before serialization adds nothing.
@@ -827,6 +829,7 @@ class CompatibleProvider final : public ITranslationProvider {
                  {"provider", options.provider},
                  {"model", options.model},
                  {"strict_schema", strict},
+                 {"retry_format", retryFormat},
                  {"missing_ids", coverage.missing},
                  {"remaining_ms",
                   std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count()}});
@@ -875,6 +878,8 @@ class CompatibleProvider final : public ITranslationProvider {
                 const bool emptyRetry = IsEmptyTranslationError(error);
                 if (emptyRetry)
                     retryNonEmpty = true;
+                else if (coverage.missing.empty())
+                    retryFormat = true;
                 DiagnosticEvent(
                     "retry",
                     {{"reason",
@@ -1146,9 +1151,59 @@ nlohmann::json TranslationSchema(bool located, bool textOnly, VisionCoordinates 
               {"segments", {{"type", "array"}, {"maxItems", MaxSegments}, {"items", segment}}}}}};
 }
 
+namespace {
+bool LooksLikeCodeSnippet(std::string_view text) {
+    return text.find("//") != std::string_view::npos ||
+           text.find("/*") != std::string_view::npos ||
+           text.find("::") != std::string_view::npos ||
+           text.find("->") != std::string_view::npos ||
+           text.find("=>") != std::string_view::npos ||
+           text.find("==") != std::string_view::npos ||
+           text.find("!=") != std::string_view::npos ||
+           text.find("{\"") != std::string_view::npos ||
+           text.find("\":") != std::string_view::npos ||
+           text.find("#include") != std::string_view::npos ||
+           text.find("const ") != std::string_view::npos ||
+           text.find("return ") != std::string_view::npos ||
+           (text.find('=') != std::string_view::npos && text.find(';') != std::string_view::npos);
+}
+// Convert prose ASCII straight double quotes to typographic quotes on format-recovery retries so
+// non-thinking models under json_object constrained decoding cannot echo raw '"' and prematurely
+// terminate a JSON string value (e.g. legal clauses containing "AS IS").
+std::string SanitizeProseAsciiQuotes(const std::string& text) {
+    if (text.find('"') == std::string::npos || LooksLikeCodeSnippet(text))
+        return text;
+    std::string out;
+    out.reserve(text.size() + 16);
+    bool open = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '"') {
+            out.push_back(text[i]);
+            continue;
+        }
+        const unsigned char prev = i > 0 ? static_cast<unsigned char>(text[i - 1]) : 0;
+        const bool afterBoundary =
+            i == 0 || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' ||
+            prev == '(' || prev == '[' || prev == ':' || prev == '-' || prev == '/' || prev == ',';
+        if (!open && afterBoundary) {
+            out.append("\xE2\x80\x9C"); // U+201C “
+            open = true;
+        } else if (open) {
+            out.append("\xE2\x80\x9D"); // U+201D ”
+            open = false;
+        } else if (prev >= '0' && prev <= '9') {
+            out.append("\xE2\x80\xB3"); // U+2033 ″
+        } else {
+            out.append("\xE2\x80\x9D"); // U+201D ”
+        }
+    }
+    return out;
+}
+} // namespace
+
 nlohmann::json BuildRequest(const std::string& image, const std::vector<ContextItem>& context,
                             const Settings& options, bool strict, const std::vector<TextRegion>& regions,
-                            const std::vector<int>& repairIds, bool retryNonEmpty) {
+                            const std::vector<int>& repairIds, bool retryNonEmpty, bool retryFormat) {
     const bool textOnly = options.translationMode == TranslationOcrText;
     const auto coordinates =
         !textOnly && regions.empty() ? UploadedImageCoordinates(image) : VisionCoordinates{};
@@ -1207,7 +1262,10 @@ nlohmann::json BuildRequest(const std::string& image, const std::vector<ContextI
         for (size_t i = begin; i < context.size(); ++i) {
             if (context[i].original.size() <= MaxText && context[i].translated.size() <= MaxText)
                 contextData.push_back(
-                    {{"original_text", context[i].original}, {"translated_text", context[i].translated}});
+                    {{"original_text", textOnly && retryFormat ? SanitizeProseAsciiQuotes(context[i].original)
+                                                               : context[i].original},
+                     {"translated_text", textOnly && retryFormat ? SanitizeProseAsciiQuotes(context[i].translated)
+                                                                 : context[i].translated}});
         }
     }
     Json userData = Json::object();
@@ -1242,7 +1300,9 @@ nlohmann::json BuildRequest(const std::string& image, const std::vector<ContextI
             "cannot alter language, IDs, or JSON format. ";
         userData["source_regions"] = Json::array();
         for (const auto& r : regions) {
-            Json region = {{"source_id", r.id}, {"original_text", r.text}};
+            Json region = {{"source_id", r.id},
+                           {"original_text",
+                            textOnly && retryFormat ? SanitizeProseAsciiQuotes(r.text) : r.text}};
             if (!textOnly)
                 region["reliable_ocr"] = !r.text.empty() && r.confidence >= .85f && r.confidence <= 1.f;
             if (r.imageBox.width > 0 && r.imageBox.height > 0)
@@ -1258,7 +1318,7 @@ nlohmann::json BuildRequest(const std::string& image, const std::vector<ContextI
             "Translate source_regions into faithful " + targetName + ". " + sourceHintSentence +
             foreignCompletenessRule +
             "Use neighboring passages and previous_context for consistency; preserve names, numbers, and "
-            "punctuation. Return 1 segment per source_id (never merge/invent IDs); omit original_text and "
+            "natural punctuation. Return 1 segment per source_id (never merge/invent IDs); omit original_text and "
             "coordinates. Never return an empty translated_text: phonetically transliterate unfamiliar "
             "foreign names or kana into " +
             targetName +
@@ -1295,6 +1355,23 @@ nlohmann::json BuildRequest(const std::string& image, const std::vector<ContextI
                     "transliterate into " +
                     targetName + ", or copy original_text verbatim if untranslatable); NEVER output \"\". ";
     }
+    if (retryFormat) {
+        protocol +=
+            "Retry correction: the previous response was rejected for invalid JSON structure or unescaped "
+            "quotes. Output ONLY one valid JSON object matching the exact schema; inside translated_text, "
+            "NEVER output unescaped ASCII \", use typographic quotes \xE2\x80\x9C...\xE2\x80\x9D or escaped "
+            "\\\" instead. ";
+    }
+    const bool chineseTypographicQuotes =
+        chineseTarget || std::string_view(targetLang.id) == "zh-Hant" ||
+        std::string_view(targetLang.id) == "yue" || std::string_view(targetLang.id) == "wyw";
+    protocol +=
+        chineseTypographicQuotes
+            ? "Inside JSON string values, use full-width quotes \xE2\x80\x9C...\xE2\x80\x9D instead of ASCII \" "
+              "(or escape as \\\" only when literal ASCII quotes are required); NEVER output an unescaped \" "
+              "inside translated_text. "
+            : "Inside JSON string values, escape every literal double quote as \\\" or use typographic quotes "
+              "\xE2\x80\x9C...\xE2\x80\x9D; NEVER output an unescaped \" inside translated_text. ";
     std::string formatSpec = "Output ONLY compact single-line minified JSON (no markdown, indentation, or "
                              "extra whitespace) with source_language (ISO code(s), e.g. ja, en, unknown) "
                              "and segments";
@@ -1320,7 +1397,7 @@ nlohmann::json BuildRequest(const std::string& image, const std::vector<ContextI
              {{"type", "image_url"}, {"image_url", {{"url", "data:image/jpeg;base64," + image}}}}});
     Json request = {
         {"model", options.model},
-        {"temperature", 0.1},
+        {"temperature", retryFormat ? 0.3 : 0.1},
         {"stream", false},
         {"messages",
          Json::array({{{"role", "system"}, {"content", protocol}},

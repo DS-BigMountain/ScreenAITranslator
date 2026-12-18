@@ -102,6 +102,31 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
                     bg = rbg;
                     bb = rbb;
                 }
+            } else if (*mode < sampled * .50) {
+                // On narrow steep gradients, the 2 px top/bottom exterior ring spreads across multiple
+                // histogram bins too; its per-channel median still recovers the true backdrop.
+                std::vector<int> rR, rG, rB;
+                for (int y = y0; y < y1; ++y) {
+                    if (y >= box.top && y < box.bottom)
+                        continue;
+                    for (int x = x0; x < x1; ++x) {
+                        const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                        rR.push_back(p[2]);
+                        rG.push_back(p[1]);
+                        rB.push_back(p[0]);
+                    }
+                }
+                if (rR.size() >= 8) {
+                    const size_t mid = rR.size() / 2;
+                    std::nth_element(rR.begin(), rR.begin() + mid, rR.end());
+                    std::nth_element(rG.begin(), rG.begin() + mid, rG.end());
+                    std::nth_element(rB.begin(), rB.begin() + mid, rB.end());
+                    if (std::abs(br - rR[mid]) + std::abs(bg - rG[mid]) + std::abs(bb - rB[mid]) > 72) {
+                        br = rR[mid];
+                        bg = rG[mid];
+                        bb = rB[mid];
+                    }
+                }
             }
         }
     }
@@ -143,8 +168,8 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
     const int boxWidth = int(Width(box)), boxHeight = int(Height(box));
     // Wide passages across monitor photos or gradient cards shift their backdrop smoothly from left to
     // right, so a single global mode treats half the surface as ink. Measure per-tile backdrops first.
-    constexpr int kTileWidth = 96;
-    const int numTiles = boxWidth > 128 ? std::max(1, (boxWidth + kTileWidth - 1) / kTileWidth) : 1;
+    constexpr int kTileWidth = 64;
+    const int numTiles = boxWidth > 64 ? std::max(1, (boxWidth + kTileWidth - 1) / kTileWidth) : 1;
     struct TileBackdrop {
         int r{}, g{}, b{};
         bool reliable{};
@@ -152,6 +177,7 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
     std::vector<TileBackdrop> tiles(size_t(numTiles), {br, bg, bb, reliableBackdrop});
     if (numTiles > 1) {
         std::array<size_t, 4096> tileHist{};
+        std::array<size_t, 4096> tileRingHist{};
         for (int t = 0; t < numTiles; ++t) {
             const int tx0 = box.left + t * kTileWidth;
             const int tx1 = std::min<int>(box.right, tx0 + kTileWidth);
@@ -165,10 +191,42 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
             if (!tSampled)
                 continue;
             const auto tMode = std::max_element(tileHist.begin(), tileHist.end());
-            const int tb = int(tMode - tileHist.begin());
-            const int tbr = ((tb >> 8) & 15) * 16 + 8;
-            const int tbg = ((tb >> 4) & 15) * 16 + 8;
-            const int tbb = (tb & 15) * 16 + 8;
+            int tb = int(tMode - tileHist.begin());
+            int tbr = ((tb >> 8) & 15) * 16 + 8;
+            int tbg = ((tb >> 4) & 15) * 16 + 8;
+            int tbb = (tb & 15) * 16 + 8;
+            // Check the immediate 2 px top/bottom exterior strips above and below this tile so a dense
+            // white heading on a dark gradient never hijacks the tile's background mode.
+            tileRingHist.fill(0);
+            size_t tRingSampled = 0;
+            const int ryTop0 = std::max(0, int(box.top) - 2);
+            const int ryBot1 = std::min(image.height, int(box.bottom) + 2);
+            for (int y = ryTop0; y < box.top; ++y)
+                for (int x = tx0; x < tx1; x += step) {
+                    ++tileRingHist[key(&image.bgra[(size_t(y) * image.width + x) * 4])];
+                    ++tRingSampled;
+                }
+            for (int y = box.bottom; y < ryBot1; ++y)
+                for (int x = tx0; x < tx1; x += step) {
+                    ++tileRingHist[key(&image.bgra[(size_t(y) * image.width + x) * 4])];
+                    ++tRingSampled;
+                }
+            if (tRingSampled >= 8) {
+                const auto trMode = std::max_element(tileRingHist.begin(), tileRingHist.end());
+                if (*trMode >= tRingSampled * .45) {
+                    const int trb = int(trMode - tileRingHist.begin());
+                    const int trbr = ((trb >> 8) & 15) * 16 + 8;
+                    const int trbg = ((trb >> 4) & 15) * 16 + 8;
+                    const int trbb = (trb & 15) * 16 + 8;
+                    if (*tMode < tSampled * .55 &&
+                        std::abs(tbr - trbr) + std::abs(tbg - trbg) + std::abs(tbb - trbb) > 72) {
+                        tb = trb;
+                        tbr = trbr;
+                        tbg = trbg;
+                        tbb = trbb;
+                    }
+                }
+            }
             std::array<std::array<size_t, 256>, 3> tCh{};
             size_t tBgCount = 0;
             for (int y = box.top; y < box.bottom; y += step)
@@ -180,7 +238,7 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
                         ++tBgCount;
                     }
                 }
-            if (tBgCount >= tSampled * .45) {
+            if (tBgCount >= tSampled * .35) {
                 std::array<int, 3> tMed{};
                 for (int c = 0; c < 3; ++c) {
                     size_t acc = 0;
@@ -193,10 +251,66 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
                     }
                 }
                 tiles[size_t(t)] = {tMed[2], tMed[1], tMed[0], true};
+            } else if (tRingSampled >= 8) {
+                // Tile interior is dominated by dense bold glyphs on a gradient; recover exact backdrop from
+                // the clean 2 px top/bottom perimeter strip directly bordering this tile.
+                std::array<std::array<size_t, 256>, 3> rCh{};
+                size_t rBgCount = 0;
+                for (int y = ryTop0; y < ryBot1; ++y) {
+                    if (y >= box.top && y < box.bottom)
+                        continue;
+                    for (int x = tx0; x < tx1; x += step) {
+                        const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                        if (std::abs(int(p[2]) - tbr) + std::abs(int(p[1]) - tbg) + std::abs(int(p[0]) - tbb) < 48) {
+                            for (int c = 0; c < 3; ++c)
+                                ++rCh[c][p[c]];
+                            ++rBgCount;
+                        }
+                    }
+                }
+                if (rBgCount >= tRingSampled * .45) {
+                    std::array<int, 3> rMed{};
+                    for (int c = 0; c < 3; ++c) {
+                        size_t acc = 0;
+                        for (int v = 0; v < 256; ++v) {
+                            acc += rCh[c][v];
+                            if (acc >= (rBgCount + 1) / 2) {
+                                rMed[c] = v;
+                                break;
+                            }
+                        }
+                    }
+                    tiles[size_t(t)] = {rMed[2], rMed[1], rMed[0], true};
+                }
+            }
+        }
+        // On a wide horizontal gradient, uniform white glyphs all collapse into one histogram bin while
+        // the backdrop spreads across many bins, hijacking the global (br, bg, bb) mode. Recover the true
+        // global backdrop reference from the median of reliable per-tile backdrops.
+        std::vector<int> tR, tG, tB;
+        for (const auto& t : tiles)
+            if (t.reliable) {
+                tR.push_back(t.r);
+                tG.push_back(t.g);
+                tB.push_back(t.b);
+            }
+        if (tR.size() * 2 >= size_t(numTiles)) {
+            std::sort(tR.begin(), tR.end());
+            std::sort(tG.begin(), tG.end());
+            std::sort(tB.begin(), tB.end());
+            const int mr = tR[tR.size() / 2], mg = tG[tG.size() / 2], mb = tB[tB.size() / 2];
+            if (!reliableBackdrop ||
+                std::abs(br - mr) + std::abs(bg - mg) + std::abs(bb - mb) > 72) {
+                br = mr;
+                bg = mg;
+                bb = mb;
+                if (!result.background.has_value())
+                    result.background = RGB(br, bg, bb);
             }
         }
     }
     std::array<size_t, 4096> counts{}, rs{}, gs{}, bs{};
+    std::array<double, 4096> distSums{};
     size_t foreground = 0;
     std::vector<RECT> rows;
     int activeTop = -1, left = box.right, right = box.left, lastRow = -1;
@@ -273,6 +387,7 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
                 rs[k] += p[2];
                 gs[k] += p[1];
                 bs[k] += p[0];
+                distSums[k] += double(localDist);
                 ++foreground;
             }
             if (activeTop < 0)
@@ -348,21 +463,21 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
     // A large heading fills most of its band, which makes the colour vote unreliable. The row geometry
     // measured above still stands in that case, so only the colour hint drops out.
     if (foreground >= 2 && foreground <= size_t(Width(box)) * Height(box) * .85) {
+        auto binDistance = [&](int i) {
+            if (numTiles > 1)
+                return distSums[i] / double(counts[i]);
+            return std::abs(double(rs[i]) / counts[i] - br) + std::abs(double(gs[i]) / counts[i] - bg) +
+                   std::abs(double(bs[i]) / counts[i] - bb);
+        };
         double maxDistance = 0;
         for (int i = 0; i < 4096; ++i)
-            if (counts[i] >= 2) {
-                const double distance = std::abs(double(rs[i]) / counts[i] - br) +
-                                        std::abs(double(gs[i]) / counts[i] - bg) +
-                                        std::abs(double(bs[i]) / counts[i] - bb);
-                maxDistance = std::max(maxDistance, distance);
-            }
+            if (counts[i] >= 2)
+                maxDistance = std::max(maxDistance, binDistance(i));
         double best = 0;
         int selected = -1;
         for (int i = 0; i < 4096; ++i)
             if (counts[i] >= 2) {
-                const double distance = std::abs(double(rs[i]) / counts[i] - br) +
-                                        std::abs(double(gs[i]) / counts[i] - bg) +
-                                        std::abs(double(bs[i]) / counts[i] - bb);
+                const double distance = binDistance(i);
                 if (distance < maxDistance * .58)
                     continue;
                 const double weight = double(counts[i]) * distance * distance * distance;
@@ -573,6 +688,130 @@ bool IsVerticalSource(const std::vector<RECT>& lines, const RECT& box) {
     }
     return tall >= 1 && tall * 2 >= lines.size() && maxH * 10 >= Height(box) * 6;
 }
+// Map horizontal CJK brackets, dashes, and ellipses to Unicode Vertical Presentation Forms for
+// upright vertical columns while preserving exact 1:1 UTF-16 length for text-selection mapping.
+wchar_t VerticalPresentationForm(wchar_t ch) {
+    switch (ch) {
+    case L'(':
+    case 0xFF08:
+        return 0xFE35; // ︵
+    case L')':
+    case 0xFF09:
+        return 0xFE36; // ︶
+    case 0x300C:
+    case 0x201C: // “ -> ﹁ (official vertical CJK quote form)
+        return 0xFE41; // 「 -> ﹁
+    case 0x300D:
+    case 0x201D: // ” -> ﹂
+        return 0xFE42; // 」 -> ﹂
+    case 0x300E:
+    case 0x2018: // ‘ -> ﹃
+        return 0xFE43; // 『 -> ﹃
+    case 0x300F:
+    case 0x2019: // ’ -> ﹄
+        return 0xFE44; // 』 -> ﹄
+    case 0x3010:
+        return 0xFE3B; // 【 -> ︻
+    case 0x3011:
+        return 0xFE3C; // 】 -> ︼
+    case 0x300A:
+        return 0xFE3D; // 《 -> ︽
+    case 0x300B:
+        return 0xFE3E; // 》 -> ︾
+    case 0x3008:
+        return 0xFE3F; // 〈 -> ︿
+    case 0x3009:
+        return 0xFE40; // 〉 -> ﹀
+    case 0x2014: // —
+    case 0x2500: // ─
+    case 0x30FC: // ー
+        return 0xFE31; // ︱
+    case 0x2026: // …
+        return 0x22EE; // ⋮
+    case 0xFF5E: // ～
+    case L'~':
+        return 0xFE34; // ︴
+    default:
+        return ch;
+    }
+}
+// Decide whether translated text may be typeset as upright stacked vertical-rl CJK columns.
+// Alphabetic (Latin/Cyrillic/Greek), RTL cursive (Arabic/Hebrew), and complex-cluster scripts
+// (Thai/Devanagari/Indic/Southeast Asian) must never be stacked letter-by-letter vertically.
+// Modern Korean prefers horizontal reflow in roomy containers and stacks upright only inside
+// tightly constrained single vertical strips.
+bool CanStackUprightVertically(std::wstring_view text, std::string_view targetLang,
+                               bool narrowConstrainedStrip) {
+    size_t cjk = 0, hangul = 0, alpha = 0, rtlOrComplex = 0;
+    for (wchar_t ch : text) {
+        if ((ch >= 0x3400 && ch <= 0x4DBF) || (ch >= 0x4E00 && ch <= 0x9FFF) ||
+            (ch >= 0xF900 && ch <= 0xFAFF) || (ch >= 0x3041 && ch <= 0x30FF) ||
+            (ch >= 0x31F0 && ch <= 0x31FF) || (ch >= 0x3100 && ch <= 0x312F)) {
+            ++cjk;
+        } else if ((ch >= 0xAC00 && ch <= 0xD7AF) || (ch >= 0x1100 && ch <= 0x11FF) ||
+                   (ch >= 0x3130 && ch <= 0x318F)) {
+            ++hangul;
+        } else if ((ch >= 0x0590 && ch <= 0x06FF) || (ch >= 0x0750 && ch <= 0x077F) ||
+                   (ch >= 0x08A0 && ch <= 0x08FF) || (ch >= 0x0900 && ch <= 0x109F) ||
+                   (ch >= 0x1780 && ch <= 0x17FF)) {
+            ++rtlOrComplex;
+        } else if ((ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') ||
+                   (ch >= 0x00C0 && ch <= 0x024F) || (ch >= 0x0370 && ch <= 0x058F) ||
+                   (ch >= 0x10A0 && ch <= 0x10FF) || (ch >= 0x1E00 && ch <= 0x1EFF)) {
+            ++alpha;
+        }
+    }
+    if (rtlOrComplex > 0)
+        return false;
+    const bool cjkVerticalTarget =
+        targetLang == "zh-Hans" || targetLang == "zh-Hant" || targetLang == "ja" ||
+        targetLang == "yue" || targetLang == "wyw";
+    if (cjkVerticalTarget)
+        return cjk > 0 && cjk * 2 >= cjk + alpha;
+    if (targetLang == "ko")
+        return narrowConstrainedStrip && hangul > 0 && hangul * 2 >= hangul + alpha;
+    return false;
+}
+size_t LongestWordChars(std::wstring_view text) {
+    bool hasSpace = false;
+    size_t longest = 0, current = 0;
+    for (wchar_t ch : text) {
+        if (ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n') {
+            hasSpace = true;
+            longest = std::max(longest, current);
+            current = 0;
+        } else if (!IsCombiningMark(static_cast<char32_t>(ch))) {
+            ++current;
+        }
+    }
+    longest = std::max(longest, current);
+    if (!hasSpace && longest > 12)
+        return 4; // Unspaced scripts (Thai, Khmer, Korean without spaces) break at syllable clusters.
+    return std::clamp<size_t>(longest, 3, 12);
+}
+std::wstring ReflowVerticalToHorizontalText(std::wstring text) {
+    std::erase(text, L'\r');
+    std::wstring out;
+    out.reserve(text.size());
+    auto noBreakSpaceScript = [](wchar_t c) {
+        return c >= 0x2E80 || (c >= 0x0E00 && c <= 0x0EFF) || (c >= 0x1780 && c <= 0x17FF);
+    };
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t ch = text[i];
+        if (ch == L'\n') {
+            if (!out.empty() && i + 1 < text.size()) {
+                const wchar_t prev = out.back();
+                const wchar_t next = text[i + 1];
+                if (next != L'\n' && !noBreakSpaceScript(prev) && !noBreakSpaceScript(next) &&
+                    prev != L' ' && next != L' ')
+                    out += L' ';
+            }
+            continue;
+        }
+        out += ch;
+    }
+    return out;
+}
 bool HasSeparateTextLines(const std::string& original) {
     // Completed sentences and bracketed fields are semantic rows, not word wrapping.
     // Keep their line breaks, for example a notice followed by a download-size field.
@@ -777,6 +1016,55 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             continue;
         }
         auto pixels = InspectTextPixels(image, clipped);
+        // Suppress ultra-faint giant diagonal watermarks (e.g. translucent "DRAFT" stamps behind
+        // invoices or forms) so contrast boosting never turns a faint watermark into a solid black glyph.
+        // Sample strictly along the rotated OBB interior outside sibling text boxes so overlapping dark
+        // table rows cannot disguise a faint watermark as high-contrast ink.
+        if (s.obb.valid() && std::abs(s.obb.angleDeg) > 15.f &&
+            std::max(Width(clipped), Height(clipped)) >= 60) {
+            const COLORREF wmBg = pixels.background.value_or(AnalyzeBackground(image, clipped).color);
+            const int bgR = GetRValue(wmBg), bgG = GetGValue(wmBg), bgB = GetBValue(wmBg);
+            const float rad = s.obb.angleDeg * 3.14159265f / 180.f;
+            const float ca = std::cos(rad), sa = std::sin(rad);
+            std::vector<int> deps;
+            deps.reserve(256);
+            const int uSteps = 32, vSteps = 12;
+            for (int iu = 0; iu < uSteps; ++iu) {
+                const float u = (float(iu) / float(uSteps - 1) - 0.5f) * s.obb.width * 0.90f;
+                for (int iv = 0; iv < vSteps; ++iv) {
+                    const float v = (float(iv) / float(vSteps - 1) - 0.5f) * s.obb.height * 0.80f;
+                    const int px = int(std::lround(s.obb.centerX + u * ca - v * sa));
+                    const int py = int(std::lround(s.obb.centerY + u * sa + v * ca));
+                    if (px < 0 || px >= image.width || py < 0 || py >= image.height)
+                        continue;
+                    bool insideSibling = false;
+                    for (size_t j = 0; j < segments.size(); ++j) {
+                        if (j == i)
+                            continue;
+                        const RECT otherR = segments[j].sourcePixels.value_or(MapBox(segments[j].box, image));
+                        if (px >= otherR.left - 2 && px < otherR.right + 2 && py >= otherR.top - 2 &&
+                            py < otherR.bottom + 2) {
+                            insideSibling = true;
+                            break;
+                        }
+                    }
+                    if (insideSibling)
+                        continue;
+                    const auto* p = &image.bgra[(size_t(py) * image.width + px) * 4];
+                    const int dep = std::abs(int(p[2]) - bgR) + std::abs(int(p[1]) - bgG) +
+                                    std::abs(int(p[0]) - bgB);
+                    deps.push_back(dep);
+                }
+            }
+            if (deps.size() >= 24) {
+                std::sort(deps.begin(), deps.end());
+                const int p92 = deps[deps.size() * 92 / 100];
+                if (p92 < 75) {
+                    output[i].suppressed = true;
+                    continue;
+                }
+            }
+        }
         bool measuredParagraph = false;
         if (!s.sourcePixels && segments.size() == 1) {
             auto paragraph = InspectSingleParagraph(image, clipped, s.original);
@@ -799,7 +1087,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         // A vertical column carries its run length in the band and its glyph size in the strip width. The
         // glyph size is what the face follows, so the column takes its own measurement: one strip, or the
         // median strip of a balloon that wraps across several of them.
-        if (IsVerticalSource(s.sourceLines, clipped)) {
+        if (!tiltedObb && IsVerticalSource(s.sourceLines, clipped)) {
             columns[i] = true;
             std::vector<float> widths;
             for (auto line : s.sourceLines)
@@ -822,7 +1110,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             lineHeights[i] = pixels.lineHeight;
         } else if (!columns[i] && !tiltedObb && s.sourcePixels && detectedRows &&
                    pixels.lines.size() == s.sourceLines.size() &&
-                   pixels.lineHeight >= lineHeights[i] * .65f &&
+                   pixels.lineHeight >= lineHeights[i] * (s.sourceLines.size() == 1 ? .48f : .65f) &&
                    pixels.lineHeight <= lineHeights[i] * .95f && !AnalyzeText(s.original).cjk) {
             // The detector tightens its rows to the ink, yet shaded artwork can still hide part of a
             // glyph row. A measurement inside a plausible ink share refines the band; one far outside
@@ -950,6 +1238,8 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
     struct SegmentPrep {
         bool active{};
         bool column{};
+        bool reflowedFromVertical{};
+        bool rotatedSideways{};
         bool hasCore{};
         bool isProse{};
         bool isShortLabel{};
@@ -967,6 +1257,74 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         std::vector<std::wstring> glyphs;
     };
     std::vector<SegmentPrep> preps(output.size());
+    std::vector<RECT> expandedVerticalBoxes;
+    LONG contentLeft = image.width, contentRight = 0;
+    for (size_t k = 0; k < output.size(); ++k) {
+        if ((output[k].suppressed && !output[k].keepOriginal) || !Valid(output[k].sourceRect) || columns[k])
+            continue;
+        if (output[k].obb.valid() && std::abs(output[k].obb.angleDeg) > 4.f)
+            continue;
+        contentLeft = std::min(contentLeft, output[k].sourceRect.left);
+        contentRight = std::max(contentRight, output[k].sourceRect.right);
+    }
+    const bool hasContentFrame =
+        contentRight > contentLeft && (contentRight - contentLeft) >= std::max(120, image.width / 2);
+    std::vector<bool> regionHasRowNeighbor(output.size(), false);
+    for (size_t a = 0; a < output.size(); ++a) {
+        if ((output[a].suppressed && !output[a].keepOriginal) || !Valid(output[a].sourceRect))
+            continue;
+        for (size_t b = a + 1; b < output.size(); ++b) {
+            if ((output[b].suppressed && !output[b].keepOriginal) || !Valid(output[b].sourceRect))
+                continue;
+            if (output[b].sourceRect.top < output[a].sourceRect.bottom + 4 &&
+                output[b].sourceRect.bottom > output[a].sourceRect.top - 4) {
+                regionHasRowNeighbor[a] = true;
+                regionHasRowNeighbor[b] = true;
+            }
+        }
+    }
+    auto hasHorizontalRuleBetween = [&](RECT a, RECT b) -> bool {
+        const LONG topY = std::min(a.bottom, b.bottom);
+        const LONG botY = std::max(a.top, b.top);
+        const LONG x0 = std::max<LONG>(0, std::max(a.left, b.left));
+        const LONG x1 = std::min<LONG>(image.width, std::min(a.right, b.right));
+        if (botY - topY < 3 || x1 - x0 < 40)
+            return false;
+        const int span = int(x1 - x0);
+        for (LONG y = std::max<LONG>(1, topY + 1); y < std::min<LONG>(image.height, botY); ++y) {
+            int edges = 0;
+            for (LONG x = x0; x < x1; ++x) {
+                const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                const auto* pu = &image.bgra[(size_t(y - 1) * image.width + x) * 4];
+                if (std::abs(int(p[2]) - int(pu[2])) + std::abs(int(p[1]) - int(pu[1])) +
+                        std::abs(int(p[0]) - int(pu[0])) >=
+                    28)
+                    ++edges;
+            }
+            if (edges * 10 >= span * 7)
+                return true;
+        }
+        return false;
+    };
+    auto isFlushEdgeMultiLine = [&](size_t idx, bool checkRight) -> bool {
+        if (output[idx].detectedLines.size() < 2 || !Valid(output[idx].sourceRect))
+            return false;
+        const RECT box = output[idx].sourceRect;
+        const float boxW = float(Width(box));
+        if (boxW <= 0.f)
+            return false;
+        for (const auto& ln : output[idx].detectedLines) {
+            if (float(Width(ln)) > boxW * .86f)
+                continue;
+            const LONG lGap = ln.left - box.left;
+            const LONG rGap = box.right - ln.right;
+            if (!checkRight && lGap <= 6 && rGap >= 16)
+                return true;
+            if (checkRight && rGap <= 6 && lGap >= 16)
+                return true;
+        }
+        return false;
+    };
     for (size_t i = 0; i < output.size(); ++i) {
         auto& item = output[i];
         const auto& segment = segments[i];
@@ -1016,82 +1374,172 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                                                           ? pad + std::clamp(int(std::ceil(detectedHeight * .18f)), 2, 7)
                                                           : pad));
         int symExpand = pad;
+        auto hasProsePunctuation = [](std::wstring_view sv) -> bool {
+            constexpr std::wstring_view kProsePunct =
+                L"。，、；：？！“”‘’「」『』【】（）()[].,;:?!\"؟؛،।॥";
+            auto isDigit = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
+            for (size_t idx = 0; idx < sv.size(); ++idx) {
+                const wchar_t ch = sv[idx];
+                if (kProsePunct.find(ch) == std::wstring_view::npos)
+                    continue;
+                // Numeric decimal or thousands separators (e.g. "14.2 ms", "+6.2%", "Build 3.4", "98,4%")
+                // are part of scalar tokens rather than sentence prose punctuation.
+                if ((ch == L'.' || ch == L',') && idx > 0 && idx + 1 < sv.size() &&
+                    isDigit(sv[idx - 1]) && isDigit(sv[idx + 1]))
+                    continue;
+                return true;
+            }
+            return false;
+        };
+        bool hasSameRowNeighbor = false;
+        bool buttonCentered = false;
+        bool isHorizontalGradient = false;
+        if (Width(source) >= 64 && Height(source) >= 8) {
+            const int probeW = std::clamp(Width(source) / 5, 12, 48);
+            const COLORREF lBg = AnalyzeBackground(image, {source.left, source.top, source.left + probeW, source.bottom}).color;
+            const COLORREF rBg = AnalyzeBackground(image, {source.right - probeW, source.top, source.right, source.bottom}).color;
+            const int gDiff = std::abs(int(GetRValue(lBg)) - int(GetRValue(rBg))) +
+                              std::abs(int(GetGValue(lBg)) - int(GetGValue(rBg))) +
+                              std::abs(int(GetBValue(lBg)) - int(GetBValue(rBg)));
+            isHorizontalGradient = gDiff >= 20;
+        }
+        auto hasSharpVerticalStep = [&](int sx, int dir, LONG y0, LONG y1) -> bool {
+            const int nx = sx + dir;
+            if (sx < 0 || sx >= image.width || nx < 0 || nx >= image.width || y1 - y0 < 8)
+                return false;
+            int hits = 0, total = 0;
+            const int step = std::max(1, int((y1 - y0) / 24));
+            for (LONG y = y0; y < y1; y += step) {
+                const auto* p = &image.bgra[(size_t(y) * image.width + sx) * 4];
+                const auto* q = &image.bgra[(size_t(y) * image.width + nx) * 4];
+                const int d = std::abs(int(p[2]) - int(q[2])) + std::abs(int(p[1]) - int(q[1])) +
+                              std::abs(int(p[0]) - int(q[0]));
+                if (d >= 26)
+                    ++hits;
+                ++total;
+            }
+            return total > 0 && hits * 10 >= total * 6;
+        };
         if (!columns[i] && !coverOnly) {
             const std::wstring wTrans = Wide(segment.translated);
             const std::wstring wOrig = Wide(segment.original);
-            constexpr std::wstring_view kProsePunct =
-                L"。，、；：？！“”‘’「」『』【】（）()[].,;:?!\"؟؛،।॥";
-            const bool hasProsePunct = wTrans.find_first_of(kProsePunct) != std::wstring::npos ||
-                                       wOrig.find_first_of(kProsePunct) != std::wstring::npos;
+            const bool hasProsePunct = hasProsePunctuation(wTrans) || hasProsePunctuation(wOrig);
             const bool isShortLabel = !hasProsePunct && !wTrans.empty() && wTrans.size() <= 14 &&
                                       wOrig.size() <= 32;
-            const bool rtlSource = HasRtlScript(wOrig);
+            const bool hasNumericCore = std::any_of(wOrig.begin(), wOrig.end(), [](wchar_t c) {
+                return c >= L'0' && c <= L'9';
+            });
+            const bool flushLeftI = isFlushEdgeMultiLine(i, false);
+            const bool flushRightI = isFlushEdgeMultiLine(i, true);
             bool hasLeftAlignedPeer = false;
+            bool hasRightAlignedPeer = false;
             bool centerAlignedHeadingPair = false;
+            hasSameRowNeighbor = regionHasRowNeighbor[i];
             for (size_t j = 0; j < output.size(); ++j) {
-                if (i == j || output[j].suppressed || !Valid(output[j].sourceRect))
+                if (i == j || (output[j].suppressed && !output[j].keepOriginal) || !Valid(output[j].sourceRect))
                     continue;
                 const RECT other = output[j].sourceRect;
                 const int vGap = other.top >= source.bottom
                                      ? int(other.top - source.bottom)
                                      : (source.top >= other.bottom ? int(source.top - other.bottom) : 0);
-                const int edgeDiff = rtlSource ? std::abs(int(source.right - other.right))
-                                               : std::abs(int(source.left - other.left));
-                if (edgeDiff <= std::max(14, int(detectedHeight * .9f)) &&
-                    vGap <= std::max(120, int(detectedHeight * 6.f))) {
-                    bool sameSurface = true;
-                    if (surfaceColors[i].has_value() && surfaceColors[j].has_value()) {
-                        const COLORREF ca = *surfaceColors[i], cb = *surfaceColors[j];
-                        const int cDiff = std::abs(int(GetRValue(ca)) - int(GetRValue(cb))) +
-                                          std::abs(int(GetGValue(ca)) - int(GetGValue(cb))) +
-                                          std::abs(int(GetBValue(ca)) - int(GetBValue(cb)));
-                        sameSurface = cDiff <= 45;
-                    }
-                    if (sameSurface)
-                        hasLeftAlignedPeer = true;
+                bool sameSurface = true;
+                if (surfaceColors[i].has_value() && surfaceColors[j].has_value()) {
+                    const COLORREF ca = *surfaceColors[i], cb = *surfaceColors[j];
+                    const int cDiff = std::abs(int(GetRValue(ca)) - int(GetRValue(cb))) +
+                                      std::abs(int(GetGValue(ca)) - int(GetGValue(cb))) +
+                                      std::abs(int(GetBValue(ca)) - int(GetBValue(cb)));
+                    sameSurface = cDiff <= 45;
                 }
-                if (other.right <= source.left || other.left >= source.right)
-                    continue;
+                const int maxPairW = std::max(Width(source), Width(other));
+                const int pairCenterDiff =
+                    std::abs(int((source.left + source.right) - (other.left + other.right))) / 2;
+                const bool mutuallyCenteredPeer =
+                    pairCenterDiff <= std::max(6, int(maxPairW * .022f));
+                // Do not treat a mutually centered peer or an off-column table/multi-column element
+                // as evidence of left/right alignment for a full-row heading. Likewise, a flush-left
+                // multi-line paragraph has a ragged wrap boundary on the right (not a right-alignment
+                // anchor), and symmetrically a flush-right multi-line paragraph has a ragged left edge.
+                const bool unrelatedColumnBelow = !hasSameRowNeighbor && regionHasRowNeighbor[j];
+                const bool flushLeftJ = isFlushEdgeMultiLine(j, false);
+                const bool flushRightJ = isFlushEdgeMultiLine(j, true);
+                if (sameSurface && !mutuallyCenteredPeer && !unrelatedColumnBelow &&
+                    vGap <= std::max(160, int(detectedHeight * 7.f))) {
+                    const int edgeTol = std::min(12, std::max(6, int(detectedHeight * .45f)));
+                    if (!(flushRightJ && !flushLeftJ) &&
+                        std::abs(int(source.left - other.left)) <= edgeTol)
+                        hasLeftAlignedPeer = true;
+                    if (!(flushLeftJ && !flushRightJ) &&
+                        std::abs(int(source.right - other.right)) <= edgeTol)
+                        hasRightAlignedPeer = true;
+                }
                 const bool startsLowercaseAscii = !wOrig.empty() && wOrig[0] >= L'a' && wOrig[0] <= L'z';
                 const bool headingHeightJump =
                     (coreHeights[i] > 0.f && coreHeights[j] > 0.f)
                         ? (coreHeights[i] >= coreHeights[j] * 1.30f)
                         : (lineHeights[j] > 0.f && detectedHeight >= lineHeights[j] * 1.45f);
-                if (item.detectedLines.size() == 1 && !hasProsePunct && !startsLowercaseAscii &&
-                    wOrig.size() <= 40 && detectedHeight >= 22.f &&
-                    other.top >= source.bottom - 2 && vGap <= std::max(20, int(detectedHeight * 1.4f)) &&
+                // Prominent numeric KPI metric inside a card (smaller card header above or smaller
+                // baseline caption directly beside it) keeps bold weight matching adjacent keepOriginal KPIs.
+                if (!output[j].suppressed && item.detectedLines.size() == 1 && !hasProsePunct && hasNumericCore &&
+                    wOrig.size() <= 16 && detectedHeight >= 15.f && lineHeights[j] > 0.f &&
+                    detectedHeight >= lineHeights[j] * 1.40f) {
+                    const bool smallHeaderAbove =
+                        other.bottom <= source.top + 2 && vGap <= std::max(32, int(detectedHeight * 1.8f)) &&
+                        other.right > source.left && other.left < source.right;
+                    const bool smallCaptionBeside =
+                        other.left >= source.right - 2 && other.left - source.right <= 24 &&
+                        other.top >= source.top && other.bottom <= source.bottom + 8;
+                    if (smallHeaderAbove || smallCaptionBeside)
+                        item.bold = true;
+                }
+                if (other.right <= source.left || other.left >= source.right)
+                    continue;
+                if (!output[j].suppressed && item.detectedLines.size() <= 2 && !hasProsePunct && !startsLowercaseAscii &&
+                    wOrig.size() <= 100 && detectedHeight >= 20.f &&
+                    other.top >= source.bottom - 2 && vGap <= std::max(44, int(detectedHeight * 2.0f)) &&
                     headingHeightJump) {
                     item.bold = true;
                 }
-                if (isShortLabel && item.detectedLines.size() == 1 && vGap <= std::max(18, int(detectedHeight * 1.4f))) {
-                    const int centerDiff =
-                        std::abs(int((source.left + source.right) - (other.left + other.right))) / 2;
+                // Stacked centered display titles, subtitles, author blocks, and mastheads share a
+                // vertical center axis on the same surface with symmetric margins on both left and right.
+                // Never pair multi-column table/card headers or elements separated by a border/surface step.
+                const float pairH = std::max(detectedHeight, lineHeights[j]);
+                if (!hasSameRowNeighbor && !regionHasRowNeighbor[j] && sameSurface &&
+                    !flushLeftI && !flushRightI && item.detectedLines.size() <= 2 &&
+                    output[j].detectedLines.size() <= 2 &&
+                    !isFlushEdgeMultiLine(j, false) && !isFlushEdgeMultiLine(j, true) &&
+                    vGap <= std::max(48, int(pairH * 2.6f)) &&
+                    !hasHorizontalRuleBetween(source, other)) {
                     const int leftShift = std::abs(int(source.left - other.left));
                     const int rightShift = std::abs(int(source.right - other.right));
                     const int widthDiff = std::abs(int(Width(source) - Width(other)));
-                    if (centerDiff <= 4 && widthDiff >= std::max(24, int(detectedHeight * 1.6f)) &&
-                        leftShift >= 12 && rightShift >= 12 && std::abs(leftShift - rightShift) <= 5) {
+                    if (pairCenterDiff <= std::max(5, int(maxPairW * .018f)) &&
+                        widthDiff >= std::max(20, int(detectedHeight * 1.2f)) &&
+                        leftShift >= 10 && rightShift >= 10 &&
+                        std::abs(leftShift - rightShift) <= std::max(6, int(detectedHeight * .30f))) {
                         centerAlignedHeadingPair = true;
                     }
                 }
             }
+            // Multi-line centered titles, notices, and pull quotes center every line along one axis
+            // with symmetric left and right insets on shorter wrapped lines (independent of length).
             bool multiLineCentered = false;
-            if (isShortLabel && !hasLeftAlignedPeer && item.detectedLines.size() == 2) {
+            if (item.detectedLines.size() >= 2 && !flushLeftI && !flushRightI) {
                 const float boxCenter = .5f * float(source.left + source.right);
                 const float boxW = float(Width(source));
                 int narrowCentered = 0;
                 bool allCentered = boxW > 0.f;
                 for (const auto& line : item.detectedLines) {
                     const float lineCenter = .5f * float(line.left + line.right);
-                    if (std::abs(lineCenter - boxCenter) > std::max(3.f, boxW * .04f)) {
+                    if (std::abs(lineCenter - boxCenter) > std::max(5.f, boxW * .045f)) {
                         allCentered = false;
                         break;
                     }
-                    if (float(Width(line)) <= boxW * .78f) {
+                    if (float(Width(line)) <= boxW * .90f) {
                         const float leftGap = float(line.left - source.left);
                         const float rightGap = float(source.right - line.right);
-                        if (leftGap >= detectedHeight * .8f && rightGap >= detectedHeight * .8f &&
-                            std::abs(leftGap - rightGap) <= std::max(3.f, detectedHeight * .20f))
+                        if (leftGap >= std::max(10.f, detectedHeight * .75f) &&
+                            rightGap >= std::max(10.f, detectedHeight * .75f) &&
+                            std::abs(leftGap - rightGap) <= std::max(6.f, detectedHeight * .30f))
                             ++narrowCentered;
                         else {
                             allCentered = false;
@@ -1101,7 +1549,6 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 }
                 multiLineCentered = allCentered && narrowCentered >= 1;
             }
-            bool buttonCentered = false;
             if (isShortLabel && item.detectedLines.size() <= 1 && wTrans.size() <= 10) {
                 const int y0 = std::clamp(int(source.top + Height(source) / 4), 0, image.height - 1);
                 const int y1 = std::clamp(int(source.bottom - Height(source) / 4), y0 + 1, image.height);
@@ -1177,8 +1624,87 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     symExpand = std::max(pad, std::min({leftClear - 2, rightClear - 2, int(kOverhangAllowance * .5f)}));
                 }
             }
-            item.centerAligned = buttonCentered ||
-                                 (!hasLeftAlignedPeer && (multiLineCentered || centerAlignedHeadingPair));
+            // Standalone single-line centered large titles (e.g. cover titles, section dividers, or
+            // single-line headings centered inside a gradient banner or page content frame) without
+            // same-row neighbors or left/right-aligned peers.
+            bool standaloneCenteredTitle = false;
+            if (!buttonCentered && !multiLineCentered && item.detectedLines.size() == 1 &&
+                !hasSameRowNeighbor && !hasLeftAlignedPeer && !hasRightAlignedPeer &&
+                detectedHeight >= 10.f) {
+                const LONG yScan0 = std::clamp<LONG>(source.top + Height(source) / 5, 0, image.height - 1);
+                const LONG yScan1 = std::clamp<LONG>(source.bottom - Height(source) / 5, yScan0 + 1, image.height);
+                int leftClear = 0;
+                bool leftHitEdge = false;
+                for (int sx = int(source.left) - 2; sx >= 1; --sx) {
+                    if (hasSharpVerticalStep(sx, -1, yScan0, yScan1)) {
+                        leftHitEdge = true;
+                        break;
+                    }
+                    ++leftClear;
+                }
+                int rightClear = 0;
+                bool rightHitEdge = false;
+                for (int sx = int(source.right) + 1; sx < image.width - 1; ++sx) {
+                    if (hasSharpVerticalStep(sx, 1, yScan0, yScan1)) {
+                        rightHitEdge = true;
+                        break;
+                    }
+                    ++rightClear;
+                }
+                const int minContainerClear = std::max(24, int(detectedHeight * 1.1f));
+                if (leftHitEdge && rightHitEdge && leftClear >= minContainerClear &&
+                    rightClear >= minContainerClear &&
+                    std::abs(leftClear - rightClear) <= std::max(10, int(.14f * float(leftClear + rightClear)))) {
+                    standaloneCenteredTitle = true;
+                }
+                if (!standaloneCenteredTitle) {
+                    const float srcCenter = .5f * float(source.left + source.right);
+                    const LONG minFrameInset = std::max<LONG>(28, LONG(detectedHeight * 1.3f));
+                    auto centeredInFrame = [&](LONG fL, LONG fR) {
+                        if (fR - fL <= Width(source) + minFrameInset * 2)
+                            return false;
+                        const LONG inL = source.left - fL;
+                        const LONG inR = fR - source.right;
+                        const float fCenter = .5f * float(fL + fR);
+                        return inL >= minFrameInset && inR >= minFrameInset &&
+                               std::abs(srcCenter - fCenter) <= std::max(8.f, float(fR - fL) * .025f);
+                    };
+                    if (hasContentFrame ? centeredInFrame(contentLeft, contentRight)
+                                        : centeredInFrame(0L, LONG(image.width))) {
+                        standaloneCenteredTitle = true;
+                    }
+                }
+            }
+            item.centerAligned =
+                buttonCentered || multiLineCentered ||
+                (!hasLeftAlignedPeer && !hasRightAlignedPeer && centerAlignedHeadingPair) ||
+                standaloneCenteredTitle;
+            // For centered display titles whose translation may exceed the source width (e.g. concise
+            // CJK centered headlines translated into English), expand symmetrically into verified clear
+            // horizontal room without crossing container edges or neighboring text regions.
+            if (item.centerAligned && !buttonCentered && !hasSameRowNeighbor && detectedHeight >= 13.f) {
+                const LONG yScan0 = std::clamp<LONG>(source.top + Height(source) / 5, 0, image.height - 1);
+                const LONG yScan1 = std::clamp<LONG>(source.bottom - Height(source) / 5, yScan0 + 1, image.height);
+                const LONG leftBound = hasContentFrame ? std::min(source.left, std::max(16L, contentLeft)) : 16L;
+                const LONG rightBound =
+                    hasContentFrame ? std::max(source.right, std::min<LONG>(image.width - 16, contentRight))
+                                    : LONG(image.width - 16);
+                int availL = 0;
+                for (int sx = int(source.left) - 2; sx > int(leftBound); --sx) {
+                    if (hasSharpVerticalStep(sx, -1, yScan0, yScan1))
+                        break;
+                    ++availL;
+                }
+                int availR = 0;
+                for (int sx = int(source.right) + 1; sx < int(rightBound); ++sx) {
+                    if (hasSharpVerticalStep(sx, 1, yScan0, yScan1))
+                        break;
+                    ++availR;
+                }
+                const int symRoom = std::max(0, std::min(availL, availR) - 8);
+                if (symRoom > symExpand)
+                    symExpand = symRoom;
+            }
         }
         RECT area{std::max(0L, source.left - symExpand), std::max(0L, source.top - margin),
                   std::min<LONG>(image.width, source.right + symExpand),
@@ -1263,16 +1789,24 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     area.bottom = std::max(source.bottom, y);
                     break;
                 }
-            for (LONG x = source.left - 1; x >= area.left; --x)
-                if (isVBorderCol(x, source.top, source.bottom)) {
+            for (LONG x = source.left - 1; x >= area.left; --x) {
+                const bool hit = isHorizontalGradient
+                                     ? hasSharpVerticalStep(int(x), -1, source.top, source.bottom)
+                                     : isVBorderCol(x, source.top, source.bottom);
+                if (hit) {
                     area.left = std::min(source.left, x + 1);
                     break;
                 }
-            for (LONG x = source.right; x < area.right; ++x)
-                if (isVBorderCol(x, source.top, source.bottom)) {
+            }
+            for (LONG x = source.right; x < area.right; ++x) {
+                const bool hit = isHorizontalGradient
+                                     ? hasSharpVerticalStep(int(x), 1, source.top, source.bottom)
+                                     : isVBorderCol(x, source.top, source.bottom);
+                if (hit) {
                     area.right = std::max(source.right, x);
                     break;
                 }
+            }
         }
         if (item.centerAligned) {
             const LONG leftMargin = source.left - area.left;
@@ -1282,20 +1816,37 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             area.right = source.right + symMargin;
         }
         float maxOverhang = kOverhangAllowance;
+        const bool translatedRtl = !coverOnly && HasRtlScript(Wide(segment.translated));
         if (!coverOnly && segment.sourcePixels) {
-            for (const auto& other : protectedRegions) {
-                if (!Valid(other) || EqualRect(&other, &source) || Conflicts(source, other))
-                    continue;
-                if (other.top < area.bottom && other.bottom > area.top &&
-                    other.left >= source.right - 8 && other.right > source.right)
-                    maxOverhang = std::min(maxOverhang, float(std::max(0L, other.left - area.right)));
-            }
-            const LONG scanEnd = std::min<LONG>(image.width, area.right + LONG(kOverhangAllowance));
-            for (LONG x = area.right; x < scanEnd; ++x)
-                if (isVBorderCol(x, source.top, source.bottom)) {
-                    maxOverhang = std::min(maxOverhang, float(std::max(0L, x - area.right)));
-                    break;
+            if (translatedRtl && !item.centerAligned) {
+                for (const auto& other : protectedRegions) {
+                    if (!Valid(other) || EqualRect(&other, &source) || Conflicts(source, other))
+                        continue;
+                    if (other.top < area.bottom && other.bottom > area.top &&
+                        other.right <= source.left + 8 && other.left < source.left)
+                        maxOverhang = std::min(maxOverhang, float(std::max(0L, area.left - other.right)));
                 }
+                const LONG scanStart = std::max<LONG>(0, area.left - LONG(kOverhangAllowance));
+                for (LONG x = area.left - 1; x >= scanStart; --x)
+                    if (isVBorderCol(x, source.top, source.bottom)) {
+                        maxOverhang = std::min(maxOverhang, float(std::max(0L, area.left - (x + 1))));
+                        break;
+                    }
+            } else {
+                for (const auto& other : protectedRegions) {
+                    if (!Valid(other) || EqualRect(&other, &source) || Conflicts(source, other))
+                        continue;
+                    if (other.top < area.bottom && other.bottom > area.top &&
+                        other.left >= source.right - 8 && other.right > source.right)
+                        maxOverhang = std::min(maxOverhang, float(std::max(0L, other.left - area.right)));
+                }
+                const LONG scanEnd = std::min<LONG>(image.width, area.right + LONG(kOverhangAllowance));
+                for (LONG x = area.right; x < scanEnd; ++x)
+                    if (isVBorderCol(x, source.top, source.bottom)) {
+                        maxOverhang = std::min(maxOverhang, float(std::max(0L, x - area.right)));
+                        break;
+                    }
+            }
         }
         if (tiltedObb && !columns[i]) {
             maxOverhang = std::min(maxOverhang, 12.f);
@@ -1390,6 +1941,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     std::vector<int> reds, greens, blues;
                     std::vector<int> closeReds, closeGreens, closeBlues;
                     std::vector<int> smoothReds, smoothGreens, smoothBlues;
+                    std::vector<int> localSmoothReds, localSmoothGreens, localSmoothBlues;
                     for (int by = 0; by < blocksY; ++by)
                         for (int bx = 0; bx < blocksX; ++bx) {
                             reds.clear();
@@ -1401,6 +1953,9 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                             smoothReds.clear();
                             smoothGreens.clear();
                             smoothBlues.clear();
+                            localSmoothReds.clear();
+                            localSmoothGreens.clear();
+                            localSmoothBlues.clear();
                             const int x0 = bx * blockSize, x1 = std::min(coverWidth, x0 + blockSize);
                             const int y0 = by * blockSize, y1 = std::min(coverHeight, y0 + blockSize);
                             for (int y = y0; y < y1; ++y)
@@ -1447,6 +2002,11 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                                         smoothGreens.push_back(p[1]);
                                         smoothBlues.push_back(p[0]);
                                     }
+                                    if (grad <= 24 && (!hasGlyphColor || distGlyph >= 72)) {
+                                        localSmoothReds.push_back(p[2]);
+                                        localSmoothGreens.push_back(p[1]);
+                                        localSmoothBlues.push_back(p[0]);
+                                    }
                                 }
                             if (smoothReds.size() >= 6) {
                                 reds.swap(smoothReds);
@@ -1456,6 +2016,12 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                                 reds.swap(closeReds);
                                 greens.swap(closeGreens);
                                 blues.swap(closeBlues);
+                            } else if (localSmoothReds.size() >= 6) {
+                                // On steep multi-stop gradients, far left/right stops diverge from the
+                                // region-wide surfaceRef; use local smooth non-glyph backdrop directly.
+                                reds.swap(localSmoothReds);
+                                greens.swap(localSmoothGreens);
+                                blues.swap(localSmoothBlues);
                             } else if (closeReds.size() < 4) {
                                 reds.assign(1, GetRValue(surfaceRef));
                                 greens.assign(1, GetGValue(surfaceRef));
@@ -1682,9 +2248,15 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     if (insideOtherRegion(sx, sy))
                         return false;
                     const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
-                    const int dSurf = std::abs(int(p[2]) - GetRValue(surfaceRef)) +
-                                      std::abs(int(p[1]) - GetGValue(surfaceRef)) +
-                                      std::abs(int(p[0]) - GetBValue(surfaceRef));
+                    // Compare against the nearest cover block's local backdrop rather than a single
+                    // region-wide surfaceRef so smooth horizontal/vertical gradients never misclassify
+                    // dark or bright gradient stops outside a cover box as continuous ink strokes.
+                    const int bx = std::clamp((sx - int(region.left)) / blockSize, 0, blocksX - 1);
+                    const int by = std::clamp((sy - int(region.top)) / blockSize, 0, blocksY - 1);
+                    const size_t blk = size_t(by) * size_t(blocksX) + size_t(bx);
+                    const int dSurf = std::abs(int(p[2]) - blockRed[blk]) +
+                                      std::abs(int(p[1]) - blockGreen[blk]) +
+                                      std::abs(int(p[0]) - blockBlue[blk]);
                     const int dGlyph = hasGlyphColor ? (std::abs(int(p[2]) - GetRValue(glyphColor)) +
                                                         std::abs(int(p[1]) - GetGValue(glyphColor)) +
                                                         std::abs(int(p[0]) - GetBValue(glyphColor)))
@@ -1730,7 +2302,8 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                         }
                         if (thinCols * 10 < runLen * 7)
                             continue;
-                        const bool fullSpan = runLen >= std::max(28, int(coverWidth * .60f));
+                        const bool fullSpan =
+                            runLen >= std::max(outsideSourceY ? 28 : 40, int(coverWidth * (outsideSourceY ? .60f : .76f)));
                         const bool continuesLeft =
                             x0 <= 1 && region.left >= 3 &&
                             (outsideImgInk(int(region.left) - 2, sy) ||
@@ -1743,19 +2316,27 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                             outsideSourceY && runLen >= std::max(16, int(detectedHeight * 1.1f)) &&
                             !insideOtherRegion(int(region.left) + (x0 + x1) / 2, sy);
                         if (fullSpan || continuesLeft || continuesRight || outsideRule) {
+                            // Extend a horizontal structural rule into an adjacent row (y - 1 / y + 1)
+                            // only when that row itself spans almost the entire run (e.g. an anti-aliased
+                            // border halo); never climb into sparse glyph serifs resting above an underline.
+                            auto rowSpansRun = [&](int yy) -> bool {
+                                if (yy < 0 || yy >= coverHeight)
+                                    return false;
+                                int hits = 0;
+                                for (int k = x0; k < x1; ++k)
+                                    if (rawInk[size_t(yy) * coverWidth + k])
+                                        ++hits;
+                                return hits * 100 >= runLen * 85;
+                            };
+                            const bool extendUp = rowSpansRun(y - 1);
+                            const bool extendDown = rowSpansRun(y + 1);
                             for (int k = x0; k < x1; ++k) {
-                                int up = y, down = y;
-                                while (up > 0 && y - up < 4 && rawInk[size_t(up - 1) * coverWidth + k])
-                                    --up;
-                                while (down + 1 < coverHeight && down - y < 4 &&
-                                       rawInk[size_t(down + 1) * coverWidth + k])
-                                    ++down;
-                                if (down - up + 1 <= 4) {
-                                    for (int yy = up; yy <= down; ++yy)
-                                        structMask[size_t(yy) * coverWidth + k] = 1;
-                                } else if (rawInk[size_t(y) * coverWidth + k]) {
+                                if (rawInk[size_t(y) * coverWidth + k])
                                     structMask[size_t(y) * coverWidth + k] = 1;
-                                }
+                                if (extendUp && rawInk[size_t(y - 1) * coverWidth + k])
+                                    structMask[size_t(y - 1) * coverWidth + k] = 1;
+                                if (extendDown && rawInk[size_t(y + 1) * coverWidth + k])
+                                    structMask[size_t(y + 1) * coverWidth + k] = 1;
                             }
                         }
                     }
@@ -1921,9 +2502,10 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                                 }
                             }
                             if (borderExits > 0 && outTight > 0) {
+                                const bool exteriorSpill = borderExits >= 3 && outTight * 10 >= (inTight + outTight) * 6;
                                 for (int idx : comp) {
                                     const int cx = idx % coverWidth, cy = idx / coverWidth;
-                                    if (!insideTightText(int(region.left) + cx, int(region.top) + cy))
+                                    if (exteriorSpill || !insideTightText(int(region.left) + cx, int(region.top) + cy))
                                         structMask[size_t(idx)] = 1;
                                 }
                             }
@@ -2027,12 +2609,15 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                             const auto* rightPixel =
                                 hasRight ? &cover[(size_t(y) * coverWidth + rightX) * 4] : nullptr;
                             const float vBias = (runEnd - runStart > 8) ? 2.2f : 1.4f;
+                            const size_t localBlk =
+                                size_t(std::clamp(y / blockSize, 0, blocksY - 1)) * size_t(blocksX) +
+                                size_t(std::clamp(k / blockSize, 0, blocksX - 1));
                             const auto sampleNearSurface = [&](const unsigned char* sample) {
                                 if (!sample)
                                     return false;
-                                return std::abs(int(sample[2]) - GetRValue(surfaceRef)) +
-                                           std::abs(int(sample[1]) - GetGValue(surfaceRef)) +
-                                           std::abs(int(sample[0]) - GetBValue(surfaceRef)) <
+                                return std::abs(int(sample[2]) - blockRed[localBlk]) +
+                                           std::abs(int(sample[1]) - blockGreen[localBlk]) +
+                                           std::abs(int(sample[0]) - blockBlue[localBlk]) <
                                        56;
                             };
                             const bool preferSurfaceSamples =
@@ -2099,12 +2684,16 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     if (!rowFull[size_t(y)])
                         continue;
                     const float fy = coverHeight > 1 ? float(y) / float(coverHeight - 1) : .5f;
-                    const COLORREF bandRef = surfaceRef;
+                    const int by = std::clamp(y / blockSize, 0, blocksY - 1);
                     for (int x = 0; x < coverWidth; ++x) {
                         const size_t idx = size_t(y) * coverWidth + x;
                         if (!grown[idx] || structMask[idx])
                             continue;
                         const float fx = coverWidth > 1 ? float(x) / float(coverWidth - 1) : .5f;
+                        const int bx = std::clamp(x / blockSize, 0, blocksX - 1);
+                        const size_t localBlk = size_t(by) * size_t(blocksX) + size_t(bx);
+                        const float localRgb[3] = {float(blockRed[localBlk]), float(blockGreen[localBlk]),
+                                                   float(blockBlue[localBlk])};
                         auto* p = &cover[(size_t(y) * coverWidth + x) * 4];
                         for (int ch = 0; ch < 3; ++ch) {
                             const float topValue = float(corner[0][ch]) +
@@ -2112,8 +2701,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                             const float bottomValue = float(corner[2][ch]) +
                                                       float(corner[3][ch] - corner[2][ch]) * fx;
                             const float value = topValue + (bottomValue - topValue) * fy;
-                            const float surfaceValue = float((bandRef >> (ch * 8)) & 0xFF);
-                            const float blended = value * .35f + surfaceValue * .65f;
+                            const float blended = value * .35f + localRgb[ch] * .65f;
                             p[2 - ch] = static_cast<unsigned char>(std::clamp(int(blended + .5f), 0, 255));
                         }
                         p[3] = 255;
@@ -2228,8 +2816,12 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 }
                 if (!Valid(padded))
                     return;
-                EraseRow block{padded, item.background, item.background, item.background, item.background, false, padded};
-                block.cover = buildCover(padded, item.background);
+                const COLORREF localSurface =
+                    (!columns[i] && item.detectedLines.size() >= 2)
+                        ? InspectTextPixels(image, rawBox).background.value_or(AnalyzeBackground(image, padded).color)
+                        : item.background;
+                EraseRow block{padded, localSurface, localSurface, localSurface, localSurface, false, padded};
+                block.cover = buildCover(padded, localSurface);
                 if (!block.cover.empty())
                     item.eraseLines.push_back(std::move(block));
             };
@@ -2311,16 +2903,244 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         output[i].coreHeight = coreHeights[i];
         output[i].eraseHeight = (!columns[i] && tiltedObb) ? item.obb.height : float(Height(source));
         if (columns[i]) {
-            auto text = Wide(segment.translated);
+            const std::wstring wTrans = Wide(segment.translated);
+            // Probe clean horizontal cavity around a vertical source box (e.g. speech bubble, dialogue
+            // card, banner, or sidebar tag) using 3 vertical probes so curved bubble walls and borders
+            // are respected without crossing into neighboring text regions.
+            const LONG srcH = std::max<LONG>(1, Height(source));
+            const LONG probeYs[3] = {
+                std::clamp<LONG>(source.top + srcH / 5, 0, image.height - 1),
+                std::clamp<LONG>(source.top + srcH / 2, 0, image.height - 1),
+                std::clamp<LONG>(source.bottom - 1 - srcH / 5, 0, image.height - 1),
+            };
+            const LONG yWall0 = std::clamp<LONG>(source.top + srcH / 6, 0, image.height - 1);
+            const LONG yWall1 = std::clamp<LONG>(source.bottom - srcH / 6, yWall0 + 1, image.height);
+            const int bgR = GetRValue(item.background), bgG = GetGValue(item.background),
+                      bgB = GetBValue(item.background);
+            auto colClear = [&](int sx, int dir) -> bool {
+                if (sx < 8 || sx >= image.width - 8)
+                    return false;
+                for (const RECT& other : protectedRegions) {
+                    if (!Valid(other) || EqualRect(&other, &source) || Conflicts(source, other))
+                        continue;
+                    if (other.top < source.bottom + 4 && other.bottom > source.top - 4 &&
+                        sx >= other.left - 8 && sx <= other.right + 8)
+                        return false;
+                }
+                for (const RECT& exp : expandedVerticalBoxes) {
+                    if (exp.top < source.bottom + 4 && exp.bottom > source.top - 4 &&
+                        sx >= exp.left - 2 && sx <= exp.right + 2)
+                        return false;
+                }
+                if (hasSharpVerticalStep(sx, dir, yWall0, yWall1))
+                    return false;
+                for (LONG py : probeYs) {
+                    const auto* p = &image.bgra[(size_t(py) * image.width + sx) * 4];
+                    const int d = std::abs(int(p[2]) - bgR) + std::abs(int(p[1]) - bgG) +
+                                  std::abs(int(p[0]) - bgB);
+                    if (d >= 36)
+                        return false;
+                }
+                return true;
+            };
+            int leftAvail = 0;
+            bool leftHitWall = false;
+            for (int sx = int(source.left) - 1; sx >= 8; --sx) {
+                if (!colClear(sx, -1)) {
+                    leftHitWall = sx > 16;
+                    break;
+                }
+                ++leftAvail;
+            }
+            int rightAvail = 0;
+            bool rightHitWall = false;
+            for (int sx = int(source.right); sx < image.width - 8; ++sx) {
+                if (!colClear(sx, 1)) {
+                    rightHitWall = sx < image.width - 17;
+                    break;
+                }
+                ++rightAvail;
+            }
+            // Detect whether this single vertical column belongs to a parallel multi-column vertical
+            // page (e.g. vertical novel lines side-by-side) so its open edge does not asymmetrically
+            // balloon into a different layout mode from its sibling columns.
+            bool hasParallelVerticalSibling = false;
+            if (item.detectedLines.size() <= 1) {
+                for (size_t j = 0; j < output.size(); ++j) {
+                    if (j == i || !columns[j] || !Valid(output[j].sourceRect))
+                        continue;
+                    const RECT& o = output[j].sourceRect;
+                    const LONG vOv = std::min(source.bottom, o.bottom) - std::max(source.top, o.top);
+                    const LONG minH = std::max<LONG>(1, std::min(Height(source), Height(o)));
+                    const LONG hGap = std::max<LONG>(0, std::max(source.left, o.left) - std::min(source.right, o.right));
+                    if (vOv * 2 >= minH && hGap <= std::max<LONG>(70, Width(source) * 3)) {
+                        hasParallelVerticalSibling = true;
+                        break;
+                    }
+                }
+            }
+            const int wallInset = 8;
+            int leftUse = std::max(0, leftAvail - wallInset);
+            int rightUse = std::max(0, rightAvail - wallInset);
+            if (hasParallelVerticalSibling && !(leftHitWall && rightHitWall)) {
+                const int symCap = std::min(leftUse, rightUse);
+                leftUse = symCap;
+                rightUse = symCap;
+            } else if (!(leftHitWall && rightHitWall)) {
+                const int openCap = std::clamp(int(float(srcH) * 1.15f), 140, 340);
+                leftUse = std::min(leftUse, openCap);
+                rightUse = std::min(rightUse, openCap);
+            }
+            const LONG cavityLeft = std::max<LONG>(8, source.left - leftUse);
+            const LONG cavityRight = std::min<LONG>(image.width - 8, source.right + rightUse);
+            const LONG cavityWidth = std::max<LONG>(1, cavityRight - cavityLeft);
+            const size_t maxWord = LongestWordChars(wTrans);
+            const float minReadablePx = std::max(8.5f * scale, std::min(11.f * scale, detectedHeight * .55f));
+            const float minWordWidth = std::clamp(float(maxWord) * minReadablePx * .54f, 52.f, 96.f);
+            const bool narrowConstrainedStrip =
+                (float(cavityWidth) < minWordWidth && float(srcH) > float(cavityWidth) * 1.8f) ||
+                (item.detectedLines.size() <= 1 && cavityWidth < 92 &&
+                 float(srcH) > float(cavityWidth) * 2.3f);
+            const bool uprightVertical = CanStackUprightVertically(
+                wTrans, settings.screenTargetLanguage, narrowConstrainedStrip);
+            if (!uprightVertical) {
+                prep.column = false;
+                if (narrowConstrainedStrip) {
+                    // Structurally constrained narrow vertical strip (sidebar tag, book spine, vertical
+                    // table rail, or parallel vertical novel column) translated to a non-vertical script:
+                    // rotate horizontally-shaped text +90° (LTR) or -90° (RTL) so reading flows top-to-bottom
+                    // without letter-stacking or mid-word shredding.
+                    prep.rotatedSideways = true;
+                    RECT rotArea = source;
+                    if (leftHitWall && rightHitWall && cavityWidth >= Width(source)) {
+                        rotArea.left = cavityLeft;
+                        rotArea.right = cavityRight;
+                    } else {
+                        const int latPad = std::min({std::max(0, leftAvail - 6), std::max(0, rightAvail - 6), 12});
+                        rotArea.left = std::max<LONG>(4, source.left - latPad);
+                        rotArea.right = std::min<LONG>(image.width - 4, source.right + latPad);
+                    }
+                    rotArea.top = std::max<LONG>(4, source.top - 2);
+                    rotArea.bottom = std::min<LONG>(image.height - 4, source.bottom + 2);
+                    for (const RECT& other : protectedRegions) {
+                        if (!Valid(other) || EqualRect(&other, &source) || Conflicts(source, other))
+                            continue;
+                        if (other.top < rotArea.bottom && other.bottom > rotArea.top) {
+                            if (other.right <= source.left + 4 && other.left < source.left)
+                                rotArea.left = std::max(rotArea.left, std::min(source.left, other.right + 4));
+                            if (other.left >= source.right - 4 && other.right > source.right)
+                                rotArea.right = std::min(rotArea.right, std::max(source.right, other.left - 4));
+                        }
+                    }
+                    for (const RECT& exp : expandedVerticalBoxes) {
+                        if (exp.top < rotArea.bottom && exp.bottom > rotArea.top) {
+                            if (exp.right <= source.left + 4 && exp.left < source.left)
+                                rotArea.left = std::max(rotArea.left, std::min(source.left, exp.right + 4));
+                            if (exp.left >= source.right - 4 && exp.right > source.right)
+                                rotArea.right = std::min(rotArea.right, std::max(source.right, exp.left - 4));
+                        }
+                    }
+                    item.rect = rotArea;
+                    item.centerAligned = !(hasParallelVerticalSibling && srcH >= 400);
+                    item.maxOverhang = 0.f;
+                    item.padding = 1.f;
+                    item.obb.centerX = .5f * float(rotArea.left + rotArea.right);
+                    item.obb.centerY = .5f * float(rotArea.top + rotArea.bottom);
+                    item.obb.width = float(std::max<LONG>(8, Height(rotArea)));
+                    item.obb.height = float(std::max<LONG>(8, Width(rotArea)));
+                    item.obb.angleDeg = HasRtlScript(wTrans) ? -90.f : 90.f;
+                    expandedVerticalBoxes.push_back(rotArea);
+                    prep.width = std::max(8.f, item.obb.width - 2.f);
+                    prep.height = std::max(8.f, item.obb.height - 2.f);
+                    prep.allowedRows = 0;
+                    prep.wrapText = prep.height >= 24.f * scale;
+                    prep.pitchRatio = 1.18f;
+                    prep.text = ReflowVerticalToHorizontalText(wTrans);
+                    prep.isProse = true;
+                    prep.isShortLabel = false;
+                    prep.preferred = settings.autoFont
+                                         ? std::clamp(detectedHeight * .82f, 9.f * scale, 144.f)
+                                         : std::max(9.f, settings.fontSize * scale);
+                    continue;
+                }
+                // Roomy vertical source cavity (manga speech bubble, dialogue card, banner, or vertical
+                // newspaper block) translated to a horizontal script: reflow horizontally inside the
+                // expanded interior cavity with unlocked row count and natural LTR/RTL direction.
+                prep.reflowedFromVertical = true;
+                RECT refArea{cavityLeft, std::max<LONG>(4, source.top - 4), cavityRight,
+                             std::min<LONG>(image.height - 4, source.bottom + 4)};
+                for (const RECT& other : protectedRegions) {
+                    if (!Valid(other) || EqualRect(&other, &source) || Conflicts(source, other))
+                        continue;
+                    if (other.top < refArea.bottom && other.bottom > refArea.top) {
+                        if (other.right <= source.left + 4 && other.left < source.left)
+                            refArea.left = std::max(refArea.left, std::min(source.left, other.right + 6));
+                        if (other.left >= source.right - 4 && other.right > source.right)
+                            refArea.right = std::min(refArea.right, std::max(source.right, other.left - 6));
+                    }
+                }
+                for (const RECT& exp : expandedVerticalBoxes) {
+                    if (exp.top < refArea.bottom && exp.bottom > refArea.top) {
+                        if (exp.right <= source.left + 4 && exp.left < source.left)
+                            refArea.left = std::max(refArea.left, std::min(source.left, exp.right + 6));
+                        if (exp.left >= source.right - 4 && exp.right > source.right)
+                            refArea.right = std::min(refArea.right, std::max(source.right, exp.left - 6));
+                    }
+                }
+                if (refArea.right <= refArea.left + 4) {
+                    refArea.left = source.left;
+                    refArea.right = source.right;
+                }
+                item.rect = refArea;
+                item.maxOverhang = 0.f;
+                item.padding = float(std::max(1, int(std::ceil(2.0 * scale))));
+                item.centerAligned =
+                    (leftHitWall && rightHitWall) ||
+                    (item.detectedLines.size() <= 3 && Width(refArea) <= 380);
+                expandedVerticalBoxes.push_back(refArea);
+                prep.width = std::max(1.f, float(Width(refArea)) - 2.f * item.padding);
+                prep.height = std::max(1.f, float(Height(refArea)) - 2.f * item.padding);
+                prep.allowedRows = 0;
+                prep.wrapText = true;
+                prep.pitchRatio = 1.22f;
+                prep.text = ReflowVerticalToHorizontalText(wTrans);
+                prep.isProse = true;
+                prep.isShortLabel = false;
+                prep.preferred = settings.autoFont
+                                     ? std::clamp(detectedHeight * .90f, 10.f * scale, 144.f)
+                                     : std::max(9.f, settings.fontSize * scale);
+                continue;
+            }
+            const auto& text = wTrans;
+            auto isAsciiDigit = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
             for (size_t at = 0; at < text.size();) {
                 const wchar_t ch = text[at];
                 if (ch == L'\r' || ch == L'\n' || ch == L' ' || ch == L'\t') {
                     ++at;
                     continue;
                 }
+                // Tate-chu-yoko: combine an exact 2-digit number (e.g. "42") or 2-char ASCII "!?" / "!!"
+                // pair into one horizontal glyph cell inside an upright vertical CJK column.
+                if (isAsciiDigit(ch) && at + 1 < text.size() && isAsciiDigit(text[at + 1]) &&
+                    (at + 2 >= text.size() || !isAsciiDigit(text[at + 2])) &&
+                    (at == 0 || !isAsciiDigit(text[at - 1]))) {
+                    prep.glyphs.push_back(text.substr(at, 2));
+                    at += 2;
+                    continue;
+                }
+                if ((ch == L'!' || ch == L'?') && at + 1 < text.size() &&
+                    (text[at + 1] == L'!' || text[at + 1] == L'?') &&
+                    (at + 2 >= text.size() || (text[at + 2] != L'!' && text[at + 2] != L'?'))) {
+                    prep.glyphs.push_back(text.substr(at, 2));
+                    at += 2;
+                    continue;
+                }
                 size_t length = 1;
                 if (ch >= 0xD800 && ch <= 0xDBFF && at + 1 < text.size())
                     length = 2;
+                while (at + length < text.size() &&
+                       IsCombiningMark(static_cast<char32_t>(text[at + length])))
+                    ++length;
                 prep.glyphs.push_back(text.substr(at, length));
                 at += length;
             }
@@ -2449,10 +3269,8 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             text = std::move(reflowed);
         }
         prep.text = std::move(text);
-        constexpr std::wstring_view kProsePunct = L"。，、；：？！“”‘’「」『』【】（）()[].,;:?!\"؟؛،।॥";
         const std::wstring wOrig = Wide(segment.original);
-        const bool hasProsePunct = prep.text.find_first_of(kProsePunct) != std::wstring::npos ||
-                                   wOrig.find_first_of(kProsePunct) != std::wstring::npos;
+        const bool hasProsePunct = hasProsePunctuation(prep.text) || hasProsePunctuation(wOrig);
         prep.isProse = hasProsePunct || item.detectedLines.size() >= 2 || prep.text.size() >= 14;
         prep.isShortLabel =
             !hasProsePunct && item.detectedLines.size() <= 1 && prep.text.size() <= 8;
@@ -2522,17 +3340,36 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             const float pi = preps[i].preferred;
             const RECT ri = output[i].sourceRect;
             std::vector<float> group;
+            std::vector<float> sameRowGroup;
+            size_t sameRowPeers = 0;
+            auto bgLum = [](COLORREF c) {
+                return int(.299 * GetRValue(c) + .587 * GetGValue(c) + .114 * GetBValue(c) + .5);
+            };
+            const int lumI = bgLum(output[i].background);
             for (size_t j = 0; j < output.size(); ++j) {
-                if (!preps[j].active || preps[j].preferred <= 0.f || preps[j].column != preps[i].column)
-                    continue;
-                if (colorDist(output[i].background, output[j].background) > 45)
-                    continue;
-                const float pj = preps[j].preferred;
-                const float maxRatio =
-                    (preps[i].column && pi <= 34.f * scale && pj <= 34.f * scale) ? 1.42f : 1.24f;
-                if (std::max(pi, pj) > std::min(pi, pj) * maxRatio)
+                if (!preps[j].active || preps[j].preferred <= 0.f || preps[j].column != preps[i].column ||
+                    preps[j].reflowedFromVertical != preps[i].reflowedFromVertical ||
+                    preps[j].rotatedSideways != preps[i].rotatedSideways)
                     continue;
                 const RECT rj = output[j].sourceRect;
+                const float pj = preps[j].preferred;
+                const int lumJ = bgLum(output[j].background);
+                const LONG hDiff = std::abs(Height(ri) - Height(rj));
+                const bool sameRowSingle =
+                    !preps[i].column && output[i].detectedLines.size() <= 1 &&
+                    output[j].detectedLines.size() <= 1 &&
+                    std::abs(ri.top - rj.top) <= std::max<LONG>(4, LONG(std::min(pi, pj) * .35f)) &&
+                    hDiff <= std::max<LONG>(5, LONG(std::min(Height(ri), Height(rj)) * .42f));
+                const bool samePolarity = (lumI >= 165 && lumJ >= 165) || (lumI <= 95 && lumJ <= 95);
+                if (colorDist(output[i].background, output[j].background) > 45 &&
+                    !(sameRowSingle && samePolarity))
+                    continue;
+                const float maxRatio =
+                    (preps[i].column && pi <= 34.f * scale && pj <= 34.f * scale)
+                        ? 1.42f
+                        : (sameRowSingle ? (hDiff <= 3 ? 1.60f : 1.46f) : 1.24f);
+                if (std::max(pi, pj) > std::min(pi, pj) * maxRatio)
+                    continue;
                 bool related = (i == j);
                 if (!related && preps[i].column) {
                     related = rectGap(ri, rj) <= std::max<LONG>(260, LONG(pi * 14.f)) ||
@@ -2549,7 +3386,9 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                         std::abs(ri.left - rj.left) <= std::max<LONG>(24, LONG(pi * 1.6f)) ||
                         std::abs(ri.right - rj.right) <= std::max<LONG>(24, LONG(pi * 1.6f)) ||
                         std::abs(cxI - cxJ) <= std::max<LONG>(20, LONG(pi * 1.3f));
-                    if (aligned && vGap <= std::max<LONG>(240, LONG(pi * 14.f)))
+                    if (sameRowSingle)
+                        related = true;
+                    else if (aligned && vGap <= std::max<LONG>(240, LONG(pi * 14.f)))
                         related = true;
                     else if (preps[i].isProse && preps[j].isProse &&
                              std::max(pi, pj) <= std::min(pi, pj) * 1.18f)
@@ -2563,9 +3402,17 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     group.push_back(pj);
                     if (output[j].detectedLines.size() >= 2 || preps[j].hasCore)
                         group.push_back(pj);
+                    if (sameRowSingle) {
+                        sameRowGroup.push_back(pj);
+                        if (i != j)
+                            ++sameRowPeers;
+                    }
                 }
             }
-            if (group.size() >= 2) {
+            if (sameRowPeers >= 1 && sameRowGroup.size() >= 2) {
+                std::sort(sameRowGroup.begin(), sameRowGroup.end());
+                harmonizedPreferred[i] = sameRowGroup[(sameRowGroup.size() - 1) / 2];
+            } else if (group.size() >= 2) {
                 std::sort(group.begin(), group.end());
                 harmonizedPreferred[i] = group[group.size() / 2];
             }
@@ -2689,8 +3536,10 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 for (int c = 0; c < want && at < prep.glyphs.size(); ++c, ++at, ++actualCount) {
                     if (!body.empty())
                         body += L'\n';
-                    body += prep.glyphs[at];
-                    columnLogical += prep.glyphs[at];
+                    const auto& token = prep.glyphs[at];
+                    for (wchar_t tc : token)
+                        body.push_back(VerticalPresentationForm(tc));
+                    columnLogical += token;
                 }
                 if (body.empty())
                     continue;
@@ -2892,7 +3741,9 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             const float hpI = harmonizedPreferred[i];
             float minPeer = output[i].fontSize;
             for (size_t j = 0; j < output.size(); ++j) {
-                if (i == j || !preps[j].active || preps[j].column != preps[i].column)
+                if (i == j || !preps[j].active || preps[j].column != preps[i].column ||
+                    preps[j].reflowedFromVertical != preps[i].reflowedFromVertical ||
+                    preps[j].rotatedSideways != preps[i].rotatedSideways)
                     continue;
                 if (colorDist(output[i].background, output[j].background) > 45)
                     continue;
@@ -3002,11 +3853,13 @@ D2D1_RECT_F PositionedLocalBox(const PositionedText& item) {
 D2D1_RECT_F PositionedClipRect(const PositionedText& item) {
     const D2D1_RECT_F localBox = PositionedLocalBox(item);
     const float pad = item.padding;
+    const bool rtl = HasRtlScript(item.text);
     const float clipLeft =
-        item.centerAligned ? localBox.left + pad - item.maxOverhang * .5f : localBox.left + pad;
+        item.centerAligned ? localBox.left + pad - item.maxOverhang * .5f
+                           : (rtl ? localBox.left + pad - item.maxOverhang : localBox.left + pad);
     const float clipRight =
         item.centerAligned ? localBox.right - pad + item.maxOverhang * .5f
-                           : localBox.right - pad + item.maxOverhang;
+                           : (rtl ? localBox.right - pad : localBox.right - pad + item.maxOverhang);
     return D2D1::RectF(clipLeft, localBox.top - 4.f, clipRight, localBox.bottom + 4.f);
 }
 D2D1_POINT_2F PositionedDrawOrigin(const PositionedText& item) {
@@ -3044,7 +3897,16 @@ D2D1_POINT_2F PositionedDrawOrigin(const PositionedText& item) {
         }
         const float minDrawY = innerTop - inkTop;
         const float maxDrawY = std::max(minDrawY, innerBottom - inkBottom);
-        drawY = std::clamp(targetCenter - visualCenter, minDrawY, maxDrawY);
+        if (!rotated && !item.centerAligned && item.detectedLines.size() >= 2 &&
+            lineCount < item.detectedLines.size()) {
+            LONG minTop = item.detectedLines.front().top;
+            for (const auto& line : item.detectedLines)
+                if (Valid(line))
+                    minTop = std::min(minTop, line.top);
+            drawY = std::clamp(float(minTop) - inkTop, minDrawY, maxDrawY);
+        } else {
+            drawY = std::clamp(targetCenter - visualCenter, minDrawY, maxDrawY);
+        }
     }
     return D2D1::Point2F(localBox.left + pad, drawY);
 }

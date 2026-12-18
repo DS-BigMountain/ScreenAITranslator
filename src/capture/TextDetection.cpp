@@ -27,6 +27,7 @@ RECT TightGlyphBounds(RECT rect, const Image& image) {
     };
     std::vector<ChunkBg> chunkBg(static_cast<size_t>(chunks));
     std::array<size_t, 4096> colors{};
+    bool reliableBg = true;
     for (int c = 0; c < chunks; ++c) {
         const int x0 = rect.left + c * chunkW;
         const int x1 = std::min<int>(rect.right, x0 + chunkW);
@@ -44,6 +45,8 @@ RECT TightGlyphBounds(RECT rect, const Image& image) {
         int b = ((index >> 8) & 15) * 16 + 8;
         int g = ((index >> 4) & 15) * 16 + 8;
         int r = (index & 15) * 16 + 8;
+        if (*mode < count * .60)
+            reliableBg = false;
         if (*mode < count * .45) {
             std::array<size_t, 4096> ring{};
             size_t ringCount = 0;
@@ -153,9 +156,12 @@ RECT TightGlyphBounds(RECT rect, const Image& image) {
     ink.right = cleanRight;
     // A dense heading fills most of its box with glyph pixels, and the single mode then marks the
     // heading colour as the backdrop, which inverts the measurement. Only a tightening that keeps a
-    // plausible ink share counts; everything else keeps the detector rectangle.
+    // plausible ink share counts; however, on a clean uniform-backdrop table cell (reliableBg), small
+    // 7-10 px text inside a 28-32 px over-expanded DB box legitimately occupies 20-30% of box height.
     const float heightShare = float(Height(ink)) / float(Height(rect));
-    if (heightShare > .92f || heightShare < .3f) {
+    const float minShare =
+        (reliableBg && Height(ink) >= 6 && ink.top > rect.top && ink.bottom < rect.bottom) ? .18f : .30f;
+    if (heightShare > .92f || heightShare < minShare) {
         ink.top = rect.top;
         ink.bottom = rect.bottom;
     }
@@ -223,7 +229,7 @@ bool HasSeparator(const Image& image, RECT a, RECT b) {
     return false;
 }
 bool HasVerticalSeparator(const Image& image, RECT leftRect, RECT rightRect, LONG scanStartX = -1,
-                          LONG scanEndX = -1) {
+                          LONG scanEndX = -1, bool requireExtension = false) {
     const LONG top = std::max<LONG>(0, std::max(leftRect.top, rightRect.top));
     const LONG bottom = std::min<LONG>(image.height, std::min(leftRect.bottom, rightRect.bottom));
     const int span = int(bottom - top);
@@ -294,9 +300,12 @@ bool HasVerticalSeparator(const Image& image, RECT leftRect, RECT rightRect, LON
         // spanning past pill padding), a two-sided drawn stroke, or a strong step edge (> 48).
         const bool continuesFar = extTop >= 5 || extBottom >= 5;
         const bool uniformColor = (maxR - minR) + (maxG - minG) + (maxB - minB) <= 36;
-        const bool drawnStroke = uniformColor && twoSided > span * .45 && edges > span * .55;
+        const bool drawnStroke =
+            uniformColor && twoSided > span * .45 && edges > span * .55 &&
+            (!requireExtension || continuesFar);
         const bool strongDivider =
-            (strongEdges > span * .55 && (extTop >= 2 || extBottom >= 2 || span >= 32)) ||
+            (strongEdges > span * .55 &&
+             (requireExtension ? continuesFar : (extTop >= 2 || extBottom >= 2 || span >= 32))) ||
             (edges > span * .72 && continuesFar);
         if (drawnStroke || strongDivider)
             return true;
@@ -304,7 +313,7 @@ bool HasVerticalSeparator(const Image& image, RECT leftRect, RECT rightRect, LON
     // Rounded pill/button borders curve across several columns instead of staying on one vertical x,
     // and continue vertically past the text band (unlike JPEG ringing halos next to glyph stems).
     const LONG cStartX = startX + 1, cEndX = endX - 1;
-    if (cEndX >= cStartX) {
+    if (!requireExtension && cEndX >= cStartX) {
         auto rowMaxGrad = [&](LONG y, int& outX) {
             int bestX = -1, bestGrad = 0;
             for (LONG x = cStartX; x <= cEndX; ++x) {
@@ -375,8 +384,11 @@ LineAppearance MeasureLineAppearance(const Image& image, RECT rect) {
     if (!sampled)
         return result;
     int mode = int(std::max_element(bins.begin(), bins.end()) - bins.begin());
-    if (bins[mode] < sampled * .45) {
+    int br = ((mode >> 8) & 15) * 16 + 8, bg = ((mode >> 4) & 15) * 16 + 8,
+        bb = (mode & 15) * 16 + 8;
+    if (bins[mode] < sampled * .50) {
         std::array<size_t, 4096> ringBins = bins;
+        std::vector<int> ringR, ringG, ringB;
         const LONG rLeft = std::max<LONG>(0, rect.left - 2);
         const LONG rTop = std::max<LONG>(0, rect.top - 2);
         const LONG rRight = std::min<LONG>(image.width, rect.right + 2);
@@ -385,12 +397,34 @@ LineAppearance MeasureLineAppearance(const Image& image, RECT rect) {
             for (LONG x = rLeft; x < rRight; x += stepX) {
                 if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom)
                     continue;
-                ringBins[binOf(&image.bgra[(size_t(y) * image.width + x) * 4])] += 2;
+                const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                ringBins[binOf(p)] += 2;
+                if (y < rect.top || y >= rect.bottom) {
+                    ringR.push_back(p[2]);
+                    ringG.push_back(p[1]);
+                    ringB.push_back(p[0]);
+                }
             }
         mode = int(std::max_element(ringBins.begin(), ringBins.end()) - ringBins.begin());
+        br = ((mode >> 8) & 15) * 16 + 8;
+        bg = ((mode >> 4) & 15) * 16 + 8;
+        bb = (mode & 15) * 16 + 8;
+        // On a steep horizontal gradient, white glyphs pile into one histogram bin while the
+        // exterior backdrop spreads across many bins. Rescue the backdrop with the top/bottom
+        // exterior strip median whenever the histogram mode deviates sharply from it.
+        if (ringR.size() >= 8) {
+            const size_t mid = ringR.size() / 2;
+            std::nth_element(ringR.begin(), ringR.begin() + mid, ringR.end());
+            std::nth_element(ringG.begin(), ringG.begin() + mid, ringG.end());
+            std::nth_element(ringB.begin(), ringB.begin() + mid, ringB.end());
+            const int mr = ringR[mid], mg = ringG[mid], mb = ringB[mid];
+            if (std::abs(br - mr) + std::abs(bg - mg) + std::abs(bb - mb) > 72) {
+                br = mr;
+                bg = mg;
+                bb = mb;
+            }
+        }
     }
-    const int br = ((mode >> 8) & 15) * 16 + 8, bg = ((mode >> 4) & 15) * 16 + 8,
-              bb = (mode & 15) * 16 + 8;
     long long bgSum[3]{}, inkSum[3]{};
     size_t bgCount = 0, inkCount = 0;
     for (int y = rect.top; y < rect.bottom; ++y)
@@ -427,7 +461,25 @@ bool AppearanceMatches(const LineAppearance& a, const LineAppearance& b) {
     if (bgDiff > 32)
         return false;
     const int inkDiff = std::abs(a.inkR - b.inkR) + std::abs(a.inkG - b.inkG) + std::abs(a.inkB - b.inkB);
-    return inkDiff <= 68;
+    if (inkDiff <= 68)
+        return true;
+    // On identical flat backgrounds, anti-aliasing density differences between dense CJK/bold lines
+    // and thin Latin/inline-colored runs shift mean RGB modestly while preserving low chroma and
+    // matching dark/light luminance polarity. Keep muted captions and strong color shifts distinct.
+    if (bgDiff <= 16 && inkDiff <= 96) {
+        const auto chromaOf = [](int r, int g, int b) {
+            return std::max({r, g, b}) - std::min({r, g, b});
+        };
+        const auto lumOf = [](int r, int g, int b) { return (r * 3 + g * 6 + b) / 10; };
+        const int bgLumA = lumOf(a.bgR, a.bgG, a.bgB), bgLumB = lumOf(b.bgR, b.bgG, b.bgB);
+        const int inkLumA = lumOf(a.inkR, a.inkG, a.inkB), inkLumB = lumOf(b.inkR, b.inkG, b.inkB);
+        const int polA = bgLumA - inkLumA, polB = bgLumB - inkLumB;
+        const bool samePol = (polA >= 50 && polB >= 50) || (polA <= -50 && polB <= -50);
+        if (samePol && std::abs(inkLumA - inkLumB) <= 28 &&
+            chromaOf(a.inkR, a.inkG, a.inkB) <= 52 && chromaOf(b.inkR, b.inkG, b.inkB) <= 52)
+            return true;
+    }
+    return false;
 }
 std::pair<LONG, LONG> HorizontalInkSpan(const Image& image, RECT rect, const LineAppearance& app) {
     if (!Valid(rect) || !app.hasInk)
@@ -483,6 +535,74 @@ LONG MaxBlankSpanInGap(const Image& image, LONG startX, LONG endX, LONG top, LON
         }
     }
     return maxRun;
+}
+bool SharesGradientAcrossGap(const Image& image, RECT leftRect, RECT rightRect, const LineAppearance& lApp,
+                             const LineAppearance& rApp) {
+    const LONG seamX0 = std::max<LONG>(0, leftRect.right - 6);
+    const LONG seamX1 = std::min<LONG>(image.width - 1, rightRect.left + 6);
+    if (seamX1 - seamX0 < 4 || seamX1 - seamX0 > 120)
+        return false;
+    // Check a clean 3 px exterior strip just above or below the line band across the seam: on a
+    // smooth horizontal gradient, adjacent columns change gradually (<= 16 RGB/px) without a sharp
+    // card or button edge.
+    const LONG topBand = std::min(leftRect.top, rightRect.top);
+    const LONG botBand = std::max(leftRect.bottom, rightRect.bottom);
+    auto smoothStrip = [&](LONG sy0, LONG sy1) -> bool {
+        sy0 = std::clamp<LONG>(sy0, 0, image.height);
+        sy1 = std::clamp<LONG>(sy1, sy0, image.height);
+        if (sy1 - sy0 < 2)
+            return false;
+        int prevR = -1, prevG = -1, prevB = -1;
+        int startR = 0, startG = 0, startB = 0;
+        int endR = 0, endG = 0, endB = 0;
+        int maxAdjStep = 0;
+        for (LONG x = seamX0; x <= seamX1; ++x) {
+            int sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (LONG y = sy0; y < sy1; ++y) {
+                const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                sr += p[2];
+                sg += p[1];
+                sb += p[0];
+                ++cnt;
+            }
+            const int cr = sr / cnt, cg = sg / cnt, cb = sb / cnt;
+            if (prevR < 0) {
+                startR = cr;
+                startG = cg;
+                startB = cb;
+            } else {
+                const int adj = std::abs(cr - prevR) + std::abs(cg - prevG) + std::abs(cb - prevB);
+                maxAdjStep = std::max(maxAdjStep, adj);
+            }
+            prevR = cr;
+            prevG = cg;
+            prevB = cb;
+            endR = cr;
+            endG = cg;
+            endB = cb;
+        }
+        const int seamSpanDiff =
+            std::abs(endR - startR) + std::abs(endG - startG) + std::abs(endB - startB);
+        return maxAdjStep <= 16 && seamSpanDiff <= 48;
+    };
+    const bool smoothSeam = smoothStrip(topBand - 5, topBand - 2) || smoothStrip(botBand + 2, botBand + 5);
+    if (!smoothSeam)
+        return false;
+    // On wide steep gradients, whole-box appearance mixes gradient stops into ink sums. Measure
+    // narrow 48 px edge strips right next to the seam where the backdrop is locally uniform.
+    const RECT localL{std::max(leftRect.left, leftRect.right - 48), leftRect.top, leftRect.right, leftRect.bottom};
+    const RECT localR{rightRect.left, rightRect.top, std::min(rightRect.right, rightRect.left + 48), rightRect.bottom};
+    const LineAppearance locAppL = MeasureLineAppearance(image, localL);
+    const LineAppearance locAppR = MeasureLineAppearance(image, localR);
+    const auto& useL = locAppL.hasInk ? locAppL : lApp;
+    const auto& useR = locAppR.hasInk ? locAppR : rApp;
+    if (useL.hasInk && useR.hasInk) {
+        const int inkDiff = std::abs(useL.inkR - useR.inkR) + std::abs(useL.inkG - useR.inkG) +
+                            std::abs(useL.inkB - useR.inkB);
+        if (inkDiff > 78)
+            return false;
+    }
+    return true;
 }
 bool SharesEnclosedPillAcrossGap(const Image& image, RECT leftRect, RECT rightRect, const LineAppearance& lApp,
                                  const LineAppearance& rApp) {
@@ -783,6 +903,53 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
         const LONG maxH = std::max(Height(a), Height(b));
         if (minH <= 0 || maxH > LONG(std::lround(minH * 2.15f)))
             return false;
+        // Never merge two baseline-aligned boxes with a true font-size jump (e.g. a 20 px bold KPI
+        // number next to a 10 px unit/delta caption, even when a descender like 'g' in "Core height"
+        // narrows maxH/minH below 1.4x): require non-overlapping separation, matching baseline, and a
+        // genuine top drop on the shorter box so same-line overlapping Arabic fragments and lowercase
+        // Cyrillic/Latin units ("14,2 мс", "Build 3.4") still merge cleanly.
+        const LONG horizGap = (a.left <= b.left) ? (b.left - a.right) : (a.left - b.right);
+        const bool aShorter = Height(a) < Height(b);
+        const bool bShorter = Height(b) < Height(a);
+        const LONG shorterTopDrop =
+            aShorter ? (a.top - b.top) : (bShorter ? (b.top - a.top) : std::abs(a.top - b.top));
+        const bool baselineClose =
+            std::abs(a.bottom - b.bottom) <= std::max<LONG>(5, LONG(std::lround(maxH * .24f)));
+        const bool baselineScaleCliff =
+            horizGap >= 0 && baselineClose &&
+            ((maxH > LONG(std::lround(minH * 1.40f)) &&
+              shorterTopDrop >= std::max<LONG>(5, LONG(std::lround(maxH * .30f)))) ||
+             (maxH >= 15 && shorterTopDrop >= std::max<LONG>(5, LONG(std::lround(maxH * .32f)))));
+        if (baselineScaleCliff) {
+            const auto& shorterGrp = aShorter ? ga : (bShorter ? gb : (a.top >= b.top ? ga : gb));
+            const auto& tallerGrp = (&shorterGrp == &ga) ? gb : ga;
+            auto groupHasDigit = [](const LineGroup& grp) {
+                for (const auto& part : grp.parts)
+                    for (unsigned char c : part.text)
+                        if (c >= '0' && c <= '9')
+                            return true;
+                return false;
+            };
+            auto hasFullCapOrAscender = [](const LineGroup& grp) {
+                for (const auto& part : grp.parts) {
+                    for (size_t i = 0; i < part.text.size();) {
+                        const char32_t cp = NextCodePoint(part.text, i);
+                        const bool latinAsc =
+                            (cp >= U'A' && cp <= U'Z') || (cp >= U'0' && cp <= U'9') || cp == U'b' ||
+                            cp == U'd' || cp == U'f' || cp == U'h' || cp == U'k' || cp == U'l' || cp == U't';
+                        const bool cyrUpper = (cp >= 0x0400 && cp <= 0x042F);
+                        // Exclude Arabic (0x0600..0x06FF) whose short x-height words without alif/lam
+                        // naturally sit 4-6 px lower at top than neighboring tall-stem words.
+                        const bool nonAlphaTall = (cp >= 0x0900);
+                        if (latinAsc || cyrUpper || nonAlphaTall)
+                            return true;
+                    }
+                }
+                return false;
+            };
+            if ((maxH >= 20 || groupHasDigit(tallerGrp)) && hasFullCapOrAscender(shorterGrp))
+                return false;
+        }
         const LONG vOverlap = std::min(a.bottom, b.bottom) - std::max(a.top, b.top);
         const LONG centreA = (a.top + a.bottom) / 2, centreB = (b.top + b.bottom) / 2;
         const bool tightHeight = maxH <= LONG(std::lround(minH * 1.30f));
@@ -834,10 +1001,15 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
             samePolarityNeutral && chromaOf(leftApp.bgR, leftApp.bgG, leftApp.bgB) <= 24 &&
             chromaOf(rightApp.bgR, rightApp.bgG, rightApp.bgB) <= 24 && bgStep <= 45 && maxChStep <= 20;
         if (!neutralInlineHighlight) {
-            if (!AppearanceMatches(leftApp, rightApp))
-                return false;
-            if (bgStep >= 18)
-                return false;
+            const bool gradientSurface =
+                (!leftApp.hasInk || !rightApp.hasInk || bgStep >= 14) &&
+                SharesGradientAcrossGap(image, leftRect, rightRect, leftApp, rightApp);
+            if (!gradientSurface) {
+                if (!AppearanceMatches(leftApp, rightApp))
+                    return false;
+                if (bgStep >= 18)
+                    return false;
+            }
         }
         RECT overlap{};
         const bool touching = IntersectRect(&overlap, &a, &b) && Height(overlap) >= .65f * minH &&
@@ -868,7 +1040,8 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
         }
         if (!touching && !adjacent)
             return false;
-        if (HasVerticalSeparator(image, leftRect, rightRect, leftInk.second, rightInk.first))
+        if (HasVerticalSeparator(image, leftRect, rightRect, leftInk.second, rightInk.first,
+                                 neutralInlineHighlight))
             return false;
         // Do not let an L-shaped tall/short pair's UnionRect swallow an independent sub-line caption
         // sitting in the empty corner above or below the shorter fragment.
@@ -1014,14 +1187,35 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
                     continue;
             } else {
                 const bool sentenceEnded = EndsSentence(region.text);
+                // A short lowercase-only trailing word (e.g. "seams.", "servers.", "inversion.") lacks
+                // ascenders, so its tight box is shorter and its top drops by the missing ascender height.
+                auto startsLowercaseLatin = [](std::string_view s) {
+                    size_t p = 0;
+                    while (p < s.size() && (s[p] == ' ' || s[p] == '\t'))
+                        ++p;
+                    return p < s.size() && static_cast<unsigned char>(s[p]) >= 'a' &&
+                           static_cast<unsigned char>(s[p]) <= 'z';
+                };
+                const bool sameLeftEdge =
+                    std::abs(line.rect.left - last.left) <= std::max<LONG>(6, LONG(std::lround(h * .35f)));
+                const bool trailingLowercaseWrap =
+                    !columnPage && !sentenceEnded && sameLeftEdge &&
+                    Width(last) >= Width(line.rect) * 1.15f &&
+                    startsLowercaseLatin(line.text) &&
+                    Height(line.rect) >= h * .42f && Height(line.rect) <= h * 1.25f &&
+                    (line.rect.bottom - last.bottom) <= h * 2.05f;
                 const bool tightLeftContinuation =
-                    !columnPage && !sentenceEnded &&
-                    std::abs(line.rect.left - last.left) <= std::max<LONG>(6, LONG(std::lround(h * .35f))) &&
+                    !columnPage && !sentenceEnded && sameLeftEdge &&
                     Width(last) >= Width(line.rect) * .72f;
-                const float maxGap = columnPage ? h * .9f : (tightLeftContinuation ? h * .68f : h * .55f);
-                const float minRatio = columnPage ? .65f : (sentenceEnded ? .80f : .55f);
+                const float maxGap =
+                    columnPage ? h * .9f : (tightLeftContinuation ? (h <= 16.f ? h * .84f : h * .72f) : h * .55f);
+                const float minRatio =
+                    columnPage ? .65f : (trailingLowercaseWrap ? .42f : (sentenceEnded ? .80f : .55f));
                 const float maxRatio = columnPage ? 1.45f : (tightLeftContinuation ? 1.45f : 1.24f);
-                if (gap < -h * .25f || gap > maxGap || gap >= bestGap || Height(line.rect) < h * minRatio ||
+                const float ascenderSlack =
+                    trailingLowercaseWrap ? std::max(0.f, h - float(Height(line.rect))) * .85f : 0.f;
+                const float effectiveGap = float(gap) - ascenderSlack;
+                if (gap < -h * .25f || effectiveGap > maxGap || gap >= bestGap || Height(line.rect) < h * minRatio ||
                     Height(line.rect) > h * maxRatio)
                     continue;
                 const LONG centerLast = (last.left + last.right) / 2;
@@ -1035,7 +1229,16 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
                     overlap < (centerAligned ? .50f : .65f) * std::min(Width(last), Width(line.rect)))
                     continue;
                 if (!columnPage) {
-                    if (!AppearanceMatches(regionAppearances[regionIndex], lineApp))
+                    bool appOk = AppearanceMatches(regionAppearances[regionIndex], lineApp);
+                    if (!appOk && trailingLowercaseWrap) {
+                        // On horizontal gradients, a wide full line's average backdrop differs from a
+                        // short left-aligned trailing word's backdrop; compare the shared left slice.
+                        const LONG sharedW = std::min(Width(last), Width(line.rect));
+                        const RECT sliceLast{last.left, last.top, last.left + sharedW, last.bottom};
+                        const LineAppearance localLast = MeasureLineAppearance(image, sliceLast);
+                        appOk = AppearanceMatches(localLast, lineApp);
+                    }
+                    if (!appOk)
                         continue;
                     const bool rtlRegion = HasRtlScript(region.text) || HasRtlScript(line.text);
                     // An indented next line or a short preceding heading marks a paragraph boundary, unless
@@ -1049,8 +1252,15 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
                     if (Width(line.rect) > h * 4 && Width(last) < Width(line.rect) * .72f &&
                         (!centerAligned || sentenceEnded || gap > h * .45f))
                         continue;
-                    // A substantially shorter trailing line in a multi-line region marks paragraph end.
-                    if (region.lines.size() >= 2 && !centerAligned &&
+                    // A substantially shorter trailing line in a multi-line region marks paragraph end,
+                    // except when the preceding line did not end a sentence and the next line is a
+                    // left-aligned lowercase word-wrap continuation (e.g. a long last word pushed down
+                    // or a slightly ragged mid-paragraph wrap ending in "the" / "of").
+                    const bool midParaLowerWrap =
+                        !sentenceEnded && sameLeftEdge && startsLowercaseLatin(line.text) &&
+                        gap <= std::max(6, int(h * .55f));
+                    if (region.lines.size() >= 2 && !centerAligned && !trailingLowercaseWrap &&
+                        !midParaLowerWrap &&
                         (rtlRegion ? (last.left > region.rect.left + LONG(h * 1.2f))
                                    : (last.right < region.rect.right - LONG(h * 1.2f))))
                         continue;
@@ -1067,12 +1277,22 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
                         continue;
                     if (region.lines.size() >= 2) {
                         std::vector<int> intraGaps;
+                        std::vector<int> intraPitches;
                         intraGaps.reserve(region.lines.size() - 1);
-                        for (size_t k = 1; k < region.lines.size(); ++k)
+                        intraPitches.reserve(region.lines.size() - 1);
+                        for (size_t k = 1; k < region.lines.size(); ++k) {
                             intraGaps.push_back(std::max(0, int(region.lines[k].top - region.lines[k - 1].bottom)));
+                            intraPitches.push_back(std::max(1, int(region.lines[k].bottom - region.lines[k - 1].bottom)));
+                        }
                         std::sort(intraGaps.begin(), intraGaps.end());
+                        std::sort(intraPitches.begin(), intraPitches.end());
                         const int medianIntra = intraGaps[intraGaps.size() / 2];
-                        if (gap > std::max(h * .45f, float(medianIntra) * 1.45f + 2.f))
+                        const int medianPitch = intraPitches[intraPitches.size() / 2];
+                        const int curPitch = int(line.rect.bottom - last.bottom);
+                        const bool pitchMatches =
+                            trailingLowercaseWrap && curPitch > 0 &&
+                            float(curPitch) <= float(medianPitch) * 1.38f + 3.f;
+                        if (!pitchMatches && effectiveGap > std::max(h * .45f, float(medianIntra) * 1.45f + 2.f))
                             continue;
                     }
                 }

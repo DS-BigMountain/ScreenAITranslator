@@ -643,7 +643,7 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     ++ink;
                 // A horizontal capsule border is a horizontally smooth non-background stroke near
                 // the top/bottom rim; text rows oscillate rapidly between glyph stems and counters.
-                bool smoothBorder = d >= 18;
+                bool smoothBorder = d >= 14;
                 if (smoothBorder && sx > cx0) {
                     const auto* pl = &image.bgra[(size_t(sy) * image.width + sx - 1) * 4];
                     const int dh = std::abs(int(p[2]) - int(pl[2])) + std::abs(int(p[1]) - int(pl[1])) +
@@ -703,45 +703,76 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
         for (int y = 0; y < coreTop; ++y)
             if (rowRail[size_t(y)])
                 topRailBottom = y;
-        if (topRailBottom >= 0 && coreTop - topRailBottom - 1 >= 1)
-            newTop = rect.top + std::min(coreTop, topRailBottom + 2);
+        if (topRailBottom >= 0 && coreTop - topRailBottom >= 1)
+            newTop = rect.top + std::max(topRailBottom + 1, std::min(coreTop, std::max(topRailBottom + 1, coreTop - 1)));
         int bottomRailTop = -1;
         for (int y = bh - 1; y >= coreBottom; --y)
             if (rowRail[size_t(y)])
                 bottomRailTop = y;
         if (bottomRailTop >= 0 && bottomRailTop - coreBottom >= 1)
-            newBottom = rect.top + std::max(coreBottom, bottomRailTop - 1);
-        // Only peel curved/vertical side rims when an enclosing capsule rail is present and the side
-        // stroke extends into BOTH upper and lower corner zones (never peeling trailing '!' or 'y').
+            newBottom = rect.top + std::min(bottomRailTop, std::max(coreBottom, std::min(bottomRailTop, coreBottom + 1)));
+        // Only peel curved/vertical side rims or exterior corner spill when an enclosing capsule rail
+        // is present (either inside rect or within 2 px above/below rect) and the side stroke extends
+        // into BOTH upper and lower corner zones (never peeling trailing '!' or 'y').
+        auto hasOuterHorizontalRail = [&](int sy) -> bool {
+            if (sy < 0 || sy >= image.height)
+                return false;
+            int smoothRun = 0, maxSmoothRun = 0;
+            for (int sx = cx0; sx < cx1; ++sx) {
+                const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
+                const int d = std::abs(int(p[2]) - br) + std::abs(int(p[1]) - bg) + std::abs(int(p[0]) - bb);
+                bool sb = d >= 14;
+                if (sb && sx > cx0) {
+                    const auto* pl = &image.bgra[(size_t(sy) * image.width + sx - 1) * 4];
+                    const int dh = std::abs(int(p[2]) - int(pl[2])) + std::abs(int(p[1]) - int(pl[1])) +
+                                   std::abs(int(p[0]) - int(pl[0]));
+                    if (dh > 24)
+                        sb = false;
+                }
+                if (sb) {
+                    ++smoothRun;
+                    maxSmoothRun = std::max(maxSmoothRun, smoothRun);
+                } else {
+                    smoothRun = 0;
+                }
+            }
+            return maxSmoothRun >= std::max(10, int(cSpan * .45f));
+        };
+        const bool hasOuterTopRail =
+            hasOuterHorizontalRail(rect.top - 1) || hasOuterHorizontalRail(rect.top - 2);
+        const bool hasOuterBottomRail =
+            hasOuterHorizontalRail(rect.bottom) || hasOuterHorizontalRail(rect.bottom + 1);
         LONG newLeft = rect.left, newRight = rect.right;
-        if (topRailBottom >= 0 || bottomRailTop >= 0) {
+        if (topRailBottom >= 0 || bottomRailTop >= 0 || hasOuterTopRail || hasOuterBottomRail) {
             const int absCoreTop = rect.top + coreTop;
             const int absCoreBottom = rect.top + coreBottom;
-            const int cornerTop0 =
-                topRailBottom >= 0 ? rect.top + topRailBottom + 1 : std::max(int(rect.top), absCoreTop - 4);
-            const int cornerBot1 =
-                bottomRailTop >= 0 ? rect.top + bottomRailTop : std::min(int(rect.bottom), absCoreBottom + 4);
+            const int cornerTop0 = std::max<int>(
+                0, topRailBottom >= 0 ? std::min<int>(int(rect.top) + topRailBottom, absCoreTop - 2)
+                                      : absCoreTop - 4);
+            const int cornerBot1 = std::min<int>(
+                image.height, bottomRailTop >= 0 ? std::max<int>(int(rect.top) + bottomRailTop + 1, absCoreBottom + 2)
+                                                 : absCoreBottom + 4);
             std::vector<int> bandInk(size_t(bw), 0);
             std::vector<int> outerTop(size_t(bw), 0), outerBot(size_t(bw), 0);
             for (int x = 0; x < bw; ++x) {
                 const int sx = rect.left + x;
                 for (int sy = absCoreTop; sy < absCoreBottom; ++sy) {
                     const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
-                    if (std::abs(int(p[2]) - br) + std::abs(int(p[1]) - bg) + std::abs(int(p[0]) - bb) >= 36)
+                    if (std::abs(int(p[2]) - br) + std::abs(int(p[1]) - bg) + std::abs(int(p[0]) - bb) >= 24)
                         ++bandInk[size_t(x)];
                 }
                 for (int sy = cornerTop0; sy < absCoreTop; ++sy) {
                     const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
-                    if (std::abs(int(p[2]) - br) + std::abs(int(p[1]) - bg) + std::abs(int(p[0]) - bb) >= 28)
+                    if (std::abs(int(p[2]) - br) + std::abs(int(p[1]) - bg) + std::abs(int(p[0]) - bb) >= 20)
                         ++outerTop[size_t(x)];
                 }
                 for (int sy = absCoreBottom; sy < cornerBot1; ++sy) {
                     const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
-                    if (std::abs(int(p[2]) - br) + std::abs(int(p[1]) - bg) + std::abs(int(p[0]) - bb) >= 28)
+                    if (std::abs(int(p[2]) - br) + std::abs(int(p[1]) - bg) + std::abs(int(p[0]) - bb) >= 20)
                         ++outerBot[size_t(x)];
                 }
             }
-            const int maxRimZone = std::min(12, bw / 4);
+            const int maxRimZone = std::min(std::max(14, bh), bw / 3);
             {
                 int x = 0;
                 while (x < maxRimZone && bandInk[size_t(x)] == 0)
@@ -761,8 +792,9 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     ++cleanCols;
                     ++x;
                 }
-                if (rimEnd > rimStart && rimEnd - rimStart <= 5 && cleanCols >= 2 && x < bw - 6 &&
-                    topHits >= 1 && botHits >= 1) {
+                const bool touchesOuterEdge = rimStart <= 1 && (rimEnd - rimStart) <= maxRimZone;
+                if (rimEnd > rimStart && (rimEnd - rimStart <= 5 || touchesOuterEdge) && cleanCols >= 2 &&
+                    x < bw - 6 && topHits >= 1 && botHits >= 1) {
                     newLeft = rect.left + rimEnd + std::min(3, cleanCols - 1);
                 }
             }
@@ -785,11 +817,26 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     ++cleanCols;
                     --x;
                 }
-                if (rimEnd > rimStart && rimEnd - rimStart <= 5 && cleanCols >= 2 && x >= 6 &&
-                    topHits >= 1 && botHits >= 1) {
+                const bool touchesOuterEdge = rimEnd >= bw - 2 && (rimEnd - rimStart) <= maxRimZone;
+                if (rimEnd > rimStart && (rimEnd - rimStart <= 5 || touchesOuterEdge) && cleanCols >= 2 &&
+                    x >= 6 && topHits >= 1 && botHits >= 1) {
                     newRight = rect.left + rimStart + 1 - std::min(3, cleanCols - 1);
                 }
             }
+            // Tighten remaining symmetric interior pill padding around the actual glyph columns so
+            // pill text centers accurately and never retains a faint edge border inside sourceRect.
+            int lTrim = int(newLeft - rect.left);
+            int rTrim = int(newRight - rect.left);
+            while (lTrim < rTrim - 8 && bandInk[size_t(lTrim)] == 0)
+                ++lTrim;
+            while (rTrim > lTrim + 8 && bandInk[size_t(rTrim - 1)] == 0)
+                --rTrim;
+            newLeft = std::max(newLeft, rect.left + std::max(0, lTrim - 1));
+            newRight = std::min(newRight, rect.left + std::min(bw, rTrim + 1));
+            if (hasOuterTopRail && topRailBottom < 0 && coreTop >= 2)
+                newTop = std::max(newTop, rect.top + coreTop - 1);
+            if (hasOuterBottomRail && bottomRailTop < 0 && bh - coreBottom >= 2)
+                newBottom = std::min(newBottom, rect.top + coreBottom + 1);
         }
         if (newRight - newLeft >= 8 && newBottom - newTop >= 6)
             return {newLeft, newTop, newRight, newBottom};
@@ -849,7 +896,18 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
         if (spans.size() < 2)
             return rect;
         // Detach leading solid colour swatches (e.g. [black-square] #0A0A0C).
-        if (spans.size() >= 2) {
+        // Skip on steep horizontal gradients where the darker end's background mimics a solid swatch.
+        bool flatSwatchBackdrop = true;
+        if (bw >= 48) {
+            int lR = 0, lG = 0, lB = 0, rR = 0, rG = 0, rB = 0;
+            const int probeW = std::max(12, bw / 4);
+            if (modeRgb({rect.left, rect.top, rect.left + probeW, rect.bottom}, lR, lG, lB) &&
+                modeRgb({rect.right - probeW, rect.top, rect.right, rect.bottom}, rR, rG, rB)) {
+                if (std::abs(lR - rR) + std::abs(lG - rG) + std::abs(lB - rB) > 36)
+                    flatSwatchBackdrop = false;
+            }
+        }
+        if (flatSwatchBackdrop && spans.size() >= 2) {
             const auto& first = spans.front();
             const int sw = first.x1 - first.x0, sh = first.bot - first.top;
             const int gap = spans[1].x0 - first.x1;
@@ -932,17 +990,17 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
         std::vector<unsigned char> colBorder(size_t(bw), 0);
         int inkMinY = y1, inkMaxY = y0;
         for (int x = 0; x < bw; ++x) {
-            const int sx = rect.left + x;
+            const int px = rect.left + x;
             const auto& tb = tileBg[size_t(std::min(numTiles - 1, x / kTileW))];
             int ink = 0, minDiff = 999, maxDiff = 0;
             int colFirstY = y1, colLastY = y0;
-            for (int sy = y0; sy < y1; ++sy) {
-                const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
+            for (int py = y0; py < y1; ++py) {
+                const auto* p = &image.bgra[(size_t(py) * image.width + px) * 4];
                 const int d = std::abs(int(p[2]) - tb.r) + std::abs(int(p[1]) - tb.g) + std::abs(int(p[0]) - tb.b);
                 if (d >= 52) {
                     ++ink;
-                    colFirstY = std::min(colFirstY, sy);
-                    colLastY = std::max(colLastY, sy + 1);
+                    colFirstY = std::min(colFirstY, py);
+                    colLastY = std::max(colLastY, py + 1);
                 }
                 minDiff = std::min(minDiff, d);
                 maxDiff = std::max(maxDiff, d);
@@ -976,10 +1034,10 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     colInk[size_t(x + run + 1)] == 0 && colInk[size_t(x + run + 2)] == 0) {
                     bool fullHeightStroke = true;
                     for (int k = 0; k < run; ++k) {
-                        const int sx = rect.left + x + k;
+                        const int px = rect.left + x + k;
                         const auto& tb = tileBg[size_t(std::min(numTiles - 1, (x + k) / kTileW))];
                         if (colInk[size_t(x + k)] < minBorderRows ||
-                            !edgeHasInk(sx, rect.top, tb) || !edgeHasInk(sx, rect.bottom - 1, tb)) {
+                            !edgeHasInk(px, rect.top, tb) || !edgeHasInk(px, rect.bottom - 1, tb)) {
                             fullHeightStroke = false;
                             break;
                         }
@@ -1131,21 +1189,122 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     modeRgb({rx0, rect.top, rx1, rect.bottom}, rR, rG, rB)) {
                     const int stepDiff = std::abs(lR - rR) + std::abs(lG - rG) + std::abs(lB - rB);
                     if (stepDiff >= 18) {
-                        int firstNonLeft = gapEnd, lastNonRight = gapStart;
-                        for (int gx = gapStart; gx < gapEnd; ++gx) {
+                        // A smooth horizontal gradient shifts backdrop gradually across a wide window
+                        // without any sharp step edge inside the word gap. Require an actual abrupt
+                        // column-to-column surface jump inside the gap before splitting.
+                        int maxAdjStep = 0;
+                        int prevR = -1, prevG = -1, prevB = -1;
+                        const int stripTop = std::max(0, int(rect.top) - 3);
+                        const int stripBot = std::min(image.height, int(rect.top) - 1);
+                        const bool useAboveStrip = stripBot - stripTop >= 2;
+                        for (int gx = std::max(0, gapStart - 1); gx <= std::min(bw - 1, gapEnd); ++gx) {
                             int cR = 0, cG = 0, cB = 0;
-                            if (modeRgb({rect.left + gx, rect.top + 2, rect.left + gx + 1, rect.bottom - 2},
-                                        cR, cG, cB)) {
-                                const int dL = std::abs(cR - lR) + std::abs(cG - lG) + std::abs(cB - lB);
-                                const int dR = std::abs(cR - rR) + std::abs(cG - rG) + std::abs(cB - rB);
-                                if (dL >= 12)
-                                    firstNonLeft = std::min(firstNonLeft, gx);
-                                if (dR >= 12)
-                                    lastNonRight = std::max(lastNonRight, gx + 1);
+                            const bool ok = useAboveStrip
+                                                ? modeRgb({rect.left + gx, stripTop, rect.left + gx + 1, stripBot},
+                                                          cR, cG, cB)
+                                                : modeRgb({rect.left + gx, rect.top + 2, rect.left + gx + 1,
+                                                           rect.bottom - 2},
+                                                          cR, cG, cB);
+                            if (ok) {
+                                if (prevR >= 0) {
+                                    const int adj = std::abs(cR - prevR) + std::abs(cG - prevG) +
+                                                    std::abs(cB - prevB);
+                                    maxAdjStep = std::max(maxAdjStep, adj);
+                                }
+                                prevR = cR;
+                                prevG = cG;
+                                prevB = cB;
                             }
                         }
-                        cutLeftEnd = std::max(segStart + 4, std::min(gapEnd - 2, firstNonLeft - 1));
-                        cutRightStart = std::max(cutLeftEnd + 2, std::max(gapStart + 2, lastNonRight + 1));
+                        if (maxAdjStep >= 14) {
+                            int firstNonLeft = gapEnd, lastNonRight = gapStart;
+                            for (int gx = gapStart; gx < gapEnd; ++gx) {
+                                int cR = 0, cG = 0, cB = 0;
+                                if (modeRgb({rect.left + gx, rect.top + 2, rect.left + gx + 1, rect.bottom - 2},
+                                            cR, cG, cB)) {
+                                    const int dL = std::abs(cR - lR) + std::abs(cG - lG) + std::abs(cB - lB);
+                                    const int dR = std::abs(cR - rR) + std::abs(cG - rG) + std::abs(cB - rB);
+                                    if (dL >= 12)
+                                        firstNonLeft = std::min(firstNonLeft, gx);
+                                    if (dR >= 12)
+                                        lastNonRight = std::max(lastNonRight, gx + 1);
+                                }
+                            }
+                            cutLeftEnd = std::max(segStart + 4, std::min(gapEnd - 2, firstNonLeft - 1));
+                            cutRightStart = std::max(cutLeftEnd + 2, std::max(gapStart + 2, lastNonRight + 1));
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Split mixed-scale same-baseline KPI pairs (e.g. a large bold "14.2 ms", "98.4%", or
+            // "±3.8%" directly beside a much smaller baseline-aligned "CPU median" or "Core height").
+            // Restrict to genuine large display metrics on the left (>= 18 px tall) so ordinary prose
+            // lines with lowercase words or CJK numerals ("一、", "Оперативная память", Arabic) never split.
+            if (gapW >= 3 && gapStart - segStart >= std::max(16, inkH) &&
+                bw - gapEnd >= std::max(16, inkH)) {
+                auto measureVerticalSpan = [&](int xStart, int xEnd, int& outMinY, int& outMaxY, int& outInkCols,
+                                               int& outInkR, int& outInkG, int& outInkB) {
+                    outMinY = rect.bottom;
+                    outMaxY = rect.top;
+                    outInkCols = 0;
+                    long long sr = 0, sg = 0, sb = 0, cnt = 0;
+                    for (int gx = xStart; gx < xEnd; ++gx) {
+                        if (colInk[size_t(gx)] <= 0)
+                            continue;
+                        ++outInkCols;
+                        const int px = rect.left + gx;
+                        const auto& tb = tileBg[size_t(std::min(numTiles - 1, gx / kTileW))];
+                        for (int py = rect.top; py < rect.bottom; ++py) {
+                            const auto* p = &image.bgra[(size_t(py) * image.width + px) * 4];
+                            if (std::abs(int(p[2]) - tb.r) + std::abs(int(p[1]) - tb.g) +
+                                    std::abs(int(p[0]) - tb.b) >=
+                                52) {
+                                outMinY = std::min(outMinY, py);
+                                outMaxY = std::max(outMaxY, py + 1);
+                                sr += p[2];
+                                sg += p[1];
+                                sb += p[0];
+                                ++cnt;
+                            }
+                        }
+                    }
+                    if (cnt > 0) {
+                        outInkR = int(sr / cnt);
+                        outInkG = int(sg / cnt);
+                        outInkB = int(sb / cnt);
+                    }
+                };
+                int lMinY = 0, lMaxY = 0, lCols = 0, lIR = 0, lIG = 0, lIB = 0;
+                int rMinY = 0, rMaxY = 0, rCols = 0, rIR = 0, rIG = 0, rIB = 0;
+                measureVerticalSpan(segStart, gapStart, lMinY, lMaxY, lCols, lIR, lIG, lIB);
+                measureVerticalSpan(gapEnd, bw, rMinY, rMaxY, rCols, rIR, rIG, rIB);
+                const int lH = lMaxY - lMinY;
+                const int rH = rMaxY - rMinY;
+                const int lW = gapStart - segStart;
+                const int rW = bw - gapEnd;
+                const int inkColorDiff = std::abs(lIR - rIR) + std::abs(lIG - rIG) + std::abs(lIB - rIB);
+                // Measure the right label's height above the left metric's baseline so descenders
+                // (e.g. 'g' in "Core height" or "+6.2% gain") never mask a 1.7x scale cliff, while
+                // requiring a deep top drop (>= 33% of lH) and multi-letter width so same-font
+                // lowercase metric units (e.g. "14,2 мс", "14.2 ms") stay unified.
+                const int rAboveBaselineH = std::max(0, std::min(rMaxY, lMaxY) - rMinY);
+                if (lH >= 15 && rH >= 6 && rAboveBaselineH >= 5 && lH > rH && lCols >= 10 && rCols >= 10) {
+                    const bool clearHeightCliff =
+                        (float(lH) >= float(rAboveBaselineH) * 1.65f ||
+                         (float(lH) >= float(rAboveBaselineH) * 1.45f && inkColorDiff >= 42)) &&
+                        (lH - rAboveBaselineH) >= 5;
+                    const bool baselineInset =
+                        (rMinY - lMinY) >= std::max(5, int(std::lround(lH * .33f)));
+                    const bool gapWideEnough =
+                        gapW >= std::max(3, int(std::lround(rAboveBaselineH * .25f)));
+                    const bool wideEnough =
+                        lW >= std::max(18, int(std::lround(lH * .95f))) &&
+                        rW >= std::max(30, int(std::lround(rAboveBaselineH * 2.8f)));
+                    if (clearHeightCliff && baselineInset && gapWideEnough && wideEnough) {
+                        const int mid = (gapStart + gapEnd) / 2;
+                        cutLeftEnd = std::min(mid, gapStart + 2);
+                        cutRightStart = std::max(mid, gapEnd - 2);
                         return true;
                     }
                 }
@@ -1197,8 +1356,30 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
             for (const auto& seg : segments) {
                 const LONG subLeft = rect.left + seg.left;
                 const LONG subRight = rect.left + seg.right;
-                if (subRight - subLeft >= 4 && splitBoxes.size() < 512)
-                    splitBoxes.push_back({trimGeometricAffixes({subLeft, rect.top, subRight, rect.bottom}), {}});
+                if (subRight - subLeft >= 4 && splitBoxes.size() < 512) {
+                    // Tighten vertical bounds per split segment so a smaller side label separated from
+                    // a tall KPI number carries its own exact ink height rather than the tall box height.
+                    LONG subTop = rect.top, subBot = rect.bottom;
+                    int segMinY = rect.bottom, segMaxY = rect.top;
+                    for (int gx = seg.left; gx < seg.right; ++gx) {
+                        const int px = rect.left + gx;
+                        const auto& tb = tileBg[size_t(std::min(numTiles - 1, gx / kTileW))];
+                        for (int py = rect.top; py < rect.bottom; ++py) {
+                            const auto* p = &image.bgra[(size_t(py) * image.width + px) * 4];
+                            if (std::abs(int(p[2]) - tb.r) + std::abs(int(p[1]) - tb.g) +
+                                    std::abs(int(p[0]) - tb.b) >=
+                                52) {
+                                segMinY = std::min(segMinY, py);
+                                segMaxY = std::max(segMaxY, py + 1);
+                            }
+                        }
+                    }
+                    if (segMaxY - segMinY >= 6) {
+                        subTop = std::max<LONG>(rect.top, segMinY - 1);
+                        subBot = std::min<LONG>(rect.bottom, segMaxY + 1);
+                    }
+                    splitBoxes.push_back({trimGeometricAffixes({subLeft, subTop, subRight, subBot}), {}});
+                }
             }
         }
     }
@@ -1362,7 +1543,29 @@ bool HasLatinLetters(std::string_view utf8) {
     for (size_t i = 0; i < utf8.size();) {
         const char32_t code = NextCodePoint(utf8, i);
         if ((code >= U'A' && code <= U'Z') || (code >= U'a' && code <= U'z') ||
-            (code >= 0x00C0 && code <= 0x024F))
+            (code >= 0x00C0 && code <= 0x024F) || (code >= 0x1E00 && code <= 0x1EFF))
+            return true;
+    }
+    return false;
+}
+size_t CountLatinDiacritics(std::string_view utf8) {
+    size_t count = 0;
+    for (size_t i = 0; i < utf8.size();) {
+        const char32_t code = NextCodePoint(utf8, i);
+        if (((code >= 0x00C0 && code <= 0x024F) && code != 0x00D7 && code != 0x00F7) ||
+            (code >= 0x1E00 && code <= 0x1EFF))
+            ++count;
+    }
+    return count;
+}
+bool HasLatinDiacritic(std::string_view utf8) {
+    return CountLatinDiacritics(utf8) > 0;
+}
+bool HasArabicScript(std::string_view utf8) {
+    for (size_t i = 0; i < utf8.size();) {
+        const char32_t code = NextCodePoint(utf8, i);
+        if ((code >= 0x0600 && code <= 0x06FF) || (code >= 0x0750 && code <= 0x077F) ||
+            (code >= 0x08A0 && code <= 0x08FF))
             return true;
     }
     return false;
@@ -1372,7 +1575,14 @@ bool HasLatinLetters(std::string_view utf8) {
 // Distinguish genuine multi-jump / terminal-uppercase Cyrillic artifacts from normal English camelCase
 // identifiers (e.g. "SkipTests", "LeBrain", "GitHub") and standard SI units ("MiB").
 bool LooksLikeMisreadCyrillic(std::string_view utf8) {
-    if (HasCjkOrKanaOrHangul(utf8))
+    size_t cjkCount = 0;
+    for (size_t i = 0; i < utf8.size();) {
+        const char32_t code = NextCodePoint(utf8, i);
+        if ((code >= 0x3040 && code <= 0x30FF) || (code >= 0x4E00 && code <= 0x9FFF) ||
+            (code >= 0xAC00 && code <= 0xD7AF))
+            ++cjkCount;
+    }
+    if (cjkCount >= 2)
         return false;
     int strongWords = 0, mildCamelWords = 0;
     for (size_t i = 0; i < utf8.size();) {
@@ -1846,7 +2056,19 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                 return float(line.confidence * (.6 + .4 * coverage));
             };
             std::vector<int> lineLanguages(boxes.size(), mode);
-            bool triedRussian = false, triedGreek = false;
+            bool triedRussian = false, triedGreek = false, triedLatin = false;
+            auto pageNeedsLatinDiacriticRefine = [&]() {
+                if (triedLatin)
+                    return false;
+                size_t diacriticLines = 0, cjkLines = 0;
+                for (const auto& l : lines) {
+                    if (HasLatinDiacritic(l.text))
+                        ++diacriticLines;
+                    if (HasCjkOrKanaOrHangul(l.text))
+                        ++cjkLines;
+                }
+                return diacriticLines >= 1 && cjkLines * 2 <= lines.size();
+            };
             auto lineNeedsRefine = [&](size_t i) {
                 const float q = quality(lines[i]);
                 if (q < .90f)
@@ -1856,18 +2078,31 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                 if (!triedRussian && LooksLikeMisreadCyrillic(lines[i].text) &&
                     lineLanguages[i] != OcrRussian)
                     return true;
+                if (pageNeedsLatinDiacriticRefine() && HasLatinLetters(lines[i].text) &&
+                    !HasCjkOrKanaOrHangul(lines[i].text) && lineLanguages[i] != OcrLatin)
+                    return true;
                 return false;
             };
             auto acceptCandidate = [&](size_t idx, TextLine&& cand, int language) {
                 const float newQ = quality(cand);
                 const float oldQ = quality(lines[idx]);
+                // Never let the RTL Arabic recognizer overwrite a clean pure-ASCII/numeric token
+                // (e.g. "2.1 ms", "14.2 ms") with a reversed or corrupted non-Arabic reading.
+                if (language == OcrArabic && !HasArabicScript(cand.text) && oldQ >= .72f)
+                    return;
                 const bool upgradeCyrillic =
                     language == OcrRussian && LooksLikeMisreadCyrillic(lines[idx].text) &&
-                    HasCyrillicScript(cand.text) && newQ >= oldQ - .03f;
+                    HasCyrillicScript(cand.text) && newQ >= oldQ - .05f;
                 const bool upgradeGreek =
                     language == OcrGreek && HasGreekScript(lines[idx].text) &&
                     HasGreekScript(cand.text) && newQ >= oldQ - .03f;
-                if (newQ > oldQ || upgradeCyrillic || upgradeGreek) {
+                const bool upgradeLatinDiacritic =
+                    language == OcrLatin &&
+                    (CountLatinDiacritics(cand.text) > CountLatinDiacritics(lines[idx].text) ||
+                     (HasGreekScript(lines[idx].text) && !HasGreekScript(cand.text) &&
+                      HasLatinDiacritic(cand.text))) &&
+                    newQ >= oldQ - .10f;
+                if (newQ > oldQ || upgradeCyrillic || upgradeGreek || upgradeLatinDiacritic) {
                     lines[idx] = std::move(cand);
                     lineLanguages[idx] = language;
                 }
@@ -1883,6 +2118,8 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                 return false;
             };
             auto satisfied = [&] {
+                if (pageNeedsLatinDiacriticRefine())
+                    return false;
                 double score = 0, weight = 0, lowWeight = 0;
                 for (size_t i = 0; i < lines.size(); ++i) {
                     if ((!triedGreek && HasGreekWord(lines[i].text) && lineLanguages[i] != OcrGreek) ||
@@ -1982,6 +2219,8 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                             triedRussian = true;
                         if (language == OcrGreek)
                             triedGreek = true;
+                        if (language == OcrLatin)
+                            triedLatin = true;
                         DiagnosticSpan recognitionLoad("ocr_recognizer_load", {{"ocr_mode", language}});
                         auto& model = engine->Recognizer(language);
                         recognitionLoad.End("ok", {{"model", engine->recognizerVariant}});
@@ -2035,9 +2274,12 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                                 if ((newQ >= .75f && newQ > oldQ + .05f) ||
                                     (oldQ < .60f && newQ >= .68f) ||
                                     (language == OcrRussian && LooksLikeMisreadCyrillic(oldText) &&
-                                     HasCyrillicScript(cand.text) && newQ >= oldQ - .03f) ||
+                                     HasCyrillicScript(cand.text) && newQ >= oldQ - .05f) ||
                                     (language == OcrGreek && HasGreekScript(oldText) &&
-                                     HasGreekScript(cand.text) && newQ >= oldQ - .03f))
+                                     HasGreekScript(cand.text) && newQ >= oldQ - .03f) ||
+                                    (language == OcrLatin &&
+                                     CountLatinDiacritics(cand.text) > CountLatinDiacritics(oldText) &&
+                                     newQ >= oldQ - .10f))
                                     promoted = true;
                                 acceptCandidate(idx, std::move(cand), language);
                             }
@@ -2152,6 +2394,91 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                     }
                     return spans;
                 };
+                auto isProtectedSemanticAffix = [&](std::string_view fullT, std::string_view bodyT,
+                                                    bool trailing) -> bool {
+                    if (bodyT == fullT || bodyT.empty() || fullT.size() <= bodyT.size())
+                        return false;
+                    auto stripSpaces = [](std::string_view sv) {
+                        std::string out;
+                        out.reserve(sv.size());
+                        for (char ch : sv)
+                            if (ch != ' ' && ch != '\t')
+                                out.push_back(ch);
+                        return out;
+                    };
+                    const std::string fullCompact = stripSpaces(fullT);
+                    const std::string bodyCompact = stripSpaces(bodyT);
+                    if (!trailing) {
+                        std::string prefixStr;
+                        if (fullT.size() > bodyT.size() &&
+                            fullT.substr(fullT.size() - bodyT.size()) == bodyT) {
+                            const auto rawPrefix = fullT.substr(0, fullT.size() - bodyT.size());
+                            // Never chop the leading letter off a single word (e.g. "W" from "White"
+                            // on a steep gradient where single-mode span extraction merges dark edge pixels).
+                            if (!rawPrefix.empty() && rawPrefix.back() != ' ' && rawPrefix.back() != '\t' &&
+                                bodyT.front() >= 'a' && bodyT.front() <= 'z')
+                                return true;
+                            prefixStr = std::string(trimAscii(rawPrefix));
+                        } else if (fullCompact.size() > bodyCompact.size() &&
+                                   fullCompact.substr(fullCompact.size() - bodyCompact.size()) ==
+                                       bodyCompact) {
+                            prefixStr = fullCompact.substr(0, fullCompact.size() - bodyCompact.size());
+                        } else {
+                            return false;
+                        }
+                        if (prefixStr.empty())
+                            return false;
+                        // Numeric prefix (e.g. "2,1 мс", "1. Overview") or CJK/Hangul section numeral ("二、...").
+                        if (prefixStr.front() >= '0' && prefixStr.front() <= '9')
+                            return true;
+                        bool hasCjk = false, hasEnumPunct = false, hasIdeographicComma = false;
+                        for (size_t p = 0; p < prefixStr.size();) {
+                            const char32_t cp = NextCodePoint(prefixStr, p);
+                            if ((cp >= 0x3040 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF))
+                                hasCjk = true;
+                            if (cp == 0x3001)
+                                hasIdeographicComma = true;
+                            if (cp == 0x3001 || cp == U'.' || cp == U':' || cp == 0xFF1A)
+                                hasEnumPunct = true;
+                        }
+                        if (hasIdeographicComma || (hasCjk && (hasEnumPunct || prefixStr.size() <= 6)))
+                            return true;
+                        return false;
+                    }
+                    std::string suffixStr;
+                    bool hadLeadingSpace = false;
+                    if (fullT.size() > bodyT.size() && fullT.substr(0, bodyT.size()) == bodyT) {
+                        const auto tailRaw = fullT.substr(bodyT.size());
+                        hadLeadingSpace = !tailRaw.empty() && (tailRaw.front() == ' ' || tailRaw.front() == '\t');
+                        suffixStr = std::string(trimAscii(tailRaw));
+                    } else if (fullCompact.size() > bodyCompact.size() &&
+                               fullCompact.substr(0, bodyCompact.size()) == bodyCompact) {
+                        suffixStr = fullCompact.substr(bodyCompact.size());
+                    } else {
+                        return false;
+                    }
+                    if (suffixStr.empty())
+                        return false;
+                    // Version/series digit ("WinUI 3"), single uppercase designator ("Office PC C"),
+                    // multi-letter Latin word ("Per-Tile Median Fill"), or any non-ASCII script word
+                    // (e.g. Hangul "핵심 검증 항목", CJK, Cyrillic) is real text, never a UI icon.
+                    size_t asciiLetters = 0;
+                    for (size_t p = 0; p < suffixStr.size();) {
+                        const char32_t cp = NextCodePoint(suffixStr, p);
+                        if (cp >= U'0' && cp <= U'9')
+                            return true;
+                        if ((cp >= U'A' && cp <= U'Z') || (cp >= U'a' && cp <= U'z'))
+                            ++asciiLetters;
+                        else if (cp >= 0x00C0 && cp != 0x00D7 && cp != 0x00F7 &&
+                                 !(cp >= 0x2000 && cp <= 0x2BFF))
+                            return true;
+                    }
+                    if (asciiLetters >= 2)
+                        return true;
+                    if (hadLeadingSpace && suffixStr.size() == 1 && suffixStr[0] >= 'A' && suffixStr[0] <= 'Z')
+                        return true;
+                    return false;
+                };
                 enum class BodyVerdict { Reject, Accept, NeedIcon };
                 auto evaluateBodyOnly = [&](const TextLine& fullLine, const TextLine& bodyLine,
                                             bool trailing) -> BodyVerdict {
@@ -2161,6 +2488,8 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                         return BodyVerdict::Reject;
                     if (bodyT == fullT)
                         return BodyVerdict::Accept;
+                    if (isProtectedSemanticAffix(fullT, bodyT, trailing))
+                        return BodyVerdict::Reject;
                     if (trailing && !fullT.empty() && isTrailingPunct(fullT.back()) &&
                         (bodyT.empty() || bodyT.back() != fullT.back()))
                         return BodyVerdict::Reject;
@@ -2194,6 +2523,8 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                         return false;
                     if (bodyT == fullT)
                         return true;
+                    if (isProtectedSemanticAffix(fullT, bodyT, trailing))
+                        return false;
                     if (trailing && !fullT.empty() && isTrailingPunct(fullT.back()) &&
                         (bodyT.empty() || bodyT.back() != fullT.back()))
                         return false;
@@ -2472,6 +2803,22 @@ std::vector<TextLine> RecognizeMangaBundled(const Image& image, std::stop_token 
                                        false, false, 0, vertical);
             auto output = recognizer->Run(pixels, contentWidth, inputHeight, run);
             auto [text, score] = Decode(output, recognizer->alphabet);
+            // Discard dashed vertical border lines hallucinated as long runs of prolonged-sound bars ("ーー...").
+            if (vertical && Width(box) <= 22 && Height(box) > Width(box) * 10) {
+                size_t totalCp = 0, dashCp = 0;
+                for (size_t i = 0; i < text.size();) {
+                    const char32_t cp = NextCodePoint(text, i);
+                    if (cp <= U' ' || cp == 0x3000)
+                        continue;
+                    ++totalCp;
+                    if (cp == 0x30FC || cp == U'-' || cp == U'_' || cp == U'|' || cp == 0x2014 ||
+                        cp == 0x2015 || cp == 0xFF5C || cp == 0x30FB || cp == U'!' || cp == 0xFF01 ||
+                        cp == U'.' || cp == U':' || cp == U';' || cp == U'l' || cp == U'I' || cp == U'1')
+                        ++dashCp;
+                }
+                if (totalCp >= 6 && dashCp * 4 >= totalCp * 3)
+                    continue;
+            }
             lines.push_back({box, std::move(text), score, obb});
         }
         recognition.End("ok", {{"recognized_lines", lines.size()}});
