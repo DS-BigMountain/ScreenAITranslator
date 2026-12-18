@@ -6,9 +6,19 @@ A Windows screen and text translation tool supporting screenshot translation, co
 
 ## Examples
 
-### UI and Document In-Place Translation
+### Example
 
-![UI and document translation example](resources/examples/test1.png)
+<p align="center">
+  <img src="resources/examples/demo-en-document.gif" width="700" alt="Example 1">
+</p>
+
+<p align="center">
+  <img src="resources/examples/demo-en-multilingual.gif" width="780" alt="Example 2">
+</p>
+
+### UI In-Place Translation
+
+![UI in-place translation example](resources/examples/test1.png)
 
 ### Vertical Comic In-Place Translation
 

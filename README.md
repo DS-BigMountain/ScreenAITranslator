@@ -6,9 +6,19 @@ Windows 屏幕与文本翻译工具，提供截图翻译、连续翻页翻译与
 
 ## 效果示例
 
-### 界面与文档原位翻译
+### 示例
 
-![界面与文档原位翻译示例](resources/examples/test1.png)
+<p align="center">
+  <img src="resources/examples/demo-zh-document.gif" width="640" alt="示例 1">
+</p>
+
+<p align="center">
+  <img src="resources/examples/demo-zh-multilingual.gif" width="780" alt="示例 2">
+</p>
+
+### 软件界面原位翻译
+
+![软件界面原位翻译示例](resources/examples/test1.png)
 
 ### 漫画竖排原位翻译
 
