@@ -23,6 +23,7 @@
 #include <deque>
 #include <atomic>
 #include <algorithm>
+#include <future>
 namespace sat {
 namespace {
 constexpr UINT UiMessage = WM_APP + 1, TrayMessage = WM_APP + 2, ContinuousClickMessage = WM_APP + 3,
@@ -122,6 +123,9 @@ class App {
     Selection selection_;
     Overlay overlay_, progress_;
     TranslationContext context_;
+    ContinuousRegionCache continuousCache_;
+    std::optional<TextDetection> lastDetection_;
+    int lastOcrMode_{OcrLocalAuto};
     Worker worker_;
     Worker monitorWorker_;
     std::mutex queueMutex_;
@@ -150,7 +154,7 @@ class App {
     std::string resume_;
     void ArmIdle() {
         if (idleRestart_ && usedResources_ && !shuttingDown_)
-            SetTimer(window_, IdleTimer, 5000, nullptr);
+            SetTimer(window_, IdleTimer, 90000, nullptr);
     }
     std::string IdleSnapshot() {
         nlohmann::json value = {{"version", 1},
@@ -287,6 +291,7 @@ class App {
     void ContextChanged() {
         KillTimer(window_, ContextTimer);
         context_.Clear();
+        continuousCache_.Clear();
     }
     void SaveState() {
         try {
@@ -393,6 +398,7 @@ class App {
         baselineFrame_.reset();
         lastSample_.reset();
         stableCount_ = 0;
+        continuousCache_.Clear();
         RemoveContinuousHooks();
         overlay_.CloseContinuousBadge();
         Cancel();
@@ -462,6 +468,7 @@ class App {
     }
     void CloseOverlay() {
         KillTimer(window_, HideTimer);
+        lastDetection_.reset();
         overlay_.Close();
         progress_.Close();
         SetStage(Stage::Idle);
@@ -497,9 +504,10 @@ class App {
         auto history = context_.Get(options.contextEnabled, options.contextSize);
         auto secret = std::make_shared<Secret>(key_);
         const bool recordBaseline = continuous_ != ContinuousState::Inactive && !baselineFrame_;
+        const bool useContinuousCache = continuous_ != ContinuousState::Inactive;
         const auto epoch = continuousEpoch_;
         worker_.Submit([this, id, epoch, monitor, region, options, history, secret, recordBaseline,
-                        existing = std::move(existing)](std::stop_token stop) mutable {
+                        useContinuousCache, existing = std::move(existing)](std::stop_token stop) mutable {
             DiagnosticContext diagnosticContext(id);
             try {
                 ComScope com;
@@ -537,7 +545,8 @@ class App {
                     } catch (...) {
                     }
                 }
-                Translate(id, monitor, std::move(existing), region, options, history, secret->value, stop);
+                Translate(id, monitor, std::move(existing), region, options, history, secret->value, stop,
+                          useContinuousCache);
             } catch (const Cancelled&) {
             } catch (const AppError& e) {
                 Post([this, id, e] {
@@ -757,7 +766,9 @@ class App {
     }
     void TranslateCropped(unsigned long long id, const Monitor& monitor, Image cropped, RECT region,
                           const Settings& options, const std::vector<ContextItem>& history,
-                          const std::string& key, std::stop_token stop) {
+                          const std::string& key, std::stop_token stop,
+                          const TextDetection* precomputedDetection = nullptr,
+                          bool useContinuousCache = false) {
         auto prepared = PrepareTranslation(
             std::move(cropped), region, monitor, options, history, key, stop, providerFactory_,
             [this, id](TranslationPhase phase) {
@@ -778,14 +789,15 @@ class App {
                         SetStage(Stage::Layout);
                     }
                 });
-            });
+            },
+            precomputedDetection, useContinuousCache ? &continuousCache_ : nullptr);
         Post([this, id, prepared = std::move(prepared), options, monitor] {
             DisplayTranslation(id, prepared, options, monitor);
         });
     }
     void Translate(unsigned long long id, const Monitor& monitor, std::shared_ptr<Image> screenshot,
                    RECT region, const Settings& options, const std::vector<ContextItem>& history,
-                   const std::string& key, std::stop_token stop) {
+                   const std::string& key, std::stop_token stop, bool useContinuousCache = false) {
         DiagnosticContext context(id);
         // The record starts before any other preparation work so the first measured stage lands in it.
         TraceSession trace("screen_translation",
@@ -807,7 +819,8 @@ class App {
         OffsetRect(&local, -monitor.rect.left, -monitor.rect.top);
         auto cropped = Crop(*screenshot, local);
         screenshot.reset();
-        TranslateCropped(id, monitor, std::move(cropped), region, options, history, key, stop);
+        TranslateCropped(id, monitor, std::move(cropped), region, options, history, key, stop, nullptr,
+                         useContinuousCache);
     }
     void RetranslateOverlay(int newOcrMode, const std::string& newTargetLanguage) {
         if (key_.empty()) {
@@ -831,6 +844,9 @@ class App {
             overlay_.SetWarning(Wide(e.what()));
             return;
         }
+        const int effectiveNewOcrMode = IsLocalOcrLanguage(newOcrMode) ? newOcrMode : OcrLocalAuto;
+        std::optional<TextDetection> reusedDetection =
+            (effectiveNewOcrMode == lastOcrMode_ && lastDetection_.has_value()) ? lastDetection_ : std::nullopt;
         settings_ = std::move(updated);
         settingsWindow_.SyncScreenLanguages(settings_.ocrMode, settings_.screenTargetLanguage);
         const auto region = anchor_;
@@ -863,12 +879,14 @@ class App {
                 });
             });
         SetStage(Stage::Preprocessing);
-        worker_.Submit([this, id, monitor, sourceImage, region, options, history, secret](std::stop_token stop) {
+        worker_.Submit([this, id, monitor, sourceImage, region, options, history, secret,
+                        reusedDetection = std::move(reusedDetection)](std::stop_token stop) mutable {
             DiagnosticContext context(id);
             try {
                 ComScope com;
                 Image copy = *sourceImage;
-                TranslateCropped(id, monitor, std::move(copy), region, options, history, secret->value, stop);
+                TranslateCropped(id, monitor, std::move(copy), region, options, history, secret->value, stop,
+                                 reusedDetection ? &*reusedDetection : nullptr, false);
             } catch (const Cancelled&) {
             } catch (const AppError& e) {
                 Post([this, id, e] {
@@ -937,6 +955,8 @@ class App {
                           },
             passthrough);
         progress_.Close();
+        lastDetection_ = prepared.detection;
+        lastOcrMode_ = prepared.ocrModeUsed;
         SetStage(Stage::Displaying);
         // The toolbar carries one one-off vision pass: it reads the same selection straight from the image
         // and lands as another switchable view, leaving the saved translation flow untouched.
@@ -996,8 +1016,9 @@ class App {
         const auto monitor = currentMonitor_;
         auto options = settings_;
         auto secret = std::make_shared<Secret>(key_);
-        worker_.Submit([this, id, region, monitor, options, secret,
-                        sourceImage = std::move(sourceImage)](std::stop_token stop) {
+        std::optional<TextDetection> cachedDetection = lastDetection_;
+        worker_.Submit([this, id, region, monitor, options, secret, sourceImage = std::move(sourceImage),
+                        cachedDetection = std::move(cachedDetection)](std::stop_token stop) mutable {
             DiagnosticContext context(id);
             try {
                 ComScope com;
@@ -1010,6 +1031,31 @@ class App {
                 const auto connection = SelectTranslationConnection(routed);
                 auto provider = providerFactory_(connection.provider, connection.model);
                 auto data = Base64(EncodeJpeg(cropped, routed.quality, stop));
+                // If OCR was not already cached by the active overlay, run it in parallel with the
+                // vision request instead of blocking after the API returns.
+                std::stop_source ocrStopSource;
+                std::stop_callback forwardOcrStop(stop, [&] { ocrStopSource.request_stop(); });
+                std::future<TextDetection> parallelOcr;
+                if (!cachedDetection.has_value()) {
+                    parallelOcr = std::async(
+                        std::launch::async,
+                        [&cropped, ocrMode = options.ocrMode, token = ocrStopSource.get_token()]() {
+                            return DetectOcrText(cropped, token, ocrMode);
+                        });
+                }
+                struct OcrJoinGuard {
+                    std::stop_source& stopSource;
+                    std::future<TextDetection>& future;
+                    ~OcrJoinGuard() {
+                        if (future.valid()) {
+                            stopSource.request_stop();
+                            try {
+                                future.wait();
+                            } catch (...) {
+                            }
+                        }
+                    }
+                } ocrGuard{ocrStopSource, parallelOcr};
                 auto result = provider->TranslateLocated(data, {}, connection, secret->value, stop, {});
                 FlagUntranslatedPassages(result, options.screenTargetLanguage);
                 if (result.segments.empty())
@@ -1021,7 +1067,8 @@ class App {
                 data.clear();
                 data.shrink_to_fit();
                 try {
-                    auto detected = DetectOcrText(cropped, stop, options.ocrMode);
+                    auto detected =
+                        cachedDetection.has_value() ? std::move(*cachedDetection) : parallelOcr.get();
                     std::erase_if(detected.regions, [](const auto& region) { return region.text.empty(); });
                     const std::string screenHint =
                         (options.ocrMode == OcrLocalAuto || options.ocrMode == OcrLatin)

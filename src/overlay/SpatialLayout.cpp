@@ -7,6 +7,10 @@
 #include <cmath>
 #include <array>
 #include <string_view>
+#include <atomic>
+#include <future>
+#include <thread>
+#include <unordered_map>
 namespace sat {
 namespace {
 // Reference product measurement: a replacement may run past its source box by up to 31 px. A Chinese
@@ -957,9 +961,1261 @@ DWRITE_TEXT_METRICS MeasureTextLayout(IDWriteFactory* factory, const std::wstrin
     CheckHR(layout->GetMetrics(&metrics), "layout");
     return metrics;
 }
+struct CoverWorkItem {
+    size_t ownerIndex{};
+    size_t eraseIndex{};
+    RECT region{};
+    RECT source{};
+    COLORREF surfaceRef{};
+    const std::vector<RECT>* detectedLines{};
+    OrientedBox obb{};
+    bool tiltedObb{};
+    bool isColumn{};
+    int grow{};
+    float detectedHeight{};
+    std::optional<COLORREF> textColor{};
+    std::vector<unsigned char> cover;
+};
+
+uint64_t CoverRectHash(RECT r) {
+    uint64_t h = 14695981039346656037ULL;
+    for (LONG v : {r.left, r.top, r.right, r.bottom}) {
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(v));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+RECT ComputePaddedCoverRect(const RECT& rawBox, int boxGrow, const RECT& source, bool hasSourcePixels,
+                            const Image& image, const std::vector<RECT>& protectedRegions) {
+    RECT padded = rawBox;
+    InflateRect(&padded, boxGrow, boxGrow);
+    padded.left = std::max<LONG>(0, padded.left);
+    padded.top = std::max<LONG>(0, padded.top);
+    padded.right = std::min<LONG>(image.width, padded.right);
+    padded.bottom = std::min<LONG>(image.height, padded.bottom);
+    if (hasSourcePixels) {
+        for (const auto& other : protectedRegions) {
+            if (!Valid(other) || EqualRect(&other, &source) || Conflicts(source, other))
+                continue;
+            if (other.top < padded.bottom && other.bottom > padded.top) {
+                if (other.right <= rawBox.left)
+                    padded.left = std::max(padded.left, (rawBox.left + other.right + 1) / 2);
+                else if (other.right <= rawBox.left + 8 && other.left < rawBox.left)
+                    padded.left = std::max(padded.left, rawBox.left);
+                if (other.left >= rawBox.right)
+                    padded.right = std::min(padded.right, (rawBox.right + other.left) / 2);
+                else if (other.left >= rawBox.right - 8 && other.right > rawBox.right)
+                    padded.right = std::min(padded.right, rawBox.right);
+            }
+            if (other.left < padded.right && other.right > padded.left) {
+                if (other.bottom <= rawBox.top)
+                    padded.top = std::max(padded.top, (rawBox.top + other.bottom + 1) / 2);
+                else if (other.bottom <= rawBox.top + 8 && other.top < rawBox.top)
+                    padded.top = std::max(padded.top, rawBox.top);
+                if (other.top >= rawBox.bottom)
+                    padded.bottom = std::min(padded.bottom, (rawBox.bottom + other.top) / 2);
+                else if (other.top >= rawBox.bottom - 8 && other.bottom > rawBox.bottom)
+                    padded.bottom = std::min(padded.bottom, rawBox.bottom);
+            }
+        }
+    }
+    return padded;
+}
+
+std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& region, COLORREF surfaceRef,
+                                            const RECT& source, const std::vector<RECT>& detectedLines,
+                                            const OrientedBox& obb, bool tiltedObb, bool isColumn, int grow,
+                                            float detectedHeight, std::optional<COLORREF> textColor,
+                                            const std::vector<RECT>& protectedRegions) {
+    const auto band = [&](int x0, int x1, int y0, int y1, bool excludeGlyph) -> std::optional<COLORREF> {
+        x0 = std::max(0, x0);
+        x1 = std::min(image.width, x1);
+        y0 = std::max(0, y0);
+        y1 = std::min(image.height, y1);
+        if (x1 - x0 < 1 || y1 - y0 < 1)
+            return std::nullopt;
+        const int stepX = std::max(1, (x1 - x0) / 6), stepY = std::max(1, (y1 - y0) / 8);
+        const COLORREF glyph = textColor.value_or(RGB(0, 0, 0));
+        const bool skipGlyph = excludeGlyph && textColor.has_value();
+        long long sums[3]{};
+        int count = 0;
+        for (int y = y0; y < y1; y += stepY)
+            for (int x = x0; x < x1; x += stepX) {
+                const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                if (skipGlyph && std::abs(p[2] - GetRValue(glyph)) + std::abs(p[1] - GetGValue(glyph)) +
+                                         std::abs(p[0] - GetBValue(glyph)) <
+                                     90)
+                    continue;
+                sums[0] += p[2];
+                sums[1] += p[1];
+                sums[2] += p[0];
+                ++count;
+            }
+        if (count < 4)
+            return std::nullopt;
+        return RGB(int(sums[0] / count), int(sums[1] / count), int(sums[2] / count));
+    };
+    // The artwork supplies the backdrop; the four corner samples keep its gradients continuous.
+    std::vector<unsigned char> cover;
+    const int coverWidth = int(region.right - region.left);
+    const int coverHeight = int(region.bottom - region.top);
+    if (coverWidth <= 0 || coverHeight <= 0 || !Valid(region))
+        return cover;
+    const int reach = std::max(6, grow * 3);
+    const auto cornerColor = [&](int x0, int x1, int y0, int y1, COLORREF fallback) {
+        auto sampled = band(x0, x1, y0, y1, true);
+        if (!sampled)
+            return fallback;
+        const int d = std::abs(int(GetRValue(*sampled)) - int(GetRValue(surfaceRef))) +
+                      std::abs(int(GetGValue(*sampled)) - int(GetGValue(surfaceRef))) +
+                      std::abs(int(GetBValue(*sampled)) - int(GetBValue(surfaceRef)));
+        return d <= 36 ? *sampled : fallback;
+    };
+    const COLORREF topLeft = cornerColor(int(region.left) - reach, int(region.left) - 1,
+                                         int(region.top) - reach, int(region.top) - 1, surfaceRef);
+    const COLORREF topRight = cornerColor(int(region.right) + 1, int(region.right) + reach,
+                                          int(region.top) - reach, int(region.top) - 1, surfaceRef);
+    const COLORREF bottomLeft = cornerColor(int(region.left) - reach, int(region.left) - 1,
+                                            int(region.bottom) + 1, int(region.bottom) + reach,
+                                            surfaceRef);
+    const COLORREF bottomRight = cornerColor(int(region.right) + 1, int(region.right) + reach,
+                                             int(region.bottom) + 1, int(region.bottom) + reach,
+                                             surfaceRef);
+    const int corner[4][3] = {
+        {GetRValue(topLeft), GetGValue(topLeft), GetBValue(topLeft)},
+        {GetRValue(topRight), GetGValue(topRight), GetBValue(topRight)},
+        {GetRValue(bottomLeft), GetGValue(bottomLeft), GetBValue(bottomLeft)},
+        {GetRValue(bottomRight), GetGValue(bottomRight), GetBValue(bottomRight)}};
+    // The backdrop of each block is its per-channel median. Glyphs cover less than half of a
+    // block, so the median reproduces the surface exactly: a white page stays white under dark
+    // glyphs, and dark scenery stays dark under light glyphs. An average would fold the glyph
+    // colour into the backdrop and leave a grey patch wherever text was replaced.
+    constexpr int blockSize = 24;
+    const int blocksX = (coverWidth + blockSize - 1) / blockSize;
+    const int blocksY = (coverHeight + blockSize - 1) / blockSize;
+    std::vector<int> blockRed(size_t(blocksX) * size_t(blocksY), 0);
+    std::vector<int> blockGreen(size_t(blocksX) * size_t(blocksY), 0);
+    std::vector<int> blockBlue(size_t(blocksX) * size_t(blocksY), 0);
+    std::vector<int> blockSpread(size_t(blocksX) * size_t(blocksY), 4);
+    const COLORREF glyphColor = textColor.value_or(RGB(0, 0, 0));
+    const bool hasGlyphColor = textColor.has_value();
+    {
+        std::vector<int> histogram(256);
+        std::vector<int> reds, greens, blues;
+        std::vector<int> closeReds, closeGreens, closeBlues;
+        std::vector<int> smoothReds, smoothGreens, smoothBlues;
+        std::vector<int> localSmoothReds, localSmoothGreens, localSmoothBlues;
+        for (int by = 0; by < blocksY; ++by)
+            for (int bx = 0; bx < blocksX; ++bx) {
+                reds.clear();
+                greens.clear();
+                blues.clear();
+                closeReds.clear();
+                closeGreens.clear();
+                closeBlues.clear();
+                smoothReds.clear();
+                smoothGreens.clear();
+                smoothBlues.clear();
+                localSmoothReds.clear();
+                localSmoothGreens.clear();
+                localSmoothBlues.clear();
+                const int x0 = bx * blockSize, x1 = std::min(coverWidth, x0 + blockSize);
+                const int y0 = by * blockSize, y1 = std::min(coverHeight, y0 + blockSize);
+                for (int y = y0; y < y1; ++y)
+                    for (int x = x0; x < x1; ++x) {
+                        const int sx = std::clamp(int(region.left) + x, 0, image.width - 1);
+                        const int sy = std::clamp(int(region.top) + y, 0, image.height - 1);
+                        const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
+                        reds.push_back(p[2]);
+                        greens.push_back(p[1]);
+                        blues.push_back(p[0]);
+                        const int distSurface = std::abs(int(p[2]) - GetRValue(surfaceRef)) +
+                                                std::abs(int(p[1]) - GetGValue(surfaceRef)) +
+                                                std::abs(int(p[0]) - GetBValue(surfaceRef));
+                        const int distGlyph =
+                            hasGlyphColor ? (std::abs(int(p[2]) - GetRValue(glyphColor)) +
+                                             std::abs(int(p[1]) - GetGValue(glyphColor)) +
+                                             std::abs(int(p[0]) - GetBValue(glyphColor)))
+                                          : 999;
+                        if (distSurface < 96 && distGlyph >= 42) {
+                            closeReds.push_back(p[2]);
+                            closeGreens.push_back(p[1]);
+                            closeBlues.push_back(p[0]);
+                        }
+                        const auto* pl =
+                            &image.bgra[(size_t(sy) * image.width + std::max(0, sx - 1)) * 4];
+                        const auto* pr = &image.bgra[(size_t(sy) * image.width +
+                                                      std::min(image.width - 1, sx + 1)) *
+                                                     4];
+                        const auto* pu =
+                            &image.bgra[(size_t(std::max(0, sy - 1)) * image.width + sx) * 4];
+                        const auto* pd =
+                            &image.bgra[(size_t(std::min(image.height - 1, sy + 1)) * image.width +
+                                         sx) *
+                                        4];
+                        const auto diffL1 = [](const unsigned char* a, const unsigned char* b) {
+                            return std::abs(int(a[2]) - int(b[2])) +
+                                   std::abs(int(a[1]) - int(b[1])) +
+                                   std::abs(int(a[0]) - int(b[0]));
+                        };
+                        const int grad =
+                            std::max({diffL1(p, pl), diffL1(p, pr), diffL1(p, pu), diffL1(p, pd)});
+                        if (grad <= 24 && distSurface < 110 && distGlyph >= 54) {
+                            smoothReds.push_back(p[2]);
+                            smoothGreens.push_back(p[1]);
+                            smoothBlues.push_back(p[0]);
+                        }
+                        if (grad <= 24 && (!hasGlyphColor || distGlyph >= 72)) {
+                            localSmoothReds.push_back(p[2]);
+                            localSmoothGreens.push_back(p[1]);
+                            localSmoothBlues.push_back(p[0]);
+                        }
+                    }
+                if (smoothReds.size() >= 6) {
+                    reds.swap(smoothReds);
+                    greens.swap(smoothGreens);
+                    blues.swap(smoothBlues);
+                } else if (closeReds.size() >= 6) {
+                    reds.swap(closeReds);
+                    greens.swap(closeGreens);
+                    blues.swap(closeBlues);
+                } else if (localSmoothReds.size() >= 6) {
+                    // On steep multi-stop gradients, far left/right stops diverge from the
+                    // region-wide surfaceRef; use local smooth non-glyph backdrop directly.
+                    reds.swap(localSmoothReds);
+                    greens.swap(localSmoothGreens);
+                    blues.swap(localSmoothBlues);
+                } else if (closeReds.size() < 4) {
+                    reds.assign(1, GetRValue(surfaceRef));
+                    greens.assign(1, GetGValue(surfaceRef));
+                    blues.assign(1, GetBValue(surfaceRef));
+                }
+                const auto medianOf = [&histogram](std::vector<int>& values) -> int {
+                    std::fill(histogram.begin(), histogram.end(), 0);
+                    for (int value : values)
+                        ++histogram[size_t(std::clamp(value, 0, 255))];
+                    const int target = int(values.size() / 2) + 1;
+                    int seen = 0;
+                    for (int value = 0; value < 256; ++value) {
+                        seen += histogram[size_t(value)];
+                        if (seen >= target)
+                            return value;
+                    }
+                    return 255;
+                };
+                const size_t block = size_t(by) * size_t(blocksX) + size_t(bx);
+                const int medR = medianOf(reds);
+                const int medG = medianOf(greens);
+                const int medB = medianOf(blues);
+                blockRed[block] = medR;
+                blockGreen[block] = medG;
+                blockBlue[block] = medB;
+                long long spreadSum = 0;
+                for (size_t k = 0; k < reds.size(); ++k)
+                    spreadSum += std::abs(reds[k] - medR) + std::abs(greens[k] - medG) +
+                                 std::abs(blues[k] - medB);
+                blockSpread[block] =
+                    reds.empty() ? 4 : int(std::clamp<long long>(spreadSum / long(reds.size()), 1, 24));
+            }
+    }
+    std::vector<unsigned char> glyphMask(size_t(coverWidth) * size_t(coverHeight), 0);
+    std::vector<unsigned char> rawInk(size_t(coverWidth) * size_t(coverHeight), 0);
+    std::vector<unsigned char> structMask(size_t(coverWidth) * size_t(coverHeight), 0);
+    // Clean-moat barrier: once expansion outside `source` has crossed >= 2 clean surface
+    // pixels, any further ink encountered farther out belongs to an enclosing pill rim,
+    // swatch border, or adjacent icon rather than leftover strokes of this text.
+    RECT moatBounds{source.left - grow, source.top - grow,
+                    isColumn ? std::max<LONG>(region.right, source.right + grow)
+                               : (source.right + grow),
+                    source.bottom + grow};
+    {
+        const int sR = GetRValue(surfaceRef), sG = GetGValue(surfaceRef),
+                  sB = GetBValue(surfaceRef);
+        const LONG scanY0 = std::clamp<LONG>(std::max(region.top, source.top), 0, image.height);
+        const LONG scanY1 = std::clamp<LONG>(std::min(region.bottom, source.bottom), scanY0, image.height);
+        const LONG scanX0 = std::clamp<LONG>(std::max(region.left, source.left), 0, image.width);
+        const LONG scanX1 =
+            isColumn ? std::clamp<LONG>(region.right, scanX0, image.width)
+                       : std::clamp<LONG>(std::min(region.right, source.right), scanX0, image.width);
+        auto colClean = [&](LONG sx) {
+            if (sx < 0 || sx >= image.width || scanY1 <= scanY0)
+                return false;
+            for (LONG sy = scanY0; sy < scanY1; ++sy) {
+                const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
+                if (std::abs(int(p[2]) - sR) + std::abs(int(p[1]) - sG) +
+                        std::abs(int(p[0]) - sB) >=
+                    30)
+                    return false;
+            }
+            return true;
+        };
+        auto rowClean = [&](LONG sy) {
+            if (sy < 0 || sy >= image.height || scanX1 <= scanX0)
+                return false;
+            for (LONG sx = scanX0; sx < scanX1; ++sx) {
+                const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
+                if (std::abs(int(p[2]) - sR) + std::abs(int(p[1]) - sG) +
+                        std::abs(int(p[0]) - sB) >=
+                    30)
+                    return false;
+            }
+            return true;
+        };
+        int cleanRun = 0;
+        for (LONG sx = scanX0; sx < std::min(scanX1, scanX0 + 3) && colClean(sx); ++sx)
+            ++cleanRun;
+        for (LONG sx = scanX0 - 1; sx >= region.left; --sx) {
+            if (colClean(sx)) {
+                ++cleanRun;
+            } else if (cleanRun >= 2) {
+                moatBounds.left = std::max(moatBounds.left, sx + 1);
+                break;
+            }
+        }
+        cleanRun = 0;
+        for (LONG sx = scanX1 - 1; sx >= std::max(scanX0, scanX1 - 3) && colClean(sx);
+             --sx)
+            ++cleanRun;
+        for (LONG sx = scanX1; sx < region.right; ++sx) {
+            if (colClean(sx)) {
+                ++cleanRun;
+            } else if (cleanRun >= 2) {
+                moatBounds.right = std::min(moatBounds.right, sx - 1);
+                break;
+            }
+        }
+        cleanRun = 0;
+        for (LONG sy = scanY0; sy < std::min(scanY1, scanY0 + 3) && rowClean(sy); ++sy)
+            ++cleanRun;
+        for (LONG sy = scanY0 - 1; sy >= region.top; --sy) {
+            if (rowClean(sy)) {
+                ++cleanRun;
+            } else if (cleanRun >= 2) {
+                moatBounds.top = std::max(moatBounds.top, sy + 1);
+                break;
+            }
+        }
+        cleanRun = 0;
+        for (LONG sy = scanY1 - 1; sy >= std::max(scanY0, scanY1 - 3) && rowClean(sy);
+             --sy)
+            ++cleanRun;
+        for (LONG sy = scanY1; sy < region.bottom; ++sy) {
+            if (rowClean(sy)) {
+                ++cleanRun;
+            } else if (cleanRun >= 2) {
+                moatBounds.bottom = std::min(moatBounds.bottom, sy - 1);
+                break;
+            }
+        }
+    }
+    // Restrict glyph erasure strictly to detected lines (or rotated OBB bounds) so staggered
+    // or curved corners between connected speech bubbles never lose bubble borders or scenery.
+    const auto insideDetectedLine = [&](int sx, int sy) {
+        if (sx < moatBounds.left || sx > moatBounds.right || sy < moatBounds.top ||
+            sy > moatBounds.bottom)
+            return false;
+        if (tiltedObb) {
+            const float rad = -obb.angleDeg * 3.14159265f / 180.f;
+            const float ca = std::cos(rad), sa = std::sin(rad);
+            const float dx = float(sx) - obb.centerX;
+            const float dy = float(sy) - obb.centerY;
+            const float lx = dx * ca - dy * sa;
+            const float ly = dx * sa + dy * ca;
+            return std::abs(lx) <= obb.width * .5f + 2.5f &&
+                   std::abs(ly) <= obb.height * .5f + 2.5f;
+        }
+        if (!detectedLines.empty()) {
+            const int hGrow = isColumn ? 1 : std::min(3, grow);
+            const int vGrow = isColumn ? 2 : std::min(3, grow);
+            return std::any_of(detectedLines.begin(), detectedLines.end(),
+                               [&](RECT line) {
+                                   const int rReach =
+                                       (isColumn && region.right > line.right)
+                                           ? std::max(hGrow, int(region.right - line.right))
+                                           : hGrow;
+                                   return sx >= line.left - hGrow && sx <= line.right + rReach &&
+                                          sy >= line.top - vGrow && sy <= line.bottom + vGrow;
+                               });
+        }
+        return sx >= source.left - grow && sx <= source.right + grow &&
+               sy >= source.top - grow && sy <= source.bottom + grow;
+    };
+    for (int y = 0; y < coverHeight; ++y) {
+        for (int x = 0; x < coverWidth; ++x) {
+            const int sx = std::clamp(int(region.left) + x, 0, image.width - 1);
+            const int sy = std::clamp(int(region.top) + y, 0, image.height - 1);
+            const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
+            const size_t block = size_t(y / blockSize) * size_t(blocksX) + size_t(x / blockSize);
+            const int meanR = blockRed[block];
+            const int meanG = blockGreen[block];
+            const int meanB = blockBlue[block];
+            const int departure = std::abs(int(p[2]) - meanR) + std::abs(int(p[1]) - meanG) +
+                                  std::abs(int(p[0]) - meanB);
+            const int threshold = std::clamp(blockSpread[block] * 3 + 16, 18, 52);
+            const int distToGlyph =
+                hasGlyphColor ? (std::abs(int(p[2]) - GetRValue(glyphColor)) +
+                                 std::abs(int(p[1]) - GetGValue(glyphColor)) +
+                                 std::abs(int(p[0]) - GetBValue(glyphColor)))
+                              : 999;
+            const int glyphSurfDiff =
+                std::abs(GetRValue(glyphColor) - GetRValue(surfaceRef)) +
+                std::abs(GetGValue(glyphColor) - GetGValue(surfaceRef)) +
+                std::abs(GetBValue(glyphColor) - GetBValue(surfaceRef));
+            const bool closerToGlyph =
+                hasGlyphColor &&
+                ((departure > 14 && distToGlyph < departure) ||
+                 (isColumn && glyphSurfDiff >= 96 && distToGlyph <= 64));
+            unsigned char active = (departure > threshold || closerToGlyph) ? 1 : 0;
+            // White-haloed black kanji on dark panels report a dark background and bright glyph;
+            // mark enclosed near-black strokes inside the detected line so both halo and core erase.
+            if (!active && isColumn && hasGlyphColor && insideDetectedLine(sx, sy)) {
+                const int surfLum = (GetRValue(surfaceRef) + GetGValue(surfaceRef) + GetBValue(surfaceRef)) / 3;
+                const int glyphLum = (GetRValue(glyphColor) + GetGValue(glyphColor) + GetBValue(glyphColor)) / 3;
+                const int pLum = (int(p[2]) + int(p[1]) + int(p[0])) / 3;
+                if (surfLum < 80 && glyphLum > 190 && pLum < 75) {
+                    bool nearBrightHalo = false;
+                    for (int oy = -4; oy <= 4 && !nearBrightHalo; ++oy)
+                        for (int ox = -4; ox <= 4; ++ox) {
+                            const int nx = std::clamp(sx + ox, 0, image.width - 1);
+                            const int ny = std::clamp(sy + oy, 0, image.height - 1);
+                            const auto* np = &image.bgra[(size_t(ny) * image.width + nx) * 4];
+                            if ((int(np[2]) + int(np[1]) + int(np[0])) / 3 >= 195) {
+                                nearBrightHalo = true;
+                                break;
+                            }
+                        }
+                    if (nearBrightHalo)
+                        active = 1;
+                }
+            }
+            rawInk[size_t(y) * coverWidth + x] = active;
+            if (active && insideDetectedLine(sx, sy))
+                glyphMask[size_t(y) * coverWidth + x] = 1;
+        }
+    }
+    // Protect structural horizontal/vertical borders, table grid lines and form rules so
+    // glyph erasure never punches holes in table outlines or underlines outside text rows.
+    const auto insideOtherRegion = [&](int sx, int sy) -> bool {
+        for (const auto& other : protectedRegions) {
+            if (!Valid(other) || EqualRect(&other, &source))
+                continue;
+            if (sx >= other.left - 1 && sx < other.right + 1 &&
+                sy >= other.top - 1 && sy < other.bottom + 1)
+                return true;
+        }
+        return false;
+    };
+    const auto outsideImgInk = [&](int sx, int sy) -> bool {
+        if (sx < 0 || sx >= image.width || sy < 0 || sy >= image.height)
+            return false;
+        if (insideOtherRegion(sx, sy))
+            return false;
+        const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
+        // Compare against the nearest cover block's local backdrop rather than a single
+        // region-wide surfaceRef so smooth horizontal/vertical gradients never misclassify
+        // dark or bright gradient stops outside a cover box as continuous ink strokes.
+        const int bx = std::clamp((sx - int(region.left)) / blockSize, 0, blocksX - 1);
+        const int by = std::clamp((sy - int(region.top)) / blockSize, 0, blocksY - 1);
+        const size_t blk = size_t(by) * size_t(blocksX) + size_t(bx);
+        const int dSurf = std::abs(int(p[2]) - blockRed[blk]) +
+                          std::abs(int(p[1]) - blockGreen[blk]) +
+                          std::abs(int(p[0]) - blockBlue[blk]);
+        const int dGlyph = hasGlyphColor ? (std::abs(int(p[2]) - GetRValue(glyphColor)) +
+                                            std::abs(int(p[1]) - GetGValue(glyphColor)) +
+                                            std::abs(int(p[0]) - GetBValue(glyphColor)))
+                                         : 999;
+        return dSurf >= 36 || dGlyph < dSurf;
+    };
+    for (int y = 0; y < coverHeight; ++y) {
+        const int sy = int(region.top) + y;
+        const bool outsideSourceY = sy < source.top || sy >= source.bottom;
+        int x = 0;
+        while (x < coverWidth) {
+            if (!rawInk[size_t(y) * coverWidth + x]) {
+                ++x;
+                continue;
+            }
+            const int x0 = x;
+            int gap = 0;
+            while (x < coverWidth) {
+                if (rawInk[size_t(y) * coverWidth + x]) {
+                    gap = 0;
+                    ++x;
+                } else if (gap == 0 && x + 1 < coverWidth && rawInk[size_t(y) * coverWidth + x + 1]) {
+                    gap = 1;
+                    ++x;
+                } else {
+                    break;
+                }
+            }
+            const int x1 = (x > x0 && !rawInk[size_t(y) * coverWidth + x - 1]) ? x - 1 : x;
+            const int runLen = x1 - x0;
+            if (runLen < 12)
+                continue;
+            int thinCols = 0;
+            for (int k = x0; k < x1; ++k) {
+                int up = y, down = y;
+                while (up > 0 && y - up < 5 && rawInk[size_t(up - 1) * coverWidth + k])
+                    --up;
+                while (down + 1 < coverHeight && down - y < 5 &&
+                       rawInk[size_t(down + 1) * coverWidth + k])
+                    ++down;
+                if (down - up + 1 <= 4)
+                    ++thinCols;
+            }
+            if (thinCols * 10 < runLen * 7)
+                continue;
+            const bool fullSpan =
+                runLen >= std::max(outsideSourceY ? 28 : 40, int(coverWidth * (outsideSourceY ? .60f : .76f)));
+            const bool continuesLeft =
+                x0 <= 1 && region.left >= 3 &&
+                (outsideImgInk(int(region.left) - 2, sy) ||
+                 outsideImgInk(int(region.left) - 3, sy));
+            const bool continuesRight =
+                x1 >= coverWidth - 1 && region.right + 2 < image.width &&
+                (outsideImgInk(int(region.right) + 1, sy) ||
+                 outsideImgInk(int(region.right) + 2, sy));
+            const bool outsideRule =
+                outsideSourceY && runLen >= std::max(16, int(detectedHeight * 1.1f)) &&
+                !insideOtherRegion(int(region.left) + (x0 + x1) / 2, sy);
+            if (fullSpan || continuesLeft || continuesRight || outsideRule) {
+                // Extend a horizontal structural rule into an adjacent row (y - 1 / y + 1)
+                // only when that row itself spans almost the entire run (e.g. an anti-aliased
+                // border halo); never climb into sparse glyph serifs resting above an underline.
+                auto rowSpansRun = [&](int yy) -> bool {
+                    if (yy < 0 || yy >= coverHeight)
+                        return false;
+                    int hits = 0;
+                    for (int k = x0; k < x1; ++k)
+                        if (rawInk[size_t(yy) * coverWidth + k])
+                            ++hits;
+                    return hits * 100 >= runLen * 85;
+                };
+                const bool extendUp = rowSpansRun(y - 1);
+                const bool extendDown = rowSpansRun(y + 1);
+                for (int k = x0; k < x1; ++k) {
+                    if (rawInk[size_t(y) * coverWidth + k])
+                        structMask[size_t(y) * coverWidth + k] = 1;
+                    if (extendUp && rawInk[size_t(y - 1) * coverWidth + k])
+                        structMask[size_t(y - 1) * coverWidth + k] = 1;
+                    if (extendDown && rawInk[size_t(y + 1) * coverWidth + k])
+                        structMask[size_t(y + 1) * coverWidth + k] = 1;
+                }
+            }
+        }
+    }
+    for (int x = 0; x < coverWidth; ++x) {
+        const int sx = int(region.left) + x;
+        const bool outsideSourceX = sx < source.left || sx >= source.right;
+        int y = 0;
+        while (y < coverHeight) {
+            if (!rawInk[size_t(y) * coverWidth + x]) {
+                ++y;
+                continue;
+            }
+            const int y0 = y;
+            int gap = 0;
+            while (y < coverHeight) {
+                if (rawInk[size_t(y) * coverWidth + x]) {
+                    gap = 0;
+                    ++y;
+                } else if (gap == 0 && y + 1 < coverHeight && rawInk[size_t(y + 1) * coverWidth + x]) {
+                    gap = 1;
+                    ++y;
+                } else {
+                    break;
+                }
+            }
+            const int y1 = (y > y0 && !rawInk[size_t(y - 1) * coverWidth + x]) ? y - 1 : y;
+            const int runLen = y1 - y0;
+            const int minVRun = outsideSourceX ? std::max(6, coverHeight / 3) : 12;
+            if (runLen < minVRun)
+                continue;
+            int thinRows = 0, clearRows = 0;
+            for (int k = y0; k < y1; ++k) {
+                int l = x, r = x;
+                while (l > 0 && x - l < 5 && rawInk[size_t(k) * coverWidth + (l - 1)])
+                    --l;
+                while (r + 1 < coverWidth && r - x < 5 && rawInk[size_t(k) * coverWidth + (r + 1)])
+                    ++r;
+                if (r - l + 1 <= 4) {
+                    ++thinRows;
+                    const bool clearL = (l < 2) || !rawInk[size_t(k) * coverWidth + (l - 2)];
+                    const bool clearR =
+                        (r + 2 >= coverWidth) || !rawInk[size_t(k) * coverWidth + (r + 2)];
+                    if (clearL && clearR)
+                        ++clearRows;
+                }
+            }
+            if (thinRows * 10 < runLen * 7)
+                continue;
+            const int syMid = int(region.top) + (y0 + y1) / 2;
+            if (insideOtherRegion(sx, syMid))
+                continue;
+            const bool continuesTop =
+                y0 <= 1 && region.top >= 3 &&
+                (outsideImgInk(sx, int(region.top) - 2) ||
+                 outsideImgInk(sx, int(region.top) - 3));
+            const bool continuesBottom =
+                y1 >= coverHeight - 1 && region.bottom + 2 < image.height &&
+                (outsideImgInk(sx, int(region.bottom) + 1) ||
+                 outsideImgInk(sx, int(region.bottom) + 2));
+            // A genuine vertical divider or table rule either continues past the cover
+            // bounds (outside neighboring text boxes) or spans the full cover height
+            // outside source text; glyph stems ("l", "I", "1", "m", "d") never qualify.
+            const bool continuousDivider =
+                (continuesTop || continuesBottom) && runLen >= std::max(14, int(coverHeight * .65f));
+            const bool edgeFrameBorder =
+                outsideSourceX && runLen >= std::max(14, coverHeight - 2) &&
+                clearRows * 10 >= runLen * 8;
+            if (continuousDivider || edgeFrameBorder) {
+                for (int k = y0; k < y1; ++k) {
+                    int l = x, r = x;
+                    while (l > 0 && x - l < 4 && rawInk[size_t(k) * coverWidth + (l - 1)])
+                        --l;
+                    while (r + 1 < coverWidth && r - x < 4 && rawInk[size_t(k) * coverWidth + (r + 1)])
+                        ++r;
+                    if (r - l + 1 <= 4) {
+                        for (int xx = l; xx <= r; ++xx)
+                            structMask[size_t(k) * coverWidth + xx] = 1;
+                    } else if (rawInk[size_t(k) * coverWidth + x]) {
+                        structMask[size_t(k) * coverWidth + x] = 1;
+                    }
+                }
+            }
+        }
+    }
+    {
+        // Protect curved speech-bubble outlines and continuous scenery strokes that exit the
+        // repair region boundary and continue into surrounding artwork.
+        const auto insideTightText = [&](int sx, int sy) -> bool {
+            if (tiltedObb) {
+                const float rad = -obb.angleDeg * 3.14159265f / 180.f;
+                const float ca = std::cos(rad), sa = std::sin(rad);
+                const float dx = float(sx) - obb.centerX;
+                const float dy = float(sy) - obb.centerY;
+                return std::abs(dx * ca - dy * sa) <= obb.width * .5f &&
+                       std::abs(dx * sa + dy * ca) <= obb.height * .5f;
+            }
+            if (!detectedLines.empty()) {
+                return std::any_of(detectedLines.begin(), detectedLines.end(),
+                                   [&](RECT line) {
+                                       return sx >= line.left && sx < line.right &&
+                                              sy >= line.top && sy < line.bottom;
+                                   });
+            }
+            return sx >= source.left && sx < source.right && sy >= source.top && sy < source.bottom;
+        };
+        std::vector<unsigned char> visited(rawInk.size(), 0);
+        std::vector<int> stack;
+        std::vector<int> comp;
+        for (int sy0 = 0; sy0 < coverHeight; ++sy0) {
+            for (int sx0 = 0; sx0 < coverWidth; ++sx0) {
+                const int startIdx = sy0 * coverWidth + sx0;
+                if (!rawInk[size_t(startIdx)] || visited[size_t(startIdx)])
+                    continue;
+                visited[size_t(startIdx)] = 1;
+                stack.clear();
+                comp.clear();
+                stack.push_back(startIdx);
+                int borderExits = 0;
+                int inTight = 0, outTight = 0;
+                int minX = sx0, maxX = sx0, minY = sy0, maxY = sy0;
+                while (!stack.empty()) {
+                    const int cur = stack.back();
+                    stack.pop_back();
+                    comp.push_back(cur);
+                    const int cx = cur % coverWidth;
+                    const int cy = cur / coverWidth;
+                    minX = std::min(minX, cx);
+                    maxX = std::max(maxX, cx);
+                    minY = std::min(minY, cy);
+                    maxY = std::max(maxY, cy);
+                    const int imgX = int(region.left) + cx;
+                    const int imgY = int(region.top) + cy;
+                    const bool insideText = insideTightText(imgX, imgY);
+                    if (insideText) {
+                        ++inTight;
+                    } else {
+                        ++outTight;
+                        if (cx == 0 && (outsideImgInk(imgX - 1, imgY) || outsideImgInk(imgX - 2, imgY)))
+                            ++borderExits;
+                        if (cx == coverWidth - 1 &&
+                            (outsideImgInk(imgX + 1, imgY) || outsideImgInk(imgX + 2, imgY)))
+                            ++borderExits;
+                        if (cy == 0 && (outsideImgInk(imgX, imgY - 1) || outsideImgInk(imgX, imgY - 2)))
+                            ++borderExits;
+                        if (cy == coverHeight - 1 &&
+                            (outsideImgInk(imgX, imgY + 1) || outsideImgInk(imgX, imgY + 2)))
+                            ++borderExits;
+                    }
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (!dx && !dy)
+                                continue;
+                            const int nx = cx + dx, ny = cy + dy;
+                            if (nx < 0 || nx >= coverWidth || ny < 0 || ny >= coverHeight)
+                                continue;
+                            const int nIdx = ny * coverWidth + nx;
+                            if (!rawInk[size_t(nIdx)] || visited[size_t(nIdx)])
+                                continue;
+                            visited[size_t(nIdx)] = 1;
+                            stack.push_back(nIdx);
+                        }
+                    }
+                }
+                if (borderExits > 0 && outTight > 0) {
+                    const bool exteriorSpill = borderExits >= 3 && outTight * 10 >= (inTight + outTight) * 6;
+                    for (int idx : comp) {
+                        const int cx = idx % coverWidth, cy = idx / coverWidth;
+                        if (exteriorSpill || !insideTightText(int(region.left) + cx, int(region.top) + cy))
+                            structMask[size_t(idx)] = 1;
+                    }
+                }
+            }
+        }
+    }
+    for (size_t idx = 0; idx < glyphMask.size(); ++idx)
+        if (structMask[idx])
+            glyphMask[idx] = 0;
+    std::vector<unsigned char> grown = glyphMask;
+    for (int y = 0; y < coverHeight; ++y)
+        for (int x = 0; x < coverWidth; ++x) {
+            if (!glyphMask[size_t(y) * coverWidth + x])
+                continue;
+            for (int dy = -3; dy <= 3; ++dy)
+                for (int dx = -3; dx <= 3; ++dx) {
+                    if (dx * dx + dy * dy > 10)
+                        continue;
+                    const int nx = x + dx, ny = y + dy;
+                    const int gsx = int(region.left) + nx, gsy = int(region.top) + ny;
+                    if (nx >= 0 && nx < coverWidth && ny >= 0 && ny < coverHeight &&
+                        gsx >= moatBounds.left && gsx <= moatBounds.right &&
+                        gsy >= moatBounds.top && gsy <= moatBounds.bottom &&
+                        !structMask[size_t(ny) * coverWidth + nx])
+                        grown[size_t(ny) * coverWidth + nx] = 1;
+                }
+        }
+    std::vector<unsigned char> haloMask(size_t(coverWidth) * size_t(coverHeight), 0);
+    for (int y = 0; y < coverHeight; ++y)
+        for (int x = 0; x < coverWidth; ++x) {
+            if (!grown[size_t(y) * coverWidth + x])
+                continue;
+            for (int dy = -2; dy <= 2; ++dy)
+                for (int dx = -2; dx <= 2; ++dx) {
+                    const int nx = x + dx, ny = y + dy;
+                    if (nx >= 0 && nx < coverWidth && ny >= 0 && ny < coverHeight &&
+                        !grown[size_t(ny) * coverWidth + nx] &&
+                        !structMask[size_t(ny) * coverWidth + nx])
+                        haloMask[size_t(ny) * coverWidth + nx] = 1;
+                }
+        }
+    cover.resize(size_t(coverWidth) * size_t(coverHeight) * 4);
+    for (int y = 0; y < coverHeight; ++y)
+        for (int x = 0; x < coverWidth; ++x) {
+            auto* p = &cover[(size_t(y) * coverWidth + x) * 4];
+            const int sx = std::clamp(int(region.left) + x, 0, image.width - 1);
+            const int sy = std::clamp(int(region.top) + y, 0, image.height - 1);
+            const auto* src = &image.bgra[(size_t(sy) * image.width + sx) * 4];
+            p[0] = src[0];
+            p[1] = src[1];
+            p[2] = src[2];
+            p[3] = 255;
+        }
+    std::vector<unsigned char> rowFull(size_t(coverHeight), 0);
+    for (int y = 0; y < coverHeight; ++y) {
+        int masked = 0;
+        for (int x = 0; x < coverWidth; ++x)
+            masked += grown[size_t(y) * coverWidth + x] ? 1 : 0;
+        rowFull[size_t(y)] = masked == coverWidth ? 1 : 0;
+        int x = 0;
+        while (x < coverWidth) {
+            if (!grown[size_t(y) * coverWidth + x]) {
+                ++x;
+                continue;
+            }
+            const int runStart = x;
+            while (x < coverWidth && grown[size_t(y) * coverWidth + x])
+                ++x;
+            const int runEnd = x;
+            int leftX = runStart - 1, rightX = runEnd;
+            if (leftX > 0 && !grown[size_t(y) * coverWidth + (leftX - 1)] &&
+                !structMask[size_t(y) * coverWidth + (leftX - 1)])
+                --leftX;
+            if (rightX + 1 < coverWidth && !grown[size_t(y) * coverWidth + (rightX + 1)] &&
+                !structMask[size_t(y) * coverWidth + (rightX + 1)])
+                ++rightX;
+            const bool hasLeft = leftX >= 0 && !structMask[size_t(y) * coverWidth + leftX],
+                       hasRight = rightX < coverWidth && !structMask[size_t(y) * coverWidth + rightX];
+            for (int k = runStart; k < runEnd; ++k) {
+                auto* p = &cover[(size_t(y) * coverWidth + k) * 4];
+                int yUp = y - 1;
+                while (yUp >= 0 && (grown[size_t(yUp) * coverWidth + k] ||
+                                    structMask[size_t(yUp) * coverWidth + k]))
+                    --yUp;
+                if (yUp > 0 && !grown[size_t(yUp - 1) * coverWidth + k] &&
+                    !structMask[size_t(yUp - 1) * coverWidth + k])
+                    --yUp;
+                int yDown = y + 1;
+                while (yDown < coverHeight && (grown[size_t(yDown) * coverWidth + k] ||
+                                               structMask[size_t(yDown) * coverWidth + k]))
+                    ++yDown;
+                if (yDown + 1 < coverHeight && !grown[size_t(yDown + 1) * coverWidth + k] &&
+                    !structMask[size_t(yDown + 1) * coverWidth + k])
+                    ++yDown;
+                const auto* upPixel =
+                    yUp >= 0 ? &cover[(size_t(yUp) * coverWidth + k) * 4] : nullptr;
+                const auto* downPixel =
+                    yDown < coverHeight ? &cover[(size_t(yDown) * coverWidth + k) * 4] : nullptr;
+                const auto* leftPixel =
+                    hasLeft ? &cover[(size_t(y) * coverWidth + leftX) * 4] : nullptr;
+                const auto* rightPixel =
+                    hasRight ? &cover[(size_t(y) * coverWidth + rightX) * 4] : nullptr;
+                const float vBias = (runEnd - runStart > 8) ? 2.2f : 1.4f;
+                const size_t localBlk =
+                    size_t(std::clamp(y / blockSize, 0, blocksY - 1)) * size_t(blocksX) +
+                    size_t(std::clamp(k / blockSize, 0, blocksX - 1));
+                const auto sampleNearSurface = [&](const unsigned char* sample) {
+                    if (!sample)
+                        return false;
+                    return std::abs(int(sample[2]) - blockRed[localBlk]) +
+                               std::abs(int(sample[1]) - blockGreen[localBlk]) +
+                               std::abs(int(sample[0]) - blockBlue[localBlk]) <
+                           56;
+                };
+                const bool preferSurfaceSamples =
+                    sampleNearSurface(upPixel) || sampleNearSurface(downPixel) ||
+                    sampleNearSurface(leftPixel) || sampleNearSurface(rightPixel);
+                float sumW = 0.f, accum[3]{};
+                auto addSample = [&](const unsigned char* sample, float dist, float factor) {
+                    if (!sample)
+                        return;
+                    if (preferSurfaceSamples && !sampleNearSurface(sample))
+                        return;
+                    const float w = factor / std::max(1.f, dist);
+                    accum[0] += float(sample[0]) * w;
+                    accum[1] += float(sample[1]) * w;
+                    accum[2] += float(sample[2]) * w;
+                    sumW += w;
+                };
+                addSample(upPixel, float(y - yUp), vBias);
+                addSample(downPixel, float(yDown - y), vBias);
+                addSample(leftPixel, float(k - leftX), 1.f);
+                addSample(rightPixel, float(rightX - k), 1.f);
+                if (sumW > 0.f) {
+                    for (int c = 0; c < 3; ++c)
+                        p[c] = static_cast<unsigned char>(
+                            std::clamp(int(accum[c] / sumW + .5f), 0, 255));
+                    p[3] = 255;
+                }
+            }
+        }
+    }
+    // Smooth the repaired strokes inside the mask: scanline interpolation along a large heading
+    // leaves faint vertical banding where the letter stems stood, and a short blur removes it
+    // while the rim still blends into the untouched artwork.
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<unsigned char> scratch(cover);
+        for (int y = 1; y + 1 < coverHeight; ++y)
+            for (int x = 1; x + 1 < coverWidth; ++x) {
+                if (!grown[size_t(y) * coverWidth + x] || structMask[size_t(y) * coverWidth + x])
+                    continue;
+                int sums[3]{}, cnt = 0;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const size_t nIdx = size_t(y + dy) * coverWidth + (x + dx);
+                        if (structMask[nIdx] || (rawInk[nIdx] && !grown[nIdx]))
+                            continue;
+                        const auto* q = &cover[nIdx * 4];
+                        sums[0] += q[0];
+                        sums[1] += q[1];
+                        sums[2] += q[2];
+                        ++cnt;
+                    }
+                if (cnt <= 0)
+                    continue;
+                auto* p = &scratch[(size_t(y) * coverWidth + x) * 4];
+                p[0] = static_cast<unsigned char>(sums[0] / cnt);
+                p[1] = static_cast<unsigned char>(sums[1] / cnt);
+                p[2] = static_cast<unsigned char>(sums[2] / cnt);
+                p[3] = 255;
+            }
+        cover.swap(scratch);
+    } // A scanline that is entirely glyph (a large heading) has no neighbour to copy, so the
+    // band surface colour carries it.
+    for (int y = 0; y < coverHeight; ++y) {
+        if (!rowFull[size_t(y)])
+            continue;
+        const float fy = coverHeight > 1 ? float(y) / float(coverHeight - 1) : .5f;
+        const int by = std::clamp(y / blockSize, 0, blocksY - 1);
+        for (int x = 0; x < coverWidth; ++x) {
+            const size_t idx = size_t(y) * coverWidth + x;
+            if (!grown[idx] || structMask[idx])
+                continue;
+            const float fx = coverWidth > 1 ? float(x) / float(coverWidth - 1) : .5f;
+            const int bx = std::clamp(x / blockSize, 0, blocksX - 1);
+            const size_t localBlk = size_t(by) * size_t(blocksX) + size_t(bx);
+            const float localRgb[3] = {float(blockRed[localBlk]), float(blockGreen[localBlk]),
+                                       float(blockBlue[localBlk])};
+            auto* p = &cover[(size_t(y) * coverWidth + x) * 4];
+            for (int ch = 0; ch < 3; ++ch) {
+                const float topValue = float(corner[0][ch]) +
+                                       float(corner[1][ch] - corner[0][ch]) * fx;
+                const float bottomValue = float(corner[2][ch]) +
+                                          float(corner[3][ch] - corner[2][ch]) * fx;
+                const float value = topValue + (bottomValue - topValue) * fy;
+                const float blended = value * .35f + localRgb[ch] * .65f;
+                p[2 - ch] = static_cast<unsigned char>(std::clamp(int(blended + .5f), 0, 255));
+            }
+            p[3] = 255;
+        }
+    }
+    // Rebuilt strokes take the flattened tone so scanline seams disappear. Every other pixel
+    // keeps the captured artwork, which matches the reference product: only the glyph
+    // strokes are erased, and the surface around them stays byte for byte.
+    const auto blockValue = [&](int channel, int bx, int by) -> float {
+        bx = std::clamp(bx, 0, blocksX - 1);
+        by = std::clamp(by, 0, blocksY - 1);
+        const size_t index = size_t(by) * size_t(blocksX) + size_t(bx);
+        switch (channel) {
+        case 0:
+            return float(blockRed[index]);
+        case 1:
+            return float(blockGreen[index]);
+        default:
+            return float(blockBlue[index]);
+        }
+    };
+    for (int y = 0; y < coverHeight; ++y) {
+        const float gy = (float(y) + .5f) / float(blockSize) - .5f;
+        const int y0 = int(std::floor(gy));
+        const float ty = gy - float(y0);
+        for (int x = 0; x < coverWidth; ++x) {
+            const float gx = (float(x) + .5f) / float(blockSize) - .5f;
+            const int x0 = int(std::floor(gx));
+            const float tx = gx - float(x0);
+            const size_t idx = size_t(y) * coverWidth + x;
+            const size_t blockIdx =
+                size_t(std::clamp(y / blockSize, 0, blocksY - 1)) * size_t(blocksX) +
+                size_t(std::clamp(x / blockSize, 0, blocksX - 1));
+            const bool smoothSurface = blockSpread[blockIdx] <= 8;
+            const float weight = structMask[idx] ? 0.f
+                                 : grown[idx]    ? (smoothSurface ? .86f : .58f)
+                                 : haloMask[idx] ? (smoothSurface ? .45f : .22f)
+                                                 : 0.f;
+            if (weight <= 0.f)
+                continue;
+            auto* p = &cover[idx * 4];
+            float target[3]{};
+            for (int ch = 0; ch < 3; ++ch) {
+                const float top =
+                    blockValue(ch, x0, y0) * (1 - tx) + blockValue(ch, x0 + 1, y0) * tx;
+                const float bottom =
+                    blockValue(ch, x0, y0 + 1) * (1 - tx) + blockValue(ch, x0 + 1, y0 + 1) * tx;
+                target[ch] = top * (1 - ty) + bottom * ty;
+            }
+            const float deviation = (std::abs(target[0] - float(p[2])) +
+                                     std::abs(target[1] - float(p[1])) +
+                                     std::abs(target[2] - float(p[0]))) /
+                                    3.f;
+            const float falloff = smoothSurface ? 36.f : 24.f;
+            const float adaptive = weight / (1.f + deviation / falloff);
+            for (int ch = 0; ch < 3; ++ch) {
+                const float current = float(p[2 - ch]);
+                p[2 - ch] = static_cast<unsigned char>(
+                    std::clamp(int(current + (target[ch] - current) * adaptive + .5f), 0, 255));
+                p[3] = 255;
+            }
+        }
+    }
+    for (size_t idx = 0; idx < grown.size(); ++idx) {
+        auto* p = &cover[idx * 4];
+        if (structMask[idx] || (!grown[idx] && !haloMask[idx])) {
+            p[0] = p[1] = p[2] = p[3] = 0;
+        } else if (haloMask[idx] && !grown[idx]) {
+            constexpr unsigned a = 140;
+            p[0] = static_cast<unsigned char>((unsigned(p[0]) * a + 127) / 255);
+            p[1] = static_cast<unsigned char>((unsigned(p[1]) * a + 127) / 255);
+            p[2] = static_cast<unsigned char>((unsigned(p[2]) * a + 127) / 255);
+            p[3] = a;
+        } else {
+            p[3] = 255;
+        }
+    }
+    return cover;
+}
+
+void RunCoverWorkItems(const Image& image, const std::vector<RECT>& protectedRegions,
+                       std::vector<CoverWorkItem>& jobs, std::stop_token stop = {}) {
+    if (jobs.empty())
+        return;
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency() / 2);
+    const size_t workers = jobs.size() >= 4 ? std::min<size_t>({jobs.size(), size_t(4), hw}) : 1;
+    if (workers <= 1) {
+        for (auto& job : jobs) {
+            if (stop.stop_requested())
+                break;
+            job.cover = BuildRegionCover(image, job.region, job.surfaceRef, job.source, *job.detectedLines,
+                                         job.obb, job.tiltedObb, job.isColumn, job.grow, job.detectedHeight,
+                                         job.textColor, protectedRegions);
+        }
+        return;
+    }
+    std::atomic<size_t> next{0};
+    std::vector<std::future<void>> pool;
+    pool.reserve(workers);
+    for (size_t w = 0; w < workers; ++w) {
+        pool.push_back(std::async(std::launch::async, [&] {
+            for (;;) {
+                if (stop.stop_requested())
+                    return;
+                const size_t idx = next.fetch_add(1);
+                if (idx >= jobs.size())
+                    return;
+                auto& job = jobs[idx];
+                job.cover = BuildRegionCover(image, job.region, job.surfaceRef, job.source, *job.detectedLines,
+                                             job.obb, job.tiltedObb, job.isColumn, job.grow, job.detectedHeight,
+                                             job.textColor, protectedRegions);
+            }
+        }));
+    }
+    for (auto& fut : pool)
+        fut.get();
+}
 } // namespace
+PrecomputedCovers PrecomputeLayoutCovers(const std::vector<TextRegion>& regions,
+                                         const std::vector<RECT>& protectedRegions, const Image& image,
+                                         const Settings& settings, std::stop_token stop) {
+    PrecomputedCovers result;
+    if (image.width <= 0 || image.height <= 0 || regions.empty() || stop.stop_requested())
+        return result;
+    result.width = image.width;
+    result.height = image.height;
+    const RECT bounds{0, 0, image.width, image.height};
+    const size_t n = regions.size();
+    std::vector<RECT> sources(n);
+    std::vector<float> lineHeights(n);
+    std::vector<std::optional<COLORREF>> surfaceColors(n);
+    std::vector<std::optional<COLORREF>> textColors(n);
+    std::vector<bool> columns(n, false);
+    std::vector<RECT> allProtected = protectedRegions;
+    allProtected.reserve(protectedRegions.size() + n);
+    for (size_t i = 0; i < n; ++i) {
+        if (stop.stop_requested())
+            return result;
+        const auto& r = regions[i];
+        RECT clipped{};
+        IntersectRect(&clipped, &r.rect, &bounds);
+        sources[i] = clipped;
+        if (!Valid(clipped))
+            continue;
+        allProtected.push_back(clipped);
+        auto pixels = InspectTextPixels(image, clipped);
+        lineHeights[i] = r.lineHeight;
+        const bool tiltedObb = r.obb.valid() && std::abs(r.obb.angleDeg) > 4.f;
+        if (!tiltedObb && IsVerticalSource(r.lines, clipped)) {
+            columns[i] = true;
+            std::vector<float> widths;
+            for (auto line : r.lines)
+                if (Width(line) > 0)
+                    widths.push_back(float(Width(line)));
+            if (widths.empty())
+                widths.push_back(float(Width(clipped)));
+            std::sort(widths.begin(), widths.end());
+            lineHeights[i] = std::max(1.f, widths[widths.size() / 2]);
+        } else if (tiltedObb) {
+            lineHeights[i] = std::max(8.f, r.obb.height);
+        }
+        const bool detectedRows = !pixels.lines.empty() && pixels.lineHeight >= 8;
+        if (!columns[i] && !tiltedObb && detectedRows && pixels.lines.size() == r.lines.size() &&
+            pixels.lineHeight >= lineHeights[i] * (r.lines.size() == 1 ? .48f : .65f) &&
+            pixels.lineHeight <= lineHeights[i] * .95f && !AnalyzeText(r.text).cjk) {
+            lineHeights[i] = pixels.lineHeight;
+        }
+        textColors[i] = pixels.color;
+        surfaceColors[i] = pixels.background;
+    }
+    // Same peer text-color harmonization as LayoutPositioned so precomputed glyph colors match.
+    {
+        auto colorDist = [](COLORREF a, COLORREF b) {
+            return std::abs(int(GetRValue(a)) - int(GetRValue(b))) +
+                   std::abs(int(GetGValue(a)) - int(GetGValue(b))) +
+                   std::abs(int(GetBValue(a)) - int(GetBValue(b)));
+        };
+        auto lum = [](COLORREF c) {
+            return int(.299 * GetRValue(c) + .587 * GetGValue(c) + .114 * GetBValue(c) + .5);
+        };
+        auto chroma = [](COLORREF c) {
+            const int r = GetRValue(c), g = GetGValue(c), b = GetBValue(c);
+            return std::max({r, g, b}) - std::min({r, g, b});
+        };
+        std::vector<COLORREF> resolvedBg(n, RGB(255, 255, 255));
+        for (size_t i = 0; i < n; ++i)
+            if (Valid(sources[i]))
+                resolvedBg[i] = surfaceColors[i].value_or(AnalyzeBackground(image, sources[i]).color);
+        for (size_t i = 0; i < n; ++i) {
+            if (!Valid(sources[i]) || textColors[i].has_value() || regions[i].text.empty())
+                continue;
+            int bestDist = INT_MAX;
+            std::optional<COLORREF> inherited;
+            for (size_t j = 0; j < n; ++j) {
+                if (i == j || !Valid(sources[j]) || !textColors[j].has_value())
+                    continue;
+                if (colorDist(resolvedBg[i], resolvedBg[j]) > 36)
+                    continue;
+                const float hi = std::max(1.f, lineHeights[i]), hj = std::max(1.f, lineHeights[j]);
+                if (std::max(hi, hj) > std::min(hi, hj) * 1.45f)
+                    continue;
+                const int d = std::abs(int(sources[i].left - sources[j].left)) * 2 +
+                              std::abs(int(sources[i].top - sources[j].top));
+                if (d < bestDist) {
+                    bestDist = d;
+                    inherited = textColors[j];
+                }
+            }
+            textColors[i] = inherited.value_or(lum(resolvedBg[i]) >= 140 ? RGB(32, 32, 32) : RGB(242, 242, 242));
+        }
+        std::vector<std::optional<COLORREF>> harmonized = textColors;
+        for (size_t i = 0; i < n; ++i) {
+            if (!Valid(sources[i]) || !textColors[i].has_value() || regions[i].text.empty())
+                continue;
+            const COLORREF ci = *textColors[i];
+            const int bgLumI = lum(resolvedBg[i]);
+            const int lumI = lum(ci);
+            const bool neutralI = chroma(ci) <= 28;
+            const bool darkOnLightI = lumI < bgLumI;
+            std::vector<int> rs, gs, bs;
+            for (size_t j = 0; j < n; ++j) {
+                if (!Valid(sources[j]) || !textColors[j].has_value() || regions[j].text.empty())
+                    continue;
+                if (colorDist(resolvedBg[i], resolvedBg[j]) > 36)
+                    continue;
+                const float hi = std::max(1.f, lineHeights[i]), hj = std::max(1.f, lineHeights[j]);
+                const bool sameTier = std::max(hi, hj) <= std::min(hi, hj) * 1.28f;
+                const bool sameColumnParagraphs =
+                    regions[i].lines.size() >= 2 && regions[j].lines.size() >= 2 &&
+                    std::abs(int(sources[i].left - sources[j].left)) <= 28;
+                if (!sameTier && !sameColumnParagraphs)
+                    continue;
+                const COLORREF cj = *textColors[j];
+                const int lumJ = lum(cj);
+                const bool neutralJ = chroma(cj) <= 28;
+                const bool darkOnLightJ = lumJ < lum(resolvedBg[j]);
+                bool compatible = false;
+                if (neutralI && neutralJ && darkOnLightI == darkOnLightJ) {
+                    const int maxLumDiff = sameColumnParagraphs ? 68 : 38;
+                    compatible = std::abs(lumI - lumJ) <= maxLumDiff;
+                } else if (!neutralI && !neutralJ) {
+                    compatible = colorDist(ci, cj) <= 64;
+                }
+                if (compatible) {
+                    rs.push_back(GetRValue(cj));
+                    gs.push_back(GetGValue(cj));
+                    bs.push_back(GetBValue(cj));
+                }
+            }
+            if (rs.size() >= 2) {
+                std::sort(rs.begin(), rs.end());
+                std::sort(gs.begin(), gs.end());
+                std::sort(bs.begin(), bs.end());
+                const size_t pick = (neutralI && darkOnLightI && bgLumI >= 180) ? rs.size() / 3 : rs.size() / 2;
+                harmonized[i] = RGB(rs[pick], gs[pick], bs[pick]);
+            }
+        }
+        for (size_t i = 0; i < n; ++i)
+            if (harmonized[i].has_value())
+                textColors[i] = harmonized[i];
+    }
+    (void)settings;
+    std::vector<CoverWorkItem> jobs;
+    jobs.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        if (stop.stop_requested())
+            return result;
+        const auto& r = regions[i];
+        const RECT source = sources[i];
+        const bool tiltedObb = r.obb.valid() && std::abs(r.obb.angleDeg) > 4.f;
+        if (!Valid(source) || tiltedObb || r.lines.empty())
+            continue;
+        const float detectedHeight = lineHeights[i];
+        const COLORREF itemBg = surfaceColors[i].value_or(AnalyzeBackground(image, source).color);
+        const int grow = std::max(columns[i] ? 2 : 4,
+                                  int(std::ceil((detectedHeight > 0 ? detectedHeight : 12.f) * .12f)));
+        const int lineGrow = columns[i] ? 2 : std::min(4, grow);
+        for (const RECT& line : r.lines) {
+            if (!Valid(line))
+                continue;
+            RECT coverTarget = line;
+            if (columns[i] && surfaceColors[i].has_value() && Width(line) >= 12) {
+                const COLORREF sbg = *surfaceColors[i];
+                const int sbr = GetRValue(sbg), sbgG = GetGValue(sbg), sbb = GetBValue(sbg);
+                const int maxRuby = std::clamp(int(Width(line) * 2 / 3), 6, 18);
+                LONG extraRight = 0;
+                for (int dx = 0; dx < maxRuby; ++dx) {
+                    const LONG sx = line.right + dx;
+                    if (sx >= image.width)
+                        break;
+                    bool hitsNeighbor = false;
+                    for (const RECT& other : r.lines) {
+                        if (!EqualRect(&other, &line) && sx >= other.left - 1 && sx < other.right &&
+                            line.top < other.bottom && line.bottom > other.top) {
+                            hitsNeighbor = true;
+                            break;
+                        }
+                    }
+                    if (!hitsNeighbor) {
+                        for (const RECT& other : allProtected) {
+                            if (!EqualRect(&other, &source) && !Conflicts(source, other) &&
+                                sx >= other.left - 1 && sx < other.right && line.top < other.bottom &&
+                                line.bottom > other.top) {
+                                hitsNeighbor = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (hitsNeighbor)
+                        break;
+                    int clean = 0, total = 0;
+                    for (LONG y = std::max(0L, line.top); y < std::min<LONG>(image.height, line.bottom); ++y) {
+                        const auto* p = &image.bgra[(size_t(y) * image.width + sx) * 4];
+                        if (std::abs(int(p[2]) - sbr) + std::abs(int(p[1]) - sbgG) +
+                                std::abs(int(p[0]) - sbb) <
+                            48)
+                            ++clean;
+                        ++total;
+                    }
+                    if (total > 0 && clean * 100 < total * 35)
+                        break;
+                    extraRight = dx + 1;
+                }
+                coverTarget.right += extraRight;
+            }
+            const RECT padded = ComputePaddedCoverRect(coverTarget, lineGrow, source, true, image, allProtected);
+            if (!Valid(padded))
+                continue;
+            const COLORREF localSurface =
+                (!columns[i] && r.lines.size() >= 2)
+                    ? InspectTextPixels(image, coverTarget).background.value_or(AnalyzeBackground(image, padded).color)
+                    : itemBg;
+            jobs.push_back({i, 0, padded, source, localSurface, &r.lines, r.obb, false, columns[i], grow,
+                            detectedHeight, textColors[i], {}});
+        }
+    }
+    RunCoverWorkItems(image, allProtected, jobs, stop);
+    result.entries.reserve(jobs.size());
+    for (auto& job : jobs) {
+        if (job.cover.empty())
+            continue;
+        result.entries.push_back({job.region, job.source, job.surfaceRef,
+                                  job.textColor.value_or(RGB(0, 0, 0)), job.textColor.has_value(),
+                                  job.isColumn, job.tiltedObb, job.grow, job.detectedLines->size(),
+                                  std::move(job.cover)});
+    }
+    return result;
+}
 std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, const Image& image,
-                                             const Settings& settings, UINT dpi) {
+                                             const Settings& settings, UINT dpi, const PrecomputedCovers* precomputed) {
     if (image.width <= 0 || image.height <= 0)
         throw AppError("layout", "截图尺寸无效");
     ComPtr<IDWriteFactory> factory;
@@ -1257,6 +2513,13 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         std::vector<std::wstring> glyphs;
     };
     std::vector<SegmentPrep> preps(output.size());
+    std::unordered_map<uint64_t, std::vector<size_t>> precomputedIndex;
+    if (precomputed && precomputed->width == image.width && precomputed->height == image.height) {
+        precomputedIndex.reserve(precomputed->entries.size());
+        for (size_t pi = 0; pi < precomputed->entries.size(); ++pi)
+            precomputedIndex[CoverRectHash(precomputed->entries[pi].padded)].push_back(pi);
+    }
+    std::vector<CoverWorkItem> pendingCovers;
     std::vector<RECT> expandedVerticalBoxes;
     LONG contentLeft = image.width, contentRight = 0;
     for (size_t k = 0; k < output.size(); ++k) {
@@ -1733,17 +2996,33 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     item.suppressed = true;
                 continue;
             }
-            if (segment.sourcePixels && other.left < area.right && other.right > area.left) {
-                if (other.bottom <= source.top + 4 && other.top < source.top)
-                    area.top = std::max(area.top, std::min(source.bottom - 1, (source.top + other.bottom + 1) / 2));
-                if (other.top >= source.bottom - 4 && other.bottom > source.bottom)
-                    area.bottom = std::min(area.bottom, std::max(source.top + 1, (source.bottom + other.top) / 2));
-            }
-            if (segment.sourcePixels && other.top < area.bottom && other.bottom > area.top) {
-                if (other.right <= source.left + 8 && other.left < source.left)
-                    area.left = std::max(area.left, std::min(source.right - 1, (source.left + other.right + 1) / 2));
-                if (other.left >= source.right - 8 && other.right > source.right)
-                    area.right = std::min(area.right, std::max(source.left + 1, (source.right + other.left) / 2));
+            if (segment.sourcePixels) {
+                const LONG ovX = std::min(source.right, other.right) - std::max(source.left, other.left);
+                const LONG ovY = std::min(source.bottom, other.bottom) - std::max(source.top, other.top);
+                if (other.left < area.right && other.right > area.left) {
+                    if (other.bottom <= source.top + 4 && other.top < source.top)
+                        area.top = std::max(area.top, std::min(source.bottom - 1, (source.top + other.bottom + 1) / 2));
+                    else if (ovX > 0 && ovY > 4 && ovY <= ovX && other.top < source.top &&
+                             other.bottom < source.bottom)
+                        area.top = std::max(area.top, source.top);
+                    if (other.top >= source.bottom - 4 && other.bottom > source.bottom)
+                        area.bottom = std::min(area.bottom, std::max(source.top + 1, (source.bottom + other.top) / 2));
+                    else if (ovX > 0 && ovY > 4 && ovY <= ovX && other.bottom > source.bottom &&
+                             other.top > source.top)
+                        area.bottom = std::min(area.bottom, source.bottom);
+                }
+                if (other.top < area.bottom && other.bottom > area.top) {
+                    if (other.right <= source.left + 8 && other.left < source.left)
+                        area.left = std::max(area.left, std::min(source.right - 1, (source.left + other.right + 1) / 2));
+                    else if (ovY > 0 && ovX > 8 && ovX < ovY && other.left < source.left &&
+                             other.right < source.right)
+                        area.left = std::max(area.left, source.left);
+                    if (other.left >= source.right - 8 && other.right > source.right)
+                        area.right = std::min(area.right, std::max(source.left + 1, (source.right + other.left) / 2));
+                    else if (ovY > 0 && ovX > 8 && ovX < ovY && other.right > source.right &&
+                             other.left > source.left)
+                        area.right = std::min(area.right, source.right);
+                }
             }
         }
         // Do not let padding expand across table borders or cell dividers, and bound right-hand
@@ -1777,6 +3056,40 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 ++total;
             }
             return total > 0 && hits * 10 >= total * 7;
+        };
+        const auto isContinuousVTableRule = [&](LONG x) -> bool {
+            if (x < 0 || x >= image.width)
+                return false;
+            const LONG y0 = std::max<LONG>(0, source.top);
+            const LONG y1 = std::min<LONG>(image.height, source.bottom);
+            if (y1 - y0 < 6)
+                return false;
+            const int bgR = GetRValue(item.background), bgG = GetGValue(item.background),
+                      bgB = GetBValue(item.background);
+            auto isHit = [&](LONG y) -> bool {
+                const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                return std::abs(int(p[2]) - bgR) + std::abs(int(p[1]) - bgG) + std::abs(int(p[0]) - bgB) >= 48;
+            };
+            int inHits = 0, inTotal = 0;
+            const int step = std::max(1, int((y1 - y0) / 40));
+            for (LONG y = y0; y < y1; y += step) {
+                if (isHit(y))
+                    ++inHits;
+                ++inTotal;
+            }
+            if (inTotal <= 0 || inHits * 4 < inTotal * 3)
+                return false;
+            const LONG extTop = std::max<LONG>(0, y0 - 4);
+            int aboveHits = 0;
+            for (LONG y = extTop; y < y0; ++y)
+                if (isHit(y))
+                    ++aboveHits;
+            const LONG extBot = std::min<LONG>(image.height, y1 + 4);
+            int belowHits = 0;
+            for (LONG y = y1; y < extBot; ++y)
+                if (isHit(y))
+                    ++belowHits;
+            return aboveHits >= 3 || belowHits >= 3;
         };
         if (!coverOnly) {
             for (LONG y = source.top - 1; y >= area.top; --y)
@@ -1827,11 +3140,19 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                         maxOverhang = std::min(maxOverhang, float(std::max(0L, area.left - other.right)));
                 }
                 const LONG scanStart = std::max<LONG>(0, area.left - LONG(kOverhangAllowance));
-                for (LONG x = area.left - 1; x >= scanStart; --x)
-                    if (isVBorderCol(x, source.top, source.bottom)) {
+                const LONG scanFrom =
+                    std::max<LONG>(area.left - 1, std::min<LONG>(source.right - 4, source.left + 4));
+                for (LONG x = scanFrom; x >= scanStart; --x) {
+                    if (x >= area.left) {
+                        if (isContinuousVTableRule(x)) {
+                            maxOverhang = 0.f;
+                            break;
+                        }
+                    } else if (isVBorderCol(x, source.top, source.bottom)) {
                         maxOverhang = std::min(maxOverhang, float(std::max(0L, area.left - (x + 1))));
                         break;
                     }
+                }
             } else {
                 for (const auto& other : protectedRegions) {
                     if (!Valid(other) || EqualRect(&other, &source) || Conflicts(source, other))
@@ -1841,17 +3162,34 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                         maxOverhang = std::min(maxOverhang, float(std::max(0L, other.left - area.right)));
                 }
                 const LONG scanEnd = std::min<LONG>(image.width, area.right + LONG(kOverhangAllowance));
-                for (LONG x = area.right; x < scanEnd; ++x)
-                    if (isVBorderCol(x, source.top, source.bottom)) {
+                const LONG scanFrom =
+                    std::min<LONG>(area.right, std::max<LONG>(source.left + 4, source.right - 4));
+                for (LONG x = scanFrom; x < scanEnd; ++x) {
+                    if (x < area.right) {
+                        if (isContinuousVTableRule(x)) {
+                            maxOverhang = 0.f;
+                            break;
+                        }
+                    } else if (isVBorderCol(x, source.top, source.bottom)) {
                         maxOverhang = std::min(maxOverhang, float(std::max(0L, x - area.right)));
                         break;
                     }
+                }
             }
         }
         if (tiltedObb && !columns[i]) {
             maxOverhang = std::min(maxOverhang, 12.f);
             if (item.detectedLines.size() <= 1)
                 item.centerAligned = true;
+        }
+        if (item.centerAligned) {
+            maxOverhang = std::min(
+                maxOverhang,
+                2.f * float(std::max(0L, std::min<LONG>(area.left, LONG(image.width) - area.right))));
+        } else if (translatedRtl) {
+            maxOverhang = std::min(maxOverhang, float(std::max(0L, area.left)));
+        } else {
+            maxOverhang = std::min(maxOverhang, float(std::max(0L, LONG(image.width) - area.right)));
         }
         item.maxOverhang = maxOverhang;
         item.rect = area;
@@ -1863,957 +3201,9 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             // replacement reads as native scenery and no border, veil or blurred band ever appears.
             const int grow = std::max(columns[i] ? 2 : 4,
                                       int(std::ceil((detectedHeight > 0 ? detectedHeight : 12.f) * .12f)));
-            const auto band = [&](int x0, int x1, int y0, int y1, bool excludeGlyph) -> std::optional<COLORREF> {
-                x0 = std::max(0, x0);
-                x1 = std::min(image.width, x1);
-                y0 = std::max(0, y0);
-                y1 = std::min(image.height, y1);
-                if (x1 - x0 < 1 || y1 - y0 < 1)
-                    return std::nullopt;
-                const int stepX = std::max(1, (x1 - x0) / 6), stepY = std::max(1, (y1 - y0) / 8);
-                const COLORREF glyph = textColors[i].value_or(RGB(0, 0, 0));
-                const bool skipGlyph = excludeGlyph && textColors[i].has_value();
-                long long sums[3]{};
-                int count = 0;
-                for (int y = y0; y < y1; y += stepY)
-                    for (int x = x0; x < x1; x += stepX) {
-                        const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
-                        if (skipGlyph && std::abs(p[2] - GetRValue(glyph)) + std::abs(p[1] - GetGValue(glyph)) +
-                                                 std::abs(p[0] - GetBValue(glyph)) <
-                                             90)
-                            continue;
-                        sums[0] += p[2];
-                        sums[1] += p[1];
-                        sums[2] += p[0];
-                        ++count;
-                    }
-                if (count < 4)
-                    return std::nullopt;
-                return RGB(int(sums[0] / count), int(sums[1] / count), int(sums[2] / count));
-            };
-            // The artwork supplies the backdrop; the four corner samples keep its gradients continuous.
-            const auto buildCover = [&](const RECT& region, COLORREF surfaceRef) {
-                std::vector<unsigned char> cover;
-                const int coverWidth = int(region.right - region.left);
-                const int coverHeight = int(region.bottom - region.top);
-                if (coverWidth <= 0 || coverHeight <= 0 || !Valid(region))
-                    return cover;
-                const int reach = std::max(6, grow * 3);
-                const auto cornerColor = [&](int x0, int x1, int y0, int y1, COLORREF fallback) {
-                    auto sampled = band(x0, x1, y0, y1, true);
-                    if (!sampled)
-                        return fallback;
-                    const int d = std::abs(int(GetRValue(*sampled)) - int(GetRValue(surfaceRef))) +
-                                  std::abs(int(GetGValue(*sampled)) - int(GetGValue(surfaceRef))) +
-                                  std::abs(int(GetBValue(*sampled)) - int(GetBValue(surfaceRef)));
-                    return d <= 36 ? *sampled : fallback;
-                };
-                const COLORREF topLeft = cornerColor(int(region.left) - reach, int(region.left) - 1,
-                                                     int(region.top) - reach, int(region.top) - 1, surfaceRef);
-                const COLORREF topRight = cornerColor(int(region.right) + 1, int(region.right) + reach,
-                                                      int(region.top) - reach, int(region.top) - 1, surfaceRef);
-                const COLORREF bottomLeft = cornerColor(int(region.left) - reach, int(region.left) - 1,
-                                                        int(region.bottom) + 1, int(region.bottom) + reach,
-                                                        surfaceRef);
-                const COLORREF bottomRight = cornerColor(int(region.right) + 1, int(region.right) + reach,
-                                                         int(region.bottom) + 1, int(region.bottom) + reach,
-                                                         surfaceRef);
-                const int corner[4][3] = {
-                    {GetRValue(topLeft), GetGValue(topLeft), GetBValue(topLeft)},
-                    {GetRValue(topRight), GetGValue(topRight), GetBValue(topRight)},
-                    {GetRValue(bottomLeft), GetGValue(bottomLeft), GetBValue(bottomLeft)},
-                    {GetRValue(bottomRight), GetGValue(bottomRight), GetBValue(bottomRight)}};
-                // The backdrop of each block is its per-channel median. Glyphs cover less than half of a
-                // block, so the median reproduces the surface exactly: a white page stays white under dark
-                // glyphs, and dark scenery stays dark under light glyphs. An average would fold the glyph
-                // colour into the backdrop and leave a grey patch wherever text was replaced.
-                constexpr int blockSize = 24;
-                const int blocksX = (coverWidth + blockSize - 1) / blockSize;
-                const int blocksY = (coverHeight + blockSize - 1) / blockSize;
-                std::vector<int> blockRed(size_t(blocksX) * size_t(blocksY), 0);
-                std::vector<int> blockGreen(size_t(blocksX) * size_t(blocksY), 0);
-                std::vector<int> blockBlue(size_t(blocksX) * size_t(blocksY), 0);
-                std::vector<int> blockSpread(size_t(blocksX) * size_t(blocksY), 4);
-                const COLORREF glyphColor = textColors[i].value_or(RGB(0, 0, 0));
-                const bool hasGlyphColor = textColors[i].has_value();
-                {
-                    std::vector<int> histogram(256);
-                    std::vector<int> reds, greens, blues;
-                    std::vector<int> closeReds, closeGreens, closeBlues;
-                    std::vector<int> smoothReds, smoothGreens, smoothBlues;
-                    std::vector<int> localSmoothReds, localSmoothGreens, localSmoothBlues;
-                    for (int by = 0; by < blocksY; ++by)
-                        for (int bx = 0; bx < blocksX; ++bx) {
-                            reds.clear();
-                            greens.clear();
-                            blues.clear();
-                            closeReds.clear();
-                            closeGreens.clear();
-                            closeBlues.clear();
-                            smoothReds.clear();
-                            smoothGreens.clear();
-                            smoothBlues.clear();
-                            localSmoothReds.clear();
-                            localSmoothGreens.clear();
-                            localSmoothBlues.clear();
-                            const int x0 = bx * blockSize, x1 = std::min(coverWidth, x0 + blockSize);
-                            const int y0 = by * blockSize, y1 = std::min(coverHeight, y0 + blockSize);
-                            for (int y = y0; y < y1; ++y)
-                                for (int x = x0; x < x1; ++x) {
-                                    const int sx = std::clamp(int(region.left) + x, 0, image.width - 1);
-                                    const int sy = std::clamp(int(region.top) + y, 0, image.height - 1);
-                                    const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
-                                    reds.push_back(p[2]);
-                                    greens.push_back(p[1]);
-                                    blues.push_back(p[0]);
-                                    const int distSurface = std::abs(int(p[2]) - GetRValue(surfaceRef)) +
-                                                            std::abs(int(p[1]) - GetGValue(surfaceRef)) +
-                                                            std::abs(int(p[0]) - GetBValue(surfaceRef));
-                                    const int distGlyph =
-                                        hasGlyphColor ? (std::abs(int(p[2]) - GetRValue(glyphColor)) +
-                                                         std::abs(int(p[1]) - GetGValue(glyphColor)) +
-                                                         std::abs(int(p[0]) - GetBValue(glyphColor)))
-                                                      : 999;
-                                    if (distSurface < 96 && distGlyph >= 42) {
-                                        closeReds.push_back(p[2]);
-                                        closeGreens.push_back(p[1]);
-                                        closeBlues.push_back(p[0]);
-                                    }
-                                    const auto* pl =
-                                        &image.bgra[(size_t(sy) * image.width + std::max(0, sx - 1)) * 4];
-                                    const auto* pr = &image.bgra[(size_t(sy) * image.width +
-                                                                  std::min(image.width - 1, sx + 1)) *
-                                                                 4];
-                                    const auto* pu =
-                                        &image.bgra[(size_t(std::max(0, sy - 1)) * image.width + sx) * 4];
-                                    const auto* pd =
-                                        &image.bgra[(size_t(std::min(image.height - 1, sy + 1)) * image.width +
-                                                     sx) *
-                                                    4];
-                                    const auto diffL1 = [](const unsigned char* a, const unsigned char* b) {
-                                        return std::abs(int(a[2]) - int(b[2])) +
-                                               std::abs(int(a[1]) - int(b[1])) +
-                                               std::abs(int(a[0]) - int(b[0]));
-                                    };
-                                    const int grad =
-                                        std::max({diffL1(p, pl), diffL1(p, pr), diffL1(p, pu), diffL1(p, pd)});
-                                    if (grad <= 24 && distSurface < 110 && distGlyph >= 54) {
-                                        smoothReds.push_back(p[2]);
-                                        smoothGreens.push_back(p[1]);
-                                        smoothBlues.push_back(p[0]);
-                                    }
-                                    if (grad <= 24 && (!hasGlyphColor || distGlyph >= 72)) {
-                                        localSmoothReds.push_back(p[2]);
-                                        localSmoothGreens.push_back(p[1]);
-                                        localSmoothBlues.push_back(p[0]);
-                                    }
-                                }
-                            if (smoothReds.size() >= 6) {
-                                reds.swap(smoothReds);
-                                greens.swap(smoothGreens);
-                                blues.swap(smoothBlues);
-                            } else if (closeReds.size() >= 6) {
-                                reds.swap(closeReds);
-                                greens.swap(closeGreens);
-                                blues.swap(closeBlues);
-                            } else if (localSmoothReds.size() >= 6) {
-                                // On steep multi-stop gradients, far left/right stops diverge from the
-                                // region-wide surfaceRef; use local smooth non-glyph backdrop directly.
-                                reds.swap(localSmoothReds);
-                                greens.swap(localSmoothGreens);
-                                blues.swap(localSmoothBlues);
-                            } else if (closeReds.size() < 4) {
-                                reds.assign(1, GetRValue(surfaceRef));
-                                greens.assign(1, GetGValue(surfaceRef));
-                                blues.assign(1, GetBValue(surfaceRef));
-                            }
-                            const auto medianOf = [&histogram](std::vector<int>& values) -> int {
-                                std::fill(histogram.begin(), histogram.end(), 0);
-                                for (int value : values)
-                                    ++histogram[size_t(std::clamp(value, 0, 255))];
-                                const int target = int(values.size() / 2) + 1;
-                                int seen = 0;
-                                for (int value = 0; value < 256; ++value) {
-                                    seen += histogram[size_t(value)];
-                                    if (seen >= target)
-                                        return value;
-                                }
-                                return 255;
-                            };
-                            const size_t block = size_t(by) * size_t(blocksX) + size_t(bx);
-                            const int medR = medianOf(reds);
-                            const int medG = medianOf(greens);
-                            const int medB = medianOf(blues);
-                            blockRed[block] = medR;
-                            blockGreen[block] = medG;
-                            blockBlue[block] = medB;
-                            long long spreadSum = 0;
-                            for (size_t k = 0; k < reds.size(); ++k)
-                                spreadSum += std::abs(reds[k] - medR) + std::abs(greens[k] - medG) +
-                                             std::abs(blues[k] - medB);
-                            blockSpread[block] =
-                                reds.empty() ? 4 : int(std::clamp<long long>(spreadSum / long(reds.size()), 1, 24));
-                        }
-                }
-                std::vector<unsigned char> glyphMask(size_t(coverWidth) * size_t(coverHeight), 0);
-                std::vector<unsigned char> rawInk(size_t(coverWidth) * size_t(coverHeight), 0);
-                std::vector<unsigned char> structMask(size_t(coverWidth) * size_t(coverHeight), 0);
-                // Clean-moat barrier: once expansion outside `source` has crossed >= 2 clean surface
-                // pixels, any further ink encountered farther out belongs to an enclosing pill rim,
-                // swatch border, or adjacent icon rather than leftover strokes of this text.
-                RECT moatBounds{source.left - grow, source.top - grow,
-                                columns[i] ? std::max<LONG>(region.right, source.right + grow)
-                                           : (source.right + grow),
-                                source.bottom + grow};
-                {
-                    const int sR = GetRValue(surfaceRef), sG = GetGValue(surfaceRef),
-                              sB = GetBValue(surfaceRef);
-                    const LONG scanY0 = std::clamp<LONG>(std::max(region.top, source.top), 0, image.height);
-                    const LONG scanY1 = std::clamp<LONG>(std::min(region.bottom, source.bottom), scanY0, image.height);
-                    const LONG scanX0 = std::clamp<LONG>(std::max(region.left, source.left), 0, image.width);
-                    const LONG scanX1 =
-                        columns[i] ? std::clamp<LONG>(region.right, scanX0, image.width)
-                                   : std::clamp<LONG>(std::min(region.right, source.right), scanX0, image.width);
-                    auto colClean = [&](LONG sx) {
-                        if (sx < 0 || sx >= image.width || scanY1 <= scanY0)
-                            return false;
-                        for (LONG sy = scanY0; sy < scanY1; ++sy) {
-                            const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
-                            if (std::abs(int(p[2]) - sR) + std::abs(int(p[1]) - sG) +
-                                    std::abs(int(p[0]) - sB) >=
-                                30)
-                                return false;
-                        }
-                        return true;
-                    };
-                    auto rowClean = [&](LONG sy) {
-                        if (sy < 0 || sy >= image.height || scanX1 <= scanX0)
-                            return false;
-                        for (LONG sx = scanX0; sx < scanX1; ++sx) {
-                            const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
-                            if (std::abs(int(p[2]) - sR) + std::abs(int(p[1]) - sG) +
-                                    std::abs(int(p[0]) - sB) >=
-                                30)
-                                return false;
-                        }
-                        return true;
-                    };
-                    int cleanRun = 0;
-                    for (LONG sx = scanX0; sx < std::min(scanX1, scanX0 + 3) && colClean(sx); ++sx)
-                        ++cleanRun;
-                    for (LONG sx = scanX0 - 1; sx >= region.left; --sx) {
-                        if (colClean(sx)) {
-                            ++cleanRun;
-                        } else if (cleanRun >= 2) {
-                            moatBounds.left = std::max(moatBounds.left, sx + 1);
-                            break;
-                        }
-                    }
-                    cleanRun = 0;
-                    for (LONG sx = scanX1 - 1; sx >= std::max(scanX0, scanX1 - 3) && colClean(sx);
-                         --sx)
-                        ++cleanRun;
-                    for (LONG sx = scanX1; sx < region.right; ++sx) {
-                        if (colClean(sx)) {
-                            ++cleanRun;
-                        } else if (cleanRun >= 2) {
-                            moatBounds.right = std::min(moatBounds.right, sx - 1);
-                            break;
-                        }
-                    }
-                    cleanRun = 0;
-                    for (LONG sy = scanY0; sy < std::min(scanY1, scanY0 + 3) && rowClean(sy); ++sy)
-                        ++cleanRun;
-                    for (LONG sy = scanY0 - 1; sy >= region.top; --sy) {
-                        if (rowClean(sy)) {
-                            ++cleanRun;
-                        } else if (cleanRun >= 2) {
-                            moatBounds.top = std::max(moatBounds.top, sy + 1);
-                            break;
-                        }
-                    }
-                    cleanRun = 0;
-                    for (LONG sy = scanY1 - 1; sy >= std::max(scanY0, scanY1 - 3) && rowClean(sy);
-                         --sy)
-                        ++cleanRun;
-                    for (LONG sy = scanY1; sy < region.bottom; ++sy) {
-                        if (rowClean(sy)) {
-                            ++cleanRun;
-                        } else if (cleanRun >= 2) {
-                            moatBounds.bottom = std::min(moatBounds.bottom, sy - 1);
-                            break;
-                        }
-                    }
-                }
-                // Restrict glyph erasure strictly to detected lines (or rotated OBB bounds) so staggered
-                // or curved corners between connected speech bubbles never lose bubble borders or scenery.
-                const auto insideDetectedLine = [&](int sx, int sy) {
-                    if (sx < moatBounds.left || sx > moatBounds.right || sy < moatBounds.top ||
-                        sy > moatBounds.bottom)
-                        return false;
-                    if (tiltedObb) {
-                        const float rad = -item.obb.angleDeg * 3.14159265f / 180.f;
-                        const float ca = std::cos(rad), sa = std::sin(rad);
-                        const float dx = float(sx) - item.obb.centerX;
-                        const float dy = float(sy) - item.obb.centerY;
-                        const float lx = dx * ca - dy * sa;
-                        const float ly = dx * sa + dy * ca;
-                        return std::abs(lx) <= item.obb.width * .5f + 2.5f &&
-                               std::abs(ly) <= item.obb.height * .5f + 2.5f;
-                    }
-                    if (!item.detectedLines.empty()) {
-                        const int hGrow = columns[i] ? 1 : std::min(3, grow);
-                        const int vGrow = columns[i] ? 2 : std::min(3, grow);
-                        return std::any_of(item.detectedLines.begin(), item.detectedLines.end(),
-                                           [&](RECT line) {
-                                               const int rReach =
-                                                   (columns[i] && region.right > line.right)
-                                                       ? std::max(hGrow, int(region.right - line.right))
-                                                       : hGrow;
-                                               return sx >= line.left - hGrow && sx <= line.right + rReach &&
-                                                      sy >= line.top - vGrow && sy <= line.bottom + vGrow;
-                                           });
-                    }
-                    return sx >= source.left - grow && sx <= source.right + grow &&
-                           sy >= source.top - grow && sy <= source.bottom + grow;
-                };
-                for (int y = 0; y < coverHeight; ++y) {
-                    for (int x = 0; x < coverWidth; ++x) {
-                        const int sx = std::clamp(int(region.left) + x, 0, image.width - 1);
-                        const int sy = std::clamp(int(region.top) + y, 0, image.height - 1);
-                        const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
-                        const size_t block = size_t(y / blockSize) * size_t(blocksX) + size_t(x / blockSize);
-                        const int meanR = blockRed[block];
-                        const int meanG = blockGreen[block];
-                        const int meanB = blockBlue[block];
-                        const int departure = std::abs(int(p[2]) - meanR) + std::abs(int(p[1]) - meanG) +
-                                              std::abs(int(p[0]) - meanB);
-                        const int threshold = std::clamp(blockSpread[block] * 3 + 16, 18, 52);
-                        const int distToGlyph =
-                            hasGlyphColor ? (std::abs(int(p[2]) - GetRValue(glyphColor)) +
-                                             std::abs(int(p[1]) - GetGValue(glyphColor)) +
-                                             std::abs(int(p[0]) - GetBValue(glyphColor)))
-                                          : 999;
-                        const int glyphSurfDiff =
-                            std::abs(GetRValue(glyphColor) - GetRValue(surfaceRef)) +
-                            std::abs(GetGValue(glyphColor) - GetGValue(surfaceRef)) +
-                            std::abs(GetBValue(glyphColor) - GetBValue(surfaceRef));
-                        const bool closerToGlyph =
-                            hasGlyphColor &&
-                            ((departure > 14 && distToGlyph < departure) ||
-                             (columns[i] && glyphSurfDiff >= 96 && distToGlyph <= 64));
-                        unsigned char active = (departure > threshold || closerToGlyph) ? 1 : 0;
-                        // White-haloed black kanji on dark panels report a dark background and bright glyph;
-                        // mark enclosed near-black strokes inside the detected line so both halo and core erase.
-                        if (!active && columns[i] && hasGlyphColor && insideDetectedLine(sx, sy)) {
-                            const int surfLum = (GetRValue(surfaceRef) + GetGValue(surfaceRef) + GetBValue(surfaceRef)) / 3;
-                            const int glyphLum = (GetRValue(glyphColor) + GetGValue(glyphColor) + GetBValue(glyphColor)) / 3;
-                            const int pLum = (int(p[2]) + int(p[1]) + int(p[0])) / 3;
-                            if (surfLum < 80 && glyphLum > 190 && pLum < 75) {
-                                bool nearBrightHalo = false;
-                                for (int oy = -4; oy <= 4 && !nearBrightHalo; ++oy)
-                                    for (int ox = -4; ox <= 4; ++ox) {
-                                        const int nx = std::clamp(sx + ox, 0, image.width - 1);
-                                        const int ny = std::clamp(sy + oy, 0, image.height - 1);
-                                        const auto* np = &image.bgra[(size_t(ny) * image.width + nx) * 4];
-                                        if ((int(np[2]) + int(np[1]) + int(np[0])) / 3 >= 195) {
-                                            nearBrightHalo = true;
-                                            break;
-                                        }
-                                    }
-                                if (nearBrightHalo)
-                                    active = 1;
-                            }
-                        }
-                        rawInk[size_t(y) * coverWidth + x] = active;
-                        if (active && insideDetectedLine(sx, sy))
-                            glyphMask[size_t(y) * coverWidth + x] = 1;
-                    }
-                }
-                // Protect structural horizontal/vertical borders, table grid lines and form rules so
-                // glyph erasure never punches holes in table outlines or underlines outside text rows.
-                const auto insideOtherRegion = [&](int sx, int sy) -> bool {
-                    for (const auto& other : protectedRegions) {
-                        if (!Valid(other) || EqualRect(&other, &source))
-                            continue;
-                        if (sx >= other.left - 1 && sx < other.right + 1 &&
-                            sy >= other.top - 1 && sy < other.bottom + 1)
-                            return true;
-                    }
-                    return false;
-                };
-                const auto outsideImgInk = [&](int sx, int sy) -> bool {
-                    if (sx < 0 || sx >= image.width || sy < 0 || sy >= image.height)
-                        return false;
-                    if (insideOtherRegion(sx, sy))
-                        return false;
-                    const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
-                    // Compare against the nearest cover block's local backdrop rather than a single
-                    // region-wide surfaceRef so smooth horizontal/vertical gradients never misclassify
-                    // dark or bright gradient stops outside a cover box as continuous ink strokes.
-                    const int bx = std::clamp((sx - int(region.left)) / blockSize, 0, blocksX - 1);
-                    const int by = std::clamp((sy - int(region.top)) / blockSize, 0, blocksY - 1);
-                    const size_t blk = size_t(by) * size_t(blocksX) + size_t(bx);
-                    const int dSurf = std::abs(int(p[2]) - blockRed[blk]) +
-                                      std::abs(int(p[1]) - blockGreen[blk]) +
-                                      std::abs(int(p[0]) - blockBlue[blk]);
-                    const int dGlyph = hasGlyphColor ? (std::abs(int(p[2]) - GetRValue(glyphColor)) +
-                                                        std::abs(int(p[1]) - GetGValue(glyphColor)) +
-                                                        std::abs(int(p[0]) - GetBValue(glyphColor)))
-                                                     : 999;
-                    return dSurf >= 36 || dGlyph < dSurf;
-                };
-                for (int y = 0; y < coverHeight; ++y) {
-                    const int sy = int(region.top) + y;
-                    const bool outsideSourceY = sy < source.top || sy >= source.bottom;
-                    int x = 0;
-                    while (x < coverWidth) {
-                        if (!rawInk[size_t(y) * coverWidth + x]) {
-                            ++x;
-                            continue;
-                        }
-                        const int x0 = x;
-                        int gap = 0;
-                        while (x < coverWidth) {
-                            if (rawInk[size_t(y) * coverWidth + x]) {
-                                gap = 0;
-                                ++x;
-                            } else if (gap == 0 && x + 1 < coverWidth && rawInk[size_t(y) * coverWidth + x + 1]) {
-                                gap = 1;
-                                ++x;
-                            } else {
-                                break;
-                            }
-                        }
-                        const int x1 = (x > x0 && !rawInk[size_t(y) * coverWidth + x - 1]) ? x - 1 : x;
-                        const int runLen = x1 - x0;
-                        if (runLen < 12)
-                            continue;
-                        int thinCols = 0;
-                        for (int k = x0; k < x1; ++k) {
-                            int up = y, down = y;
-                            while (up > 0 && y - up < 5 && rawInk[size_t(up - 1) * coverWidth + k])
-                                --up;
-                            while (down + 1 < coverHeight && down - y < 5 &&
-                                   rawInk[size_t(down + 1) * coverWidth + k])
-                                ++down;
-                            if (down - up + 1 <= 4)
-                                ++thinCols;
-                        }
-                        if (thinCols * 10 < runLen * 7)
-                            continue;
-                        const bool fullSpan =
-                            runLen >= std::max(outsideSourceY ? 28 : 40, int(coverWidth * (outsideSourceY ? .60f : .76f)));
-                        const bool continuesLeft =
-                            x0 <= 1 && region.left >= 3 &&
-                            (outsideImgInk(int(region.left) - 2, sy) ||
-                             outsideImgInk(int(region.left) - 3, sy));
-                        const bool continuesRight =
-                            x1 >= coverWidth - 1 && region.right + 2 < image.width &&
-                            (outsideImgInk(int(region.right) + 1, sy) ||
-                             outsideImgInk(int(region.right) + 2, sy));
-                        const bool outsideRule =
-                            outsideSourceY && runLen >= std::max(16, int(detectedHeight * 1.1f)) &&
-                            !insideOtherRegion(int(region.left) + (x0 + x1) / 2, sy);
-                        if (fullSpan || continuesLeft || continuesRight || outsideRule) {
-                            // Extend a horizontal structural rule into an adjacent row (y - 1 / y + 1)
-                            // only when that row itself spans almost the entire run (e.g. an anti-aliased
-                            // border halo); never climb into sparse glyph serifs resting above an underline.
-                            auto rowSpansRun = [&](int yy) -> bool {
-                                if (yy < 0 || yy >= coverHeight)
-                                    return false;
-                                int hits = 0;
-                                for (int k = x0; k < x1; ++k)
-                                    if (rawInk[size_t(yy) * coverWidth + k])
-                                        ++hits;
-                                return hits * 100 >= runLen * 85;
-                            };
-                            const bool extendUp = rowSpansRun(y - 1);
-                            const bool extendDown = rowSpansRun(y + 1);
-                            for (int k = x0; k < x1; ++k) {
-                                if (rawInk[size_t(y) * coverWidth + k])
-                                    structMask[size_t(y) * coverWidth + k] = 1;
-                                if (extendUp && rawInk[size_t(y - 1) * coverWidth + k])
-                                    structMask[size_t(y - 1) * coverWidth + k] = 1;
-                                if (extendDown && rawInk[size_t(y + 1) * coverWidth + k])
-                                    structMask[size_t(y + 1) * coverWidth + k] = 1;
-                            }
-                        }
-                    }
-                }
-                for (int x = 0; x < coverWidth; ++x) {
-                    const int sx = int(region.left) + x;
-                    const bool outsideSourceX = sx < source.left || sx >= source.right;
-                    int y = 0;
-                    while (y < coverHeight) {
-                        if (!rawInk[size_t(y) * coverWidth + x]) {
-                            ++y;
-                            continue;
-                        }
-                        const int y0 = y;
-                        int gap = 0;
-                        while (y < coverHeight) {
-                            if (rawInk[size_t(y) * coverWidth + x]) {
-                                gap = 0;
-                                ++y;
-                            } else if (gap == 0 && y + 1 < coverHeight && rawInk[size_t(y + 1) * coverWidth + x]) {
-                                gap = 1;
-                                ++y;
-                            } else {
-                                break;
-                            }
-                        }
-                        const int y1 = (y > y0 && !rawInk[size_t(y - 1) * coverWidth + x]) ? y - 1 : y;
-                        const int runLen = y1 - y0;
-                        const int minVRun = outsideSourceX ? std::max(6, coverHeight / 3) : 12;
-                        if (runLen < minVRun)
-                            continue;
-                        int thinRows = 0, clearRows = 0;
-                        for (int k = y0; k < y1; ++k) {
-                            int l = x, r = x;
-                            while (l > 0 && x - l < 5 && rawInk[size_t(k) * coverWidth + (l - 1)])
-                                --l;
-                            while (r + 1 < coverWidth && r - x < 5 && rawInk[size_t(k) * coverWidth + (r + 1)])
-                                ++r;
-                            if (r - l + 1 <= 4) {
-                                ++thinRows;
-                                const bool clearL = (l < 2) || !rawInk[size_t(k) * coverWidth + (l - 2)];
-                                const bool clearR =
-                                    (r + 2 >= coverWidth) || !rawInk[size_t(k) * coverWidth + (r + 2)];
-                                if (clearL && clearR)
-                                    ++clearRows;
-                            }
-                        }
-                        if (thinRows * 10 < runLen * 7)
-                            continue;
-                        const int syMid = int(region.top) + (y0 + y1) / 2;
-                        if (insideOtherRegion(sx, syMid))
-                            continue;
-                        const bool continuesTop =
-                            y0 <= 1 && region.top >= 3 &&
-                            (outsideImgInk(sx, int(region.top) - 2) ||
-                             outsideImgInk(sx, int(region.top) - 3));
-                        const bool continuesBottom =
-                            y1 >= coverHeight - 1 && region.bottom + 2 < image.height &&
-                            (outsideImgInk(sx, int(region.bottom) + 1) ||
-                             outsideImgInk(sx, int(region.bottom) + 2));
-                        // A genuine vertical divider or table rule either continues past the cover
-                        // bounds (outside neighboring text boxes) or spans the full cover height
-                        // outside source text; glyph stems ("l", "I", "1", "m", "d") never qualify.
-                        const bool continuousDivider =
-                            (continuesTop || continuesBottom) && runLen >= std::max(14, int(coverHeight * .65f));
-                        const bool edgeFrameBorder =
-                            outsideSourceX && runLen >= std::max(14, coverHeight - 2) &&
-                            clearRows * 10 >= runLen * 8;
-                        if (continuousDivider || edgeFrameBorder) {
-                            for (int k = y0; k < y1; ++k) {
-                                int l = x, r = x;
-                                while (l > 0 && x - l < 4 && rawInk[size_t(k) * coverWidth + (l - 1)])
-                                    --l;
-                                while (r + 1 < coverWidth && r - x < 4 && rawInk[size_t(k) * coverWidth + (r + 1)])
-                                    ++r;
-                                if (r - l + 1 <= 4) {
-                                    for (int xx = l; xx <= r; ++xx)
-                                        structMask[size_t(k) * coverWidth + xx] = 1;
-                                } else if (rawInk[size_t(k) * coverWidth + x]) {
-                                    structMask[size_t(k) * coverWidth + x] = 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                {
-                    // Protect curved speech-bubble outlines and continuous scenery strokes that exit the
-                    // repair region boundary and continue into surrounding artwork.
-                    const auto insideTightText = [&](int sx, int sy) -> bool {
-                        if (tiltedObb) {
-                            const float rad = -item.obb.angleDeg * 3.14159265f / 180.f;
-                            const float ca = std::cos(rad), sa = std::sin(rad);
-                            const float dx = float(sx) - item.obb.centerX;
-                            const float dy = float(sy) - item.obb.centerY;
-                            return std::abs(dx * ca - dy * sa) <= item.obb.width * .5f &&
-                                   std::abs(dx * sa + dy * ca) <= item.obb.height * .5f;
-                        }
-                        if (!item.detectedLines.empty()) {
-                            return std::any_of(item.detectedLines.begin(), item.detectedLines.end(),
-                                               [&](RECT line) {
-                                                   return sx >= line.left && sx < line.right &&
-                                                          sy >= line.top && sy < line.bottom;
-                                               });
-                        }
-                        return sx >= source.left && sx < source.right && sy >= source.top && sy < source.bottom;
-                    };
-                    std::vector<unsigned char> visited(rawInk.size(), 0);
-                    std::vector<int> stack;
-                    std::vector<int> comp;
-                    for (int sy0 = 0; sy0 < coverHeight; ++sy0) {
-                        for (int sx0 = 0; sx0 < coverWidth; ++sx0) {
-                            const int startIdx = sy0 * coverWidth + sx0;
-                            if (!rawInk[size_t(startIdx)] || visited[size_t(startIdx)])
-                                continue;
-                            visited[size_t(startIdx)] = 1;
-                            stack.clear();
-                            comp.clear();
-                            stack.push_back(startIdx);
-                            int borderExits = 0;
-                            int inTight = 0, outTight = 0;
-                            int minX = sx0, maxX = sx0, minY = sy0, maxY = sy0;
-                            while (!stack.empty()) {
-                                const int cur = stack.back();
-                                stack.pop_back();
-                                comp.push_back(cur);
-                                const int cx = cur % coverWidth;
-                                const int cy = cur / coverWidth;
-                                minX = std::min(minX, cx);
-                                maxX = std::max(maxX, cx);
-                                minY = std::min(minY, cy);
-                                maxY = std::max(maxY, cy);
-                                const int imgX = int(region.left) + cx;
-                                const int imgY = int(region.top) + cy;
-                                const bool insideText = insideTightText(imgX, imgY);
-                                if (insideText) {
-                                    ++inTight;
-                                } else {
-                                    ++outTight;
-                                    if (cx == 0 && (outsideImgInk(imgX - 1, imgY) || outsideImgInk(imgX - 2, imgY)))
-                                        ++borderExits;
-                                    if (cx == coverWidth - 1 &&
-                                        (outsideImgInk(imgX + 1, imgY) || outsideImgInk(imgX + 2, imgY)))
-                                        ++borderExits;
-                                    if (cy == 0 && (outsideImgInk(imgX, imgY - 1) || outsideImgInk(imgX, imgY - 2)))
-                                        ++borderExits;
-                                    if (cy == coverHeight - 1 &&
-                                        (outsideImgInk(imgX, imgY + 1) || outsideImgInk(imgX, imgY + 2)))
-                                        ++borderExits;
-                                }
-                                for (int dy = -1; dy <= 1; ++dy) {
-                                    for (int dx = -1; dx <= 1; ++dx) {
-                                        if (!dx && !dy)
-                                            continue;
-                                        const int nx = cx + dx, ny = cy + dy;
-                                        if (nx < 0 || nx >= coverWidth || ny < 0 || ny >= coverHeight)
-                                            continue;
-                                        const int nIdx = ny * coverWidth + nx;
-                                        if (!rawInk[size_t(nIdx)] || visited[size_t(nIdx)])
-                                            continue;
-                                        visited[size_t(nIdx)] = 1;
-                                        stack.push_back(nIdx);
-                                    }
-                                }
-                            }
-                            if (borderExits > 0 && outTight > 0) {
-                                const bool exteriorSpill = borderExits >= 3 && outTight * 10 >= (inTight + outTight) * 6;
-                                for (int idx : comp) {
-                                    const int cx = idx % coverWidth, cy = idx / coverWidth;
-                                    if (exteriorSpill || !insideTightText(int(region.left) + cx, int(region.top) + cy))
-                                        structMask[size_t(idx)] = 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                for (size_t idx = 0; idx < glyphMask.size(); ++idx)
-                    if (structMask[idx])
-                        glyphMask[idx] = 0;
-                std::vector<unsigned char> grown = glyphMask;
-                for (int y = 0; y < coverHeight; ++y)
-                    for (int x = 0; x < coverWidth; ++x) {
-                        if (!glyphMask[size_t(y) * coverWidth + x])
-                            continue;
-                        for (int dy = -3; dy <= 3; ++dy)
-                            for (int dx = -3; dx <= 3; ++dx) {
-                                if (dx * dx + dy * dy > 10)
-                                    continue;
-                                const int nx = x + dx, ny = y + dy;
-                                const int gsx = int(region.left) + nx, gsy = int(region.top) + ny;
-                                if (nx >= 0 && nx < coverWidth && ny >= 0 && ny < coverHeight &&
-                                    gsx >= moatBounds.left && gsx <= moatBounds.right &&
-                                    gsy >= moatBounds.top && gsy <= moatBounds.bottom &&
-                                    !structMask[size_t(ny) * coverWidth + nx])
-                                    grown[size_t(ny) * coverWidth + nx] = 1;
-                            }
-                    }
-                std::vector<unsigned char> haloMask(size_t(coverWidth) * size_t(coverHeight), 0);
-                for (int y = 0; y < coverHeight; ++y)
-                    for (int x = 0; x < coverWidth; ++x) {
-                        if (!grown[size_t(y) * coverWidth + x])
-                            continue;
-                        for (int dy = -2; dy <= 2; ++dy)
-                            for (int dx = -2; dx <= 2; ++dx) {
-                                const int nx = x + dx, ny = y + dy;
-                                if (nx >= 0 && nx < coverWidth && ny >= 0 && ny < coverHeight &&
-                                    !grown[size_t(ny) * coverWidth + nx] &&
-                                    !structMask[size_t(ny) * coverWidth + nx])
-                                    haloMask[size_t(ny) * coverWidth + nx] = 1;
-                            }
-                    }
-                cover.resize(size_t(coverWidth) * size_t(coverHeight) * 4);
-                for (int y = 0; y < coverHeight; ++y)
-                    for (int x = 0; x < coverWidth; ++x) {
-                        auto* p = &cover[(size_t(y) * coverWidth + x) * 4];
-                        const int sx = std::clamp(int(region.left) + x, 0, image.width - 1);
-                        const int sy = std::clamp(int(region.top) + y, 0, image.height - 1);
-                        const auto* src = &image.bgra[(size_t(sy) * image.width + sx) * 4];
-                        p[0] = src[0];
-                        p[1] = src[1];
-                        p[2] = src[2];
-                        p[3] = 255;
-                    }
-                std::vector<unsigned char> rowFull(size_t(coverHeight), 0);
-                for (int y = 0; y < coverHeight; ++y) {
-                    int masked = 0;
-                    for (int x = 0; x < coverWidth; ++x)
-                        masked += grown[size_t(y) * coverWidth + x] ? 1 : 0;
-                    rowFull[size_t(y)] = masked == coverWidth ? 1 : 0;
-                    int x = 0;
-                    while (x < coverWidth) {
-                        if (!grown[size_t(y) * coverWidth + x]) {
-                            ++x;
-                            continue;
-                        }
-                        const int runStart = x;
-                        while (x < coverWidth && grown[size_t(y) * coverWidth + x])
-                            ++x;
-                        const int runEnd = x;
-                        int leftX = runStart - 1, rightX = runEnd;
-                        if (leftX > 0 && !grown[size_t(y) * coverWidth + (leftX - 1)] &&
-                            !structMask[size_t(y) * coverWidth + (leftX - 1)])
-                            --leftX;
-                        if (rightX + 1 < coverWidth && !grown[size_t(y) * coverWidth + (rightX + 1)] &&
-                            !structMask[size_t(y) * coverWidth + (rightX + 1)])
-                            ++rightX;
-                        const bool hasLeft = leftX >= 0 && !structMask[size_t(y) * coverWidth + leftX],
-                                   hasRight = rightX < coverWidth && !structMask[size_t(y) * coverWidth + rightX];
-                        for (int k = runStart; k < runEnd; ++k) {
-                            auto* p = &cover[(size_t(y) * coverWidth + k) * 4];
-                            int yUp = y - 1;
-                            while (yUp >= 0 && (grown[size_t(yUp) * coverWidth + k] ||
-                                                structMask[size_t(yUp) * coverWidth + k]))
-                                --yUp;
-                            if (yUp > 0 && !grown[size_t(yUp - 1) * coverWidth + k] &&
-                                !structMask[size_t(yUp - 1) * coverWidth + k])
-                                --yUp;
-                            int yDown = y + 1;
-                            while (yDown < coverHeight && (grown[size_t(yDown) * coverWidth + k] ||
-                                                           structMask[size_t(yDown) * coverWidth + k]))
-                                ++yDown;
-                            if (yDown + 1 < coverHeight && !grown[size_t(yDown + 1) * coverWidth + k] &&
-                                !structMask[size_t(yDown + 1) * coverWidth + k])
-                                ++yDown;
-                            const auto* upPixel =
-                                yUp >= 0 ? &cover[(size_t(yUp) * coverWidth + k) * 4] : nullptr;
-                            const auto* downPixel =
-                                yDown < coverHeight ? &cover[(size_t(yDown) * coverWidth + k) * 4] : nullptr;
-                            const auto* leftPixel =
-                                hasLeft ? &cover[(size_t(y) * coverWidth + leftX) * 4] : nullptr;
-                            const auto* rightPixel =
-                                hasRight ? &cover[(size_t(y) * coverWidth + rightX) * 4] : nullptr;
-                            const float vBias = (runEnd - runStart > 8) ? 2.2f : 1.4f;
-                            const size_t localBlk =
-                                size_t(std::clamp(y / blockSize, 0, blocksY - 1)) * size_t(blocksX) +
-                                size_t(std::clamp(k / blockSize, 0, blocksX - 1));
-                            const auto sampleNearSurface = [&](const unsigned char* sample) {
-                                if (!sample)
-                                    return false;
-                                return std::abs(int(sample[2]) - blockRed[localBlk]) +
-                                           std::abs(int(sample[1]) - blockGreen[localBlk]) +
-                                           std::abs(int(sample[0]) - blockBlue[localBlk]) <
-                                       56;
-                            };
-                            const bool preferSurfaceSamples =
-                                sampleNearSurface(upPixel) || sampleNearSurface(downPixel) ||
-                                sampleNearSurface(leftPixel) || sampleNearSurface(rightPixel);
-                            float sumW = 0.f, accum[3]{};
-                            auto addSample = [&](const unsigned char* sample, float dist, float factor) {
-                                if (!sample)
-                                    return;
-                                if (preferSurfaceSamples && !sampleNearSurface(sample))
-                                    return;
-                                const float w = factor / std::max(1.f, dist);
-                                accum[0] += float(sample[0]) * w;
-                                accum[1] += float(sample[1]) * w;
-                                accum[2] += float(sample[2]) * w;
-                                sumW += w;
-                            };
-                            addSample(upPixel, float(y - yUp), vBias);
-                            addSample(downPixel, float(yDown - y), vBias);
-                            addSample(leftPixel, float(k - leftX), 1.f);
-                            addSample(rightPixel, float(rightX - k), 1.f);
-                            if (sumW > 0.f) {
-                                for (int c = 0; c < 3; ++c)
-                                    p[c] = static_cast<unsigned char>(
-                                        std::clamp(int(accum[c] / sumW + .5f), 0, 255));
-                                p[3] = 255;
-                            }
-                        }
-                    }
-                }
-                // Smooth the repaired strokes inside the mask: scanline interpolation along a large heading
-                // leaves faint vertical banding where the letter stems stood, and a short blur removes it
-                // while the rim still blends into the untouched artwork.
-                for (int pass = 0; pass < 3; ++pass) {
-                    std::vector<unsigned char> scratch(cover);
-                    for (int y = 1; y + 1 < coverHeight; ++y)
-                        for (int x = 1; x + 1 < coverWidth; ++x) {
-                            if (!grown[size_t(y) * coverWidth + x] || structMask[size_t(y) * coverWidth + x])
-                                continue;
-                            int sums[3]{}, cnt = 0;
-                            for (int dy = -1; dy <= 1; ++dy)
-                                for (int dx = -1; dx <= 1; ++dx) {
-                                    const size_t nIdx = size_t(y + dy) * coverWidth + (x + dx);
-                                    if (structMask[nIdx] || (rawInk[nIdx] && !grown[nIdx]))
-                                        continue;
-                                    const auto* q = &cover[nIdx * 4];
-                                    sums[0] += q[0];
-                                    sums[1] += q[1];
-                                    sums[2] += q[2];
-                                    ++cnt;
-                                }
-                            if (cnt <= 0)
-                                continue;
-                            auto* p = &scratch[(size_t(y) * coverWidth + x) * 4];
-                            p[0] = static_cast<unsigned char>(sums[0] / cnt);
-                            p[1] = static_cast<unsigned char>(sums[1] / cnt);
-                            p[2] = static_cast<unsigned char>(sums[2] / cnt);
-                            p[3] = 255;
-                        }
-                    cover.swap(scratch);
-                } // A scanline that is entirely glyph (a large heading) has no neighbour to copy, so the
-                // band surface colour carries it.
-                for (int y = 0; y < coverHeight; ++y) {
-                    if (!rowFull[size_t(y)])
-                        continue;
-                    const float fy = coverHeight > 1 ? float(y) / float(coverHeight - 1) : .5f;
-                    const int by = std::clamp(y / blockSize, 0, blocksY - 1);
-                    for (int x = 0; x < coverWidth; ++x) {
-                        const size_t idx = size_t(y) * coverWidth + x;
-                        if (!grown[idx] || structMask[idx])
-                            continue;
-                        const float fx = coverWidth > 1 ? float(x) / float(coverWidth - 1) : .5f;
-                        const int bx = std::clamp(x / blockSize, 0, blocksX - 1);
-                        const size_t localBlk = size_t(by) * size_t(blocksX) + size_t(bx);
-                        const float localRgb[3] = {float(blockRed[localBlk]), float(blockGreen[localBlk]),
-                                                   float(blockBlue[localBlk])};
-                        auto* p = &cover[(size_t(y) * coverWidth + x) * 4];
-                        for (int ch = 0; ch < 3; ++ch) {
-                            const float topValue = float(corner[0][ch]) +
-                                                   float(corner[1][ch] - corner[0][ch]) * fx;
-                            const float bottomValue = float(corner[2][ch]) +
-                                                      float(corner[3][ch] - corner[2][ch]) * fx;
-                            const float value = topValue + (bottomValue - topValue) * fy;
-                            const float blended = value * .35f + localRgb[ch] * .65f;
-                            p[2 - ch] = static_cast<unsigned char>(std::clamp(int(blended + .5f), 0, 255));
-                        }
-                        p[3] = 255;
-                    }
-                }
-                // Rebuilt strokes take the flattened tone so scanline seams disappear. Every other pixel
-                // keeps the captured artwork, which matches the reference product: only the glyph
-                // strokes are erased, and the surface around them stays byte for byte.
-                const auto blockValue = [&](int channel, int bx, int by) -> float {
-                    bx = std::clamp(bx, 0, blocksX - 1);
-                    by = std::clamp(by, 0, blocksY - 1);
-                    const size_t index = size_t(by) * size_t(blocksX) + size_t(bx);
-                    switch (channel) {
-                    case 0:
-                        return float(blockRed[index]);
-                    case 1:
-                        return float(blockGreen[index]);
-                    default:
-                        return float(blockBlue[index]);
-                    }
-                };
-                for (int y = 0; y < coverHeight; ++y) {
-                    const float gy = (float(y) + .5f) / float(blockSize) - .5f;
-                    const int y0 = int(std::floor(gy));
-                    const float ty = gy - float(y0);
-                    for (int x = 0; x < coverWidth; ++x) {
-                        const float gx = (float(x) + .5f) / float(blockSize) - .5f;
-                        const int x0 = int(std::floor(gx));
-                        const float tx = gx - float(x0);
-                        const size_t idx = size_t(y) * coverWidth + x;
-                        const size_t blockIdx =
-                            size_t(std::clamp(y / blockSize, 0, blocksY - 1)) * size_t(blocksX) +
-                            size_t(std::clamp(x / blockSize, 0, blocksX - 1));
-                        const bool smoothSurface = blockSpread[blockIdx] <= 8;
-                        const float weight = structMask[idx] ? 0.f
-                                             : grown[idx]    ? (smoothSurface ? .86f : .58f)
-                                             : haloMask[idx] ? (smoothSurface ? .45f : .22f)
-                                                             : 0.f;
-                        if (weight <= 0.f)
-                            continue;
-                        auto* p = &cover[idx * 4];
-                        float target[3]{};
-                        for (int ch = 0; ch < 3; ++ch) {
-                            const float top =
-                                blockValue(ch, x0, y0) * (1 - tx) + blockValue(ch, x0 + 1, y0) * tx;
-                            const float bottom =
-                                blockValue(ch, x0, y0 + 1) * (1 - tx) + blockValue(ch, x0 + 1, y0 + 1) * tx;
-                            target[ch] = top * (1 - ty) + bottom * ty;
-                        }
-                        const float deviation = (std::abs(target[0] - float(p[2])) +
-                                                 std::abs(target[1] - float(p[1])) +
-                                                 std::abs(target[2] - float(p[0]))) /
-                                                3.f;
-                        const float falloff = smoothSurface ? 36.f : 24.f;
-                        const float adaptive = weight / (1.f + deviation / falloff);
-                        for (int ch = 0; ch < 3; ++ch) {
-                            const float current = float(p[2 - ch]);
-                            p[2 - ch] = static_cast<unsigned char>(
-                                std::clamp(int(current + (target[ch] - current) * adaptive + .5f), 0, 255));
-                            p[3] = 255;
-                        }
-                    }
-                }
-                for (size_t idx = 0; idx < grown.size(); ++idx) {
-                    auto* p = &cover[idx * 4];
-                    if (structMask[idx] || (!grown[idx] && !haloMask[idx])) {
-                        p[0] = p[1] = p[2] = p[3] = 0;
-                    } else if (haloMask[idx] && !grown[idx]) {
-                        constexpr unsigned a = 140;
-                        p[0] = static_cast<unsigned char>((unsigned(p[0]) * a + 127) / 255);
-                        p[1] = static_cast<unsigned char>((unsigned(p[1]) * a + 127) / 255);
-                        p[2] = static_cast<unsigned char>((unsigned(p[2]) * a + 127) / 255);
-                        p[3] = a;
-                    } else {
-                        p[3] = 255;
-                    }
-                }
-                return cover;
-            };
             const auto addCoverBlock = [&](RECT rawBox, int boxGrow) {
-                RECT padded = rawBox;
-                InflateRect(&padded, boxGrow, boxGrow);
-                padded.left = std::max<LONG>(0, padded.left);
-                padded.top = std::max<LONG>(0, padded.top);
-                padded.right = std::min<LONG>(image.width, padded.right);
-                padded.bottom = std::min<LONG>(image.height, padded.bottom);
-                if (segment.sourcePixels) {
-                    for (const auto& other : protectedRegions) {
-                        if (!Valid(other) || EqualRect(&other, &source) || Conflicts(source, other))
-                            continue;
-                        if (other.top < padded.bottom && other.bottom > padded.top) {
-                            if (other.right <= rawBox.left)
-                                padded.left = std::max(padded.left, (rawBox.left + other.right + 1) / 2);
-                            else if (other.right <= rawBox.left + 8 && other.left < rawBox.left)
-                                padded.left = std::max(padded.left, rawBox.left);
-                            if (other.left >= rawBox.right)
-                                padded.right = std::min(padded.right, (rawBox.right + other.left) / 2);
-                            else if (other.left >= rawBox.right - 8 && other.right > rawBox.right)
-                                padded.right = std::min(padded.right, rawBox.right);
-                        }
-                        if (other.left < padded.right && other.right > padded.left) {
-                            if (other.bottom <= rawBox.top)
-                                padded.top = std::max(padded.top, (rawBox.top + other.bottom + 1) / 2);
-                            else if (other.bottom <= rawBox.top + 8 && other.top < rawBox.top)
-                                padded.top = std::max(padded.top, rawBox.top);
-                            if (other.top >= rawBox.bottom)
-                                padded.bottom = std::min(padded.bottom, (rawBox.bottom + other.top) / 2);
-                            else if (other.top >= rawBox.bottom - 8 && other.bottom > rawBox.bottom)
-                                padded.bottom = std::min(padded.bottom, rawBox.bottom);
-                        }
-                    }
-                }
+                const RECT padded = ComputePaddedCoverRect(rawBox, boxGrow, source, segment.sourcePixels.has_value(),
+                                                           image, protectedRegions);
                 if (!Valid(padded))
                     return;
                 const COLORREF localSurface =
@@ -2821,9 +3211,32 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                         ? InspectTextPixels(image, rawBox).background.value_or(AnalyzeBackground(image, padded).color)
                         : item.background;
                 EraseRow block{padded, localSurface, localSurface, localSurface, localSurface, false, padded};
-                block.cover = buildCover(padded, localSurface);
-                if (!block.cover.empty())
+                if (!precomputedIndex.empty()) {
+                    if (auto it = precomputedIndex.find(CoverRectHash(padded)); it != precomputedIndex.end()) {
+                        const bool hasGlyph = textColors[i].has_value();
+                        const COLORREF glyph = textColors[i].value_or(RGB(0, 0, 0));
+                        for (size_t pi : it->second) {
+                            const auto& e = precomputed->entries[pi];
+                            if (EqualRect(&e.padded, &padded) && EqualRect(&e.source, &source) &&
+                                e.surfaceRef == localSurface && e.hasGlyphColor == hasGlyph &&
+                                (!hasGlyph || e.glyphColor == glyph) && e.isColumn == columns[i] &&
+                                e.tiltedObb == tiltedObb && e.grow == grow &&
+                                e.lineCount == item.detectedLines.size()) {
+                                block.cover = e.cover;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!block.cover.empty()) {
                     item.eraseLines.push_back(std::move(block));
+                } else {
+                    const size_t eraseIdx = item.eraseLines.size();
+                    item.eraseLines.push_back(std::move(block));
+                    pendingCovers.push_back({i, eraseIdx, padded, source, localSurface, &item.detectedLines,
+                                             item.obb, tiltedObb, columns[i], grow, detectedHeight,
+                                             textColors[i], {}});
+                }
             };
             if (!tiltedObb && !item.detectedLines.empty()) {
                 const int lineGrow = columns[i] ? 2 : std::min(4, grow);
@@ -3306,7 +3719,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 for (int step = 0; step < 10; ++step) {
                     float mid = (low + high) / 2;
                     auto m = measure(wOrig, mid, mid * 1.25f, originalLayout, prep.wrapText);
-                    if (m.height <= prep.height && m.widthIncludingTrailingWhitespace <= prep.width)
+                    if (m.height <= prep.height && m.width <= prep.width)
                         low = mid;
                     else
                         high = mid;
@@ -3315,6 +3728,398 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             }
         }
         prep.preferred = preferred;
+    }
+
+    if (!pendingCovers.empty()) {
+        RunCoverWorkItems(image, protectedRegions, pendingCovers);
+        for (auto& job : pendingCovers) {
+            if (!job.cover.empty())
+                output[job.ownerIndex].eraseLines[job.eraseIndex].cover = std::move(job.cover);
+        }
+        for (auto& item : output) {
+            if (!item.eraseLines.empty())
+                std::erase_if(item.eraseLines, [](const EraseRow& row) { return row.cover.empty(); });
+        }
+    }
+
+    // Post-expansion pairwise de-overlap pass over all active (non-suppressed, non-coverOnly) items
+    // so expanded boxes, rotated AABBs, and reflowed vertical cavities never overlap each other.
+    {
+        std::vector<RECT> preDeoverlapRect(output.size());
+        for (size_t i = 0; i < output.size(); ++i) {
+            preDeoverlapRect[i] = output[i].rect;
+            if (preps[i].active && (output[i].suppressed || !Valid(output[i].rect))) {
+                output[i].suppressed = true;
+                preps[i].active = false;
+            }
+        }
+        for (int pass = 0; pass < 6; ++pass) {
+            bool anyOverlap = false;
+            for (size_t i = 0; i < output.size(); ++i) {
+                if (!preps[i].active || output[i].suppressed || !Valid(output[i].rect))
+                    continue;
+                for (size_t j = i + 1; j < output.size(); ++j) {
+                    if (!preps[j].active || output[j].suppressed || !Valid(output[j].rect))
+                        continue;
+                    const RECT ra = output[i].rect;
+                    const RECT rb = output[j].rect;
+                    RECT inter{};
+                    if (!IntersectRect(&inter, &ra, &rb) || !Valid(inter))
+                        continue;
+                    anyOverlap = true;
+                    const RECT sa = output[i].sourceRect;
+                    const RECT sb = output[j].sourceRect;
+                    const long long areaA = static_cast<long long>(Width(ra)) * Height(ra);
+                    const long long areaB = static_cast<long long>(Width(rb)) * Height(rb);
+                    const size_t smallIdx = areaA <= areaB ? i : j;
+                    const long long smallArea = std::min(areaA, areaB);
+                    const long long bigArea = std::max(areaA, areaB);
+                    const long long interArea = static_cast<long long>(Width(inter)) * Height(inter);
+
+                    // Candidate vertical split.
+                    size_t topIdx = i, botIdx = j;
+                    LONG splitY = (inter.top + inter.bottom + 1L) / 2L;
+                    if (ra.top <= rb.top && ra.bottom >= rb.bottom) {
+                        const LONG above = rb.top - ra.top;
+                        const LONG below = ra.bottom - rb.bottom;
+                        if (std::max(above, below) >= 4L) {
+                            if (above >= below) {
+                                topIdx = i;
+                                botIdx = j;
+                                splitY = rb.top;
+                            } else {
+                                topIdx = j;
+                                botIdx = i;
+                                splitY = rb.bottom;
+                            }
+                        } else {
+                            topIdx = i;
+                            botIdx = j;
+                            splitY = (inter.top + inter.bottom + 1L) / 2L;
+                        }
+                    } else if (rb.top <= ra.top && rb.bottom >= ra.bottom) {
+                        const LONG above = ra.top - rb.top;
+                        const LONG below = rb.bottom - ra.bottom;
+                        if (std::max(above, below) >= 4L) {
+                            if (above >= below) {
+                                topIdx = j;
+                                botIdx = i;
+                                splitY = ra.top;
+                            } else {
+                                topIdx = i;
+                                botIdx = j;
+                                splitY = ra.bottom;
+                            }
+                        } else {
+                            topIdx = j;
+                            botIdx = i;
+                            splitY = (inter.top + inter.bottom + 1L) / 2L;
+                        }
+                    } else {
+                        topIdx = ra.top < rb.top ? i : j;
+                        botIdx = topIdx == i ? j : i;
+                        const RECT& sTop = output[topIdx].sourceRect;
+                        const RECT& sBot = output[botIdx].sourceRect;
+                        const LONG idealY = (sTop.top < sBot.top && sTop.bottom < sBot.bottom)
+                                                ? (sTop.bottom + sBot.top + 1L) / 2L
+                                                : (inter.top + inter.bottom + 1L) / 2L;
+                        splitY = std::clamp(idealY, inter.top, inter.bottom);
+                    }
+                    LONG hTop = splitY - output[topIdx].rect.top;
+                    LONG hBot = output[botIdx].rect.bottom - splitY;
+                    if (hTop < 6L || hBot < 6L) {
+                        const LONG loY = std::min(inter.bottom, output[topIdx].rect.top + 6L);
+                        const LONG hiY = std::max(inter.top, output[botIdx].rect.bottom - 6L);
+                        if (loY <= hiY) {
+                            splitY = std::clamp(splitY, loY, hiY);
+                            hTop = splitY - output[topIdx].rect.top;
+                            hBot = output[botIdx].rect.bottom - splitY;
+                        } else if (hTop < 4L || hBot < 4L) {
+                            const LONG loY4 = std::min(inter.bottom, output[topIdx].rect.top + 4L);
+                            const LONG hiY4 = std::max(inter.top, output[botIdx].rect.bottom - 4L);
+                            if (loY4 <= hiY4) {
+                                splitY = std::clamp(splitY, loY4, hiY4);
+                                hTop = splitY - output[topIdx].rect.top;
+                                hBot = output[botIdx].rect.bottom - splitY;
+                            }
+                        }
+                    }
+                    const LONG minHV = std::min(hTop, hBot);
+
+                    // Candidate horizontal split.
+                    size_t leftIdx = i, rightIdx = j;
+                    LONG splitX = (inter.left + inter.right + 1L) / 2L;
+                    if (ra.left <= rb.left && ra.right >= rb.right) {
+                        const LONG onLeft = rb.left - ra.left;
+                        const LONG onRight = ra.right - rb.right;
+                        if (std::max(onLeft, onRight) >= 4L) {
+                            if (onLeft >= onRight) {
+                                leftIdx = i;
+                                rightIdx = j;
+                                splitX = rb.left;
+                            } else {
+                                leftIdx = j;
+                                rightIdx = i;
+                                splitX = rb.right;
+                            }
+                        } else {
+                            leftIdx = i;
+                            rightIdx = j;
+                            splitX = (inter.left + inter.right + 1L) / 2L;
+                        }
+                    } else if (rb.left <= ra.left && rb.right >= ra.right) {
+                        const LONG onLeft = ra.left - rb.left;
+                        const LONG onRight = rb.right - ra.right;
+                        if (std::max(onLeft, onRight) >= 4L) {
+                            if (onLeft >= onRight) {
+                                leftIdx = j;
+                                rightIdx = i;
+                                splitX = ra.left;
+                            } else {
+                                leftIdx = i;
+                                rightIdx = j;
+                                splitX = ra.right;
+                            }
+                        } else {
+                            leftIdx = j;
+                            rightIdx = i;
+                            splitX = (inter.left + inter.right + 1L) / 2L;
+                        }
+                    } else {
+                        leftIdx = ra.left < rb.left ? i : j;
+                        rightIdx = leftIdx == i ? j : i;
+                        const RECT& sLeft = output[leftIdx].sourceRect;
+                        const RECT& sRight = output[rightIdx].sourceRect;
+                        const LONG idealX = (sLeft.left < sRight.left && sLeft.right < sRight.right)
+                                                ? (sLeft.right + sRight.left + 1L) / 2L
+                                                : (inter.left + inter.right + 1L) / 2L;
+                        splitX = std::clamp(idealX, inter.left, inter.right);
+                    }
+                    LONG wLeft = splitX - output[leftIdx].rect.left;
+                    LONG wRight = output[rightIdx].rect.right - splitX;
+                    if (wLeft < 6L || wRight < 6L) {
+                        const LONG loX = std::min(inter.right, output[leftIdx].rect.left + 6L);
+                        const LONG hiX = std::max(inter.left, output[rightIdx].rect.right - 6L);
+                        if (loX <= hiX) {
+                            splitX = std::clamp(splitX, loX, hiX);
+                            wLeft = splitX - output[leftIdx].rect.left;
+                            wRight = output[rightIdx].rect.right - splitX;
+                        } else if (wLeft < 4L || wRight < 4L) {
+                            const LONG loX4 = std::min(inter.right, output[leftIdx].rect.left + 4L);
+                            const LONG hiX4 = std::max(inter.left, output[rightIdx].rect.right - 4L);
+                            if (loX4 <= hiX4) {
+                                splitX = std::clamp(splitX, loX4, hiX4);
+                                wLeft = splitX - output[leftIdx].rect.left;
+                                wRight = output[rightIdx].rect.right - splitX;
+                            }
+                        }
+                    }
+                    const LONG minWH = std::min(wLeft, wRight);
+
+                    // Suppress a nested duplicate/fragment when splitting would crush it below 4px.
+                    const bool nearContained =
+                        smallArea > 0 && interArea * 10 >= smallArea * 9 && bigArea >= smallArea * 3;
+                    if ((minHV < 4L && minWH < 4L) || (nearContained && minHV < 6L && minWH < 6L)) {
+                        output[smallIdx].suppressed = true;
+                        preps[smallIdx].active = false;
+                        if (smallIdx == i)
+                            break;
+                        continue;
+                    }
+
+                    const LONG origHTop = std::max(1L, output[topIdx].rect.bottom - output[topIdx].rect.top);
+                    const LONG origHBot = std::max(1L, output[botIdx].rect.bottom - output[botIdx].rect.top);
+                    const float fracLossV =
+                        std::max(float(origHTop - hTop) / float(origHTop),
+                                 float(origHBot - hBot) / float(origHBot));
+                    const LONG origWLeft =
+                        std::max(1L, output[leftIdx].rect.right - output[leftIdx].rect.left);
+                    const LONG origWRight =
+                        std::max(1L, output[rightIdx].rect.right - output[rightIdx].rect.left);
+                    const float fracLossH =
+                        std::max(float(origWLeft - wLeft) / float(origWLeft),
+                                 float(origWRight - wRight) / float(origWRight));
+
+                    const bool goodV = minHV >= 6L || (minHV >= 4L && fracLossV <= 0.20f);
+                    const bool goodH = minWH >= 6L || (minWH >= 4L && fracLossH <= 0.20f);
+                    bool useVertical = false;
+                    if (goodV != goodH) {
+                        useVertical = goodV;
+                    } else if ((minHV >= 4L) != (minWH >= 4L)) {
+                        useVertical = minHV >= 4L;
+                    } else if (std::abs(fracLossV - fracLossH) > 0.02f) {
+                        useVertical = fracLossV < fracLossH;
+                    } else {
+                        const LONG interW = inter.right - inter.left;
+                        const LONG interH = inter.bottom - inter.top;
+                        const LONG dxC = std::abs((sa.left + sa.right) - (sb.left + sb.right));
+                        const LONG dyC = std::abs((sa.top + sa.bottom) - (sb.top + sb.bottom));
+                        useVertical = dyC > dxC || (interH <= interW && minHV >= 6L);
+                    }
+
+                    if (useVertical) {
+                        output[topIdx].rect.bottom = splitY;
+                        output[botIdx].rect.top = splitY;
+                    } else {
+                        output[leftIdx].rect.right = splitX;
+                        output[rightIdx].rect.left = splitX;
+                    }
+                }
+            }
+            if (!anyOverlap)
+                break;
+        }
+        for (size_t i = 0; i < output.size(); ++i) {
+            if (!preps[i].active || output[i].suppressed)
+                continue;
+            auto& item = output[i];
+            auto& prep = preps[i];
+            if (!Valid(item.rect)) {
+                item.suppressed = true;
+                prep.active = false;
+                continue;
+            }
+            const bool rectChanged = !EqualRect(&item.rect, &preDeoverlapRect[i]);
+            if (prep.column) {
+                bool needsClamp = rectChanged;
+                if (!needsClamp) {
+                    for (size_t k = 0; k < prep.strips.size(); ++k) {
+                        const RECT& st = prep.strips[k];
+                        if (st.left < item.rect.left || st.right > item.rect.right ||
+                            st.top < item.rect.top || st.bottom > item.rect.bottom ||
+                            prep.stripTops[k] < item.rect.top || prep.stripBottoms[k] > item.rect.bottom) {
+                            needsClamp = true;
+                            break;
+                        }
+                    }
+                }
+                if (needsClamp) {
+                    const RECT r = item.rect;
+                    std::vector<RECT> clampedStrips;
+                    std::vector<LONG> clampedTops;
+                    std::vector<LONG> clampedBottoms;
+                    clampedStrips.reserve(prep.strips.size());
+                    clampedTops.reserve(prep.stripTops.size());
+                    clampedBottoms.reserve(prep.stripBottoms.size());
+                    for (size_t k = 0; k < prep.strips.size(); ++k) {
+                        RECT st{};
+                        if (!IntersectRect(&st, &prep.strips[k], &r) || !Valid(st))
+                            continue;
+                        const LONG sTop = std::clamp(prep.stripTops[k], r.top, r.bottom - 1L);
+                        const LONG sBot = std::clamp(prep.stripBottoms[k], sTop + 1L, r.bottom);
+                        clampedStrips.push_back(st);
+                        clampedTops.push_back(sTop);
+                        clampedBottoms.push_back(sBot);
+                    }
+                    if (clampedStrips.empty()) {
+                        clampedStrips.push_back(r);
+                        clampedTops.push_back(r.top);
+                        clampedBottoms.push_back(std::max(r.top + 1L, r.bottom));
+                    }
+                    prep.strips = std::move(clampedStrips);
+                    prep.stripTops = std::move(clampedTops);
+                    prep.stripBottoms = std::move(clampedBottoms);
+                    prep.width = std::max(1.f, float(Width(r)));
+                    prep.height = std::max(1.f, float(Height(r)));
+                }
+                continue;
+            }
+            const bool microBox = Height(item.rect) <= 10 || Width(item.rect) <= 16;
+            if (rectChanged || (microBox && item.padding > 0.f)) {
+                const bool tiltedObb = item.obb.valid() && std::abs(item.obb.angleDeg) > 4.f;
+                const int maxPad =
+                    microBox ? 0 : std::max(0, (std::min(Width(item.rect), Height(item.rect)) - 1) / 2);
+                if (prep.rotatedSideways) {
+                    item.padding = std::min(item.padding, float(maxPad));
+                    if (rectChanged) {
+                        item.obb.centerX = .5f * float(item.rect.left + item.rect.right);
+                        item.obb.centerY = .5f * float(item.rect.top + item.rect.bottom);
+                        item.obb.width = float(std::max(1, Height(item.rect)));
+                        item.obb.height = float(std::max(1, Width(item.rect)));
+                        item.maxOverhang = 0.f;
+                    }
+                    prep.width = std::max(1.f, item.obb.width - 2.f * item.padding);
+                    prep.height = std::max(1.f, item.obb.height - 2.f * item.padding);
+                } else if (tiltedObb) {
+                    item.padding = 0.f;
+                    if (rectChanged) {
+                        const float rw = float(std::max(1, Width(item.rect)));
+                        const float rh = float(std::max(1, Height(item.rect)));
+                        item.obb.centerX = .5f * float(item.rect.left + item.rect.right);
+                        item.obb.centerY = .5f * float(item.rect.top + item.rect.bottom);
+                        const float rad = item.obb.angleDeg * 3.14159265f / 180.f;
+                        const float c = std::abs(std::cos(rad));
+                        const float s = std::abs(std::sin(rad));
+                        const float maxU =
+                            std::min(c > 1e-4f ? rw / c : 1e9f, s > 1e-4f ? rh / s : 1e9f);
+                        const float maxV =
+                            std::min(s > 1e-4f ? rw / s : 1e9f, c > 1e-4f ? rh / c : 1e9f);
+                        item.obb.width = std::max(1.f, std::min(item.obb.width, maxU));
+                        item.obb.height = std::max(1.f, std::min(item.obb.height, maxV));
+                        const float aabbW = item.obb.width * c + item.obb.height * s;
+                        const float aabbH = item.obb.width * s + item.obb.height * c;
+                        const float fitScale =
+                            std::min({1.f, rw / std::max(1.f, aabbW), rh / std::max(1.f, aabbH)});
+                        if (fitScale < 1.f) {
+                            item.obb.width = std::max(1.f, item.obb.width * fitScale);
+                            item.obb.height = std::max(1.f, item.obb.height * fitScale);
+                        }
+                        item.maxOverhang = 0.f;
+                    }
+                    prep.width = std::max(1.f, item.obb.width);
+                    prep.height = std::max(1.f, item.obb.height);
+                } else {
+                    item.padding = std::min(item.padding, float(maxPad));
+                    prep.width = std::max(1.f, float(Width(item.rect)) - 2.f * item.padding);
+                    prep.height = std::max(1.f, float(Height(item.rect)) - 2.f * item.padding);
+                    if (rectChanged && settings.autoFont && prep.detectedHeight > 0.f &&
+                        !prep.reflowedFromVertical) {
+                        const float rowCap =
+                            prep.allowedRows >= 2
+                                ? float(Height(item.rect)) / float(prep.allowedRows) * 1.15f
+                                : float(Height(item.rect)) * 1.0f;
+                        prep.preferred = std::min(prep.preferred, std::max(9.f, rowCap));
+                    }
+                }
+            }
+            if (item.maxOverhang > 0.f) {
+                const RECT ra = item.rect;
+                const bool isRtl = HasRtlScript(prep.text);
+                for (size_t j = 0; j < output.size(); ++j) {
+                    if (i == j || !preps[j].active || output[j].suppressed || !Valid(output[j].rect))
+                        continue;
+                    const RECT rb = output[j].rect;
+                    if (rb.top >= ra.bottom || rb.bottom <= ra.top)
+                        continue;
+                    if (item.centerAligned) {
+                        if (rb.right <= ra.left)
+                            item.maxOverhang =
+                                std::min(item.maxOverhang, 2.f * float(std::max(0L, ra.left - rb.right)));
+                        if (rb.left >= ra.right)
+                            item.maxOverhang =
+                                std::min(item.maxOverhang, 2.f * float(std::max(0L, rb.left - ra.right)));
+                    } else if (isRtl) {
+                        if (rb.right <= ra.left)
+                            item.maxOverhang =
+                                std::min(item.maxOverhang, float(std::max(0L, ra.left - rb.right)));
+                    } else {
+                        if (rb.left >= ra.right)
+                            item.maxOverhang =
+                                std::min(item.maxOverhang, float(std::max(0L, rb.left - ra.right)));
+                    }
+                }
+                if (item.centerAligned) {
+                    item.maxOverhang = std::min(
+                        item.maxOverhang,
+                        2.f * float(std::max(0L, std::min<LONG>(ra.left, LONG(image.width) - ra.right))));
+                } else if (isRtl) {
+                    item.maxOverhang = std::min(item.maxOverhang, float(std::max(0L, ra.left)));
+                } else {
+                    item.maxOverhang =
+                        std::min(item.maxOverhang, float(std::max(0L, LONG(image.width) - ra.right)));
+                }
+            }
+        }
     }
 
     auto colorDist = [](COLORREF a, COLORREF b) {
@@ -3426,16 +4231,18 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         if (prep.column) {
             item.columnTexts.clear();
             item.layout.Reset();
+            float pitchMult = 1.12f;
             const auto room = [&](float pitch, size_t k) {
                 return int(std::max(1.f, std::floor(float(prep.stripBottoms[k] - prep.stripTops[k]) / pitch)));
             };
-            const auto capacity = [&](float size) {
-                const float pitch = std::max(1.f, size * 1.12f);
+            const auto capacityWith = [&](float sz, float mult) {
+                const float pitch = std::max(1.f, sz * mult);
                 size_t total = 0;
                 for (size_t k = 0; k < prep.strips.size(); ++k)
                     total += size_t(room(pitch, k));
                 return total;
             };
+            const auto capacity = [&](float sz) { return capacityWith(sz, pitchMult); };
             float size = targetPreferred;
             if (allowShrink && !prep.glyphs.empty() && capacity(size) < prep.glyphs.size()) {
                 float low = 8.f, high = size;
@@ -3458,10 +4265,38 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     }
                     size = fLow;
                 }
+                if (capacity(size) < prep.glyphs.size()) {
+                    float tLow = std::min(4.5f, size), tHigh = size;
+                    for (int step = 0; step < 10; ++step) {
+                        const float mid = (tLow + tHigh) / 2;
+                        if (capacity(mid) >= prep.glyphs.size())
+                            tLow = mid;
+                        else
+                            tHigh = mid;
+                    }
+                    size = tLow;
+                }
+                if (capacity(size) < prep.glyphs.size()) {
+                    pitchMult = 1.04f;
+                    if (capacity(size) < prep.glyphs.size()) {
+                        float mLow = std::min(2.5f, size), mHigh = size;
+                        for (int step = 0; step < 10; ++step) {
+                            const float mid = (mLow + mHigh) / 2;
+                            if (capacity(mid) >= prep.glyphs.size())
+                                mLow = mid;
+                            else
+                                mHigh = mid;
+                        }
+                        size = mLow;
+                    }
+                }
+            } else if (!allowShrink && size <= 4.5f && !prep.glyphs.empty() &&
+                       capacity(size) < prep.glyphs.size()) {
+                pitchMult = 1.04f;
             }
             item.fontSize = size;
             item.overflow = capacity(size) < prep.glyphs.size();
-            const float pitch = std::max(1.f, size * 1.12f);
+            const float pitch = std::max(1.f, size * pitchMult);
             const size_t K = prep.strips.size();
             const size_t N = prep.glyphs.size();
             std::vector<int> counts(K, 0);
@@ -3500,11 +4335,86 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                         remaining -= size_t(add);
                     }
                 }
-                // Avoid starting any subsequent column with closing/pause punctuation.
+                // Avoid starting any subsequent column with closing/pause punctuation and keep short
+                // contiguous ASCII letter/digit tokens (e.g. "UFO", "OK", "VIP") intact within one column.
                 auto isLeadingPunct = [](const std::wstring& g) {
                     constexpr std::wstring_view kNoStart = L"。，、；：？！…—）」』】）》.,;:?!";
                     return g.size() == 1 && kNoStart.find(g[0]) != std::wstring_view::npos;
                 };
+                auto isAsciiAlnumGlyph = [](const std::wstring& g) {
+                    if (g.empty())
+                        return false;
+                    for (wchar_t ch : g) {
+                        const bool ok = (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') ||
+                                        (ch >= L'0' && ch <= L'9');
+                        if (!ok)
+                            return false;
+                    }
+                    return true;
+                };
+                {
+                    size_t runCursor = 0;
+                    for (size_t k = 0; k + 1 < K; ++k) {
+                        const size_t colStart = runCursor;
+                        runCursor += size_t(counts[k]);
+                        if (counts[k] <= 0 || counts[k + 1] <= 0 || runCursor == 0 || runCursor >= N)
+                            continue;
+                        if (!isAsciiAlnumGlyph(prep.glyphs[runCursor - 1]) ||
+                            !isAsciiAlnumGlyph(prep.glyphs[runCursor]))
+                            continue;
+                        const size_t nextEnd = runCursor + size_t(counts[k + 1]);
+                        size_t runStart = runCursor - 1;
+                        while (runStart > colStart && isAsciiAlnumGlyph(prep.glyphs[runStart - 1]))
+                            --runStart;
+                        size_t runEnd = runCursor + 1;
+                        while (runEnd < nextEnd && isAsciiAlnumGlyph(prep.glyphs[runEnd]))
+                            ++runEnd;
+                        const int leftPart = int(runCursor - runStart);
+                        const int rightPart = int(runEnd - runCursor);
+                        if (leftPart + rightPart > 6)
+                            continue;
+                        const bool wholeLeftInCol =
+                            runStart == 0 || !isAsciiAlnumGlyph(prep.glyphs[runStart - 1]);
+                        const bool wholeRightInNext =
+                            runEnd >= N || !isAsciiAlnumGlyph(prep.glyphs[runEnd]);
+                        const bool canPushRight =
+                            wholeLeftInCol && leftPart <= 2 &&
+                            (counts[k] > leftPart || k == 0 || counts[k - 1] == 0) &&
+                            counts[k + 1] + leftPart <= caps[k + 1];
+                        const bool pullLeavesPunct =
+                            runEnd < N && isLeadingPunct(prep.glyphs[runEnd]);
+                        const bool canPullLeft =
+                            wholeRightInNext && rightPart <= 2 &&
+                            counts[k] + rightPart <= caps[k] &&
+                            (counts[k + 1] > rightPart || k + 2 >= K || counts[k + 2] == 0) &&
+                            (!pullLeavesPunct || counts[k] + rightPart + 1 <= caps[k]);
+                        if (!canPushRight && !canPullLeft)
+                            continue;
+                        bool choosePushRight = canPushRight;
+                        if (canPushRight && canPullLeft) {
+                            if (pullLeavesPunct) {
+                                choosePushRight = true;
+                            } else if (leftPart != rightPart) {
+                                choosePushRight = leftPart < rightPart;
+                            } else {
+                                const int balPush =
+                                    std::abs((counts[k] - leftPart) - (counts[k + 1] + leftPart));
+                                const int balPull =
+                                    std::abs((counts[k] + rightPart) - (counts[k + 1] - rightPart));
+                                choosePushRight = balPush <= balPull;
+                            }
+                        }
+                        if (choosePushRight) {
+                            counts[k] -= leftPart;
+                            counts[k + 1] += leftPart;
+                            runCursor -= size_t(leftPart);
+                        } else {
+                            counts[k] += rightPart;
+                            counts[k + 1] -= rightPart;
+                            runCursor += size_t(rightPart);
+                        }
+                    }
+                }
                 size_t cursor = 0;
                 for (size_t k = 0; k + 1 < K; ++k) {
                     cursor += size_t(counts[k]);
@@ -3514,7 +4424,9 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                             ++counts[k];
                             --counts[k + 1];
                             ++cursor;
-                        } else if (counts[k] >= 2 && counts[k + 1] + 1 <= caps[k + 1]) {
+                        } else if (counts[k] >= 2 && counts[k + 1] + 1 <= caps[k + 1] &&
+                                   !(cursor >= 2 && isAsciiAlnumGlyph(prep.glyphs[cursor - 1]) &&
+                                     isAsciiAlnumGlyph(prep.glyphs[cursor - 2]))) {
                             --counts[k];
                             ++counts[k + 1];
                             --cursor;
@@ -3600,7 +4512,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         };
         const auto holdsBox = [&](const DWRITE_TEXT_METRICS& m, float fontSize) {
             return visualBoxHeight(m, fontSize) <= prep.height + .5f &&
-                   m.widthIncludingTrailingWhitespace <= prep.width + item.maxOverhang;
+                   m.width <= prep.width + item.maxOverhang + .5f;
         };
         bool wrap = prep.wrapText;
         size_t maxRows = prep.allowedRows;
@@ -3700,6 +4612,161 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                         }
                     }
 
+                    // Tertiary fit-guarantee pass: fires ONLY when primary + secondary tiers still
+                    // overflow the box (so all non-overflowing layouts remain untouched).
+                    if (!foundFit && (!bestLayout || !holdsBox(bestMetrics, bestSize))) {
+                        const float absFloor = std::min(
+                            floorSize, std::max(3.5f, std::min(4.5f * scale, prep.height * .85f)));
+                        float tBestSize = bestSize;
+                        bool tBestWrap = bestWrap;
+                        ComPtr<IDWriteTextLayout> tBestLayout = bestLayout;
+                        DWRITE_TEXT_METRICS tBestMetrics = bestMetrics;
+                        bool tFound = false;
+
+                        // Step 1: Try multi-line wrapping on single-line headers/cells when height
+                        // fits 2+ readable lines before shrinking aggressively on one line.
+                        if (!wrap && prep.height >= 9.f * scale) {
+                            const float minWrapFloor =
+                                prep.height >= 12.f * scale ? 5.5f * scale : 3.5f * scale;
+                            const float wFloor = std::min(
+                                targetPreferred,
+                                std::max(minWrapFloor, std::min(7.5f * scale, prep.height * .42f)));
+                            ComPtr<IDWriteTextLayout> checkWrap;
+                            auto wm = measure(prep.text, wFloor, pitchFor(wFloor), checkWrap, true);
+                            if (holdsBox(wm, wFloor)) {
+                                float wLow = wFloor, wHigh = targetPreferred;
+                                for (int step = 0; step < 12; ++step) {
+                                    const float mid = (wLow + wHigh) / 2;
+                                    ComPtr<IDWriteTextLayout> trial;
+                                    auto m = measure(prep.text, mid, pitchFor(mid), trial, true);
+                                    if (holdsBox(m, mid))
+                                        wLow = mid;
+                                    else
+                                        wHigh = mid;
+                                }
+                                tBestSize = wLow;
+                                tBestWrap = true;
+                                tBestMetrics = measure(prep.text, wLow, pitchFor(wLow), tBestLayout, true);
+                                tFound = true;
+                            }
+                        }
+
+                        // Step 2: Fit-guarantee binary search with current wrapping down to absFloor
+                        // without the targetPreferred * 0.40 upward lock.
+                        {
+                            ComPtr<IDWriteTextLayout> checkAbs;
+                            auto am = measure(prep.text, absFloor, pitchFor(absFloor), checkAbs, wrap);
+                            if (holdsBox(am, absFloor)) {
+                                float aLow = absFloor, aHigh = targetPreferred;
+                                for (int step = 0; step < 12; ++step) {
+                                    const float mid = (aLow + aHigh) / 2;
+                                    ComPtr<IDWriteTextLayout> trial;
+                                    auto m = measure(prep.text, mid, pitchFor(mid), trial, wrap);
+                                    if (holdsBox(m, mid))
+                                        aLow = mid;
+                                    else
+                                        aHigh = mid;
+                                }
+                                if (!tFound || aLow >= tBestSize / 1.08f) {
+                                    tBestSize = aLow;
+                                    tBestWrap = wrap;
+                                    tBestMetrics =
+                                        measure(prep.text, aLow, pitchFor(aLow), tBestLayout, wrap);
+                                    tFound = true;
+                                }
+                            } else if (!tFound) {
+                                tBestSize = absFloor;
+                                tBestWrap = wrap;
+                                tBestMetrics = am;
+                                tBestLayout = std::move(checkAbs);
+                            }
+                        }
+
+                        // Step 3: Wrapped binary search down to absFloor if still overflowing and
+                        // box height fits 2 lines at absFloor.
+                        if (!tFound && !wrap && prep.height >= 2.f * absFloor * 1.05f) {
+                            ComPtr<IDWriteTextLayout> checkWrapAbs;
+                            auto wm = measure(prep.text, absFloor, pitchFor(absFloor), checkWrapAbs, true);
+                            if (holdsBox(wm, absFloor)) {
+                                float wLow = absFloor, wHigh = targetPreferred;
+                                for (int step = 0; step < 12; ++step) {
+                                    const float mid = (wLow + wHigh) / 2;
+                                    ComPtr<IDWriteTextLayout> trial;
+                                    auto m = measure(prep.text, mid, pitchFor(mid), trial, true);
+                                    if (holdsBox(m, mid))
+                                        wLow = mid;
+                                    else
+                                        wHigh = mid;
+                                }
+                                tBestSize = wLow;
+                                tBestWrap = true;
+                                tBestMetrics = measure(prep.text, wLow, pitchFor(wLow), tBestLayout, true);
+                                tFound = true;
+                            }
+                        }
+
+                        // Step 4: Final micro-box fallback down to 2.2px (trying both current wrap
+                        // and multi-line wrap) ONLY when text still overflows at absFloor.
+                        if (!tFound) {
+                            const float microFloor = std::min(absFloor, 2.2f);
+                            {
+                                ComPtr<IDWriteTextLayout> checkMicro;
+                                auto mm = measure(prep.text, microFloor, pitchFor(microFloor), checkMicro, wrap);
+                                if (holdsBox(mm, microFloor)) {
+                                    float mLow = microFloor, mHigh = absFloor;
+                                    for (int step = 0; step < 12; ++step) {
+                                        const float mid = (mLow + mHigh) / 2;
+                                        ComPtr<IDWriteTextLayout> trial;
+                                        auto m = measure(prep.text, mid, pitchFor(mid), trial, wrap);
+                                        if (holdsBox(m, mid))
+                                            mLow = mid;
+                                        else
+                                            mHigh = mid;
+                                    }
+                                    tBestSize = mLow;
+                                    tBestWrap = wrap;
+                                    tBestMetrics =
+                                        measure(prep.text, mLow, pitchFor(mLow), tBestLayout, wrap);
+                                    tFound = true;
+                                } else {
+                                    tBestSize = microFloor;
+                                    tBestWrap = wrap;
+                                    tBestMetrics = mm;
+                                    tBestLayout = std::move(checkMicro);
+                                }
+                            }
+                            if (!wrap && prep.height >= 2.f * microFloor * 1.05f) {
+                                ComPtr<IDWriteTextLayout> checkWrapMicro;
+                                auto wm =
+                                    measure(prep.text, microFloor, pitchFor(microFloor), checkWrapMicro, true);
+                                if (holdsBox(wm, microFloor)) {
+                                    float wLow = microFloor, wHigh = targetPreferred;
+                                    for (int step = 0; step < 12; ++step) {
+                                        const float mid = (wLow + wHigh) / 2;
+                                        ComPtr<IDWriteTextLayout> trial;
+                                        auto m = measure(prep.text, mid, pitchFor(mid), trial, true);
+                                        if (holdsBox(m, mid))
+                                            wLow = mid;
+                                        else
+                                            wHigh = mid;
+                                    }
+                                    if (!tFound || wLow > tBestSize * 1.08f) {
+                                        tBestSize = wLow;
+                                        tBestWrap = true;
+                                        tBestMetrics =
+                                            measure(prep.text, wLow, pitchFor(wLow), tBestLayout, true);
+                                        tFound = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        bestSize = tBestSize;
+                        bestWrap = tBestWrap;
+                        bestMetrics = tBestMetrics;
+                        bestLayout = std::move(tBestLayout);
+                    }
+
                     if (bestLayout) {
                         item.fontSize = bestSize;
                         wrap = bestWrap;
@@ -3708,6 +4775,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     }
                 }
             }
+            prep.wrapText = wrap;
         }
         UINT32 lines{};
         item.layout->GetLineMetrics(nullptr, 0, &lines);
@@ -3719,7 +4787,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         item.text = prep.text;
         item.contentHeight = metrics.height;
         item.overflow = visualBoxHeight(metrics, item.fontSize) > prep.height + 1.f ||
-                        metrics.widthIncludingTrailingWhitespace > prep.width + item.maxOverhang + .5f;
+                        metrics.width > prep.width + item.maxOverhang + .5f;
     };
 
     for (size_t i = 0; i < output.size(); ++i) {
@@ -3811,19 +4879,14 @@ COLORREF ReadableTextColor(COLORREF preferred, COLORREF background, bool preserv
     const double blackContrast = contrast(RGB(0, 0, 0));
     const double whiteContrast = contrast(RGB(255, 255, 255));
     int target = blackContrast >= whiteContrast ? 0 : 255;
-    double requiredContrast = minimumContrast;
-    // When preferred comes directly from the original UI glyph (e.g. white text on iMessage blue,
-    // iOS green, or coral orange buttons), preserve its light/dark polarity whenever that endpoint
-    // offers viable separation (>= 2.0) instead of flipping white UI text to dark grey.
+    // When preferred comes directly from the original UI glyph, preserve its light/dark polarity
+    // ONLY when that endpoint achieves >= minimumContrast (3.0); otherwise fall back to the
+    // high-contrast black/white endpoint (which mathematically guarantees >= 4.58 contrast).
     if (preservePolarity) {
         const bool lighterPref = luminance(preferred) >= luminance(background);
         const double sameEndContrast = lighterPref ? whiteContrast : blackContrast;
-        if (sameEndContrast >= 2.0) {
-            if (sameEndContrast < minimumContrast && contrast(preferred) >= 2.15)
-                return preferred;
+        if (sameEndContrast >= minimumContrast)
             target = lighterPref ? 255 : 0;
-            requiredContrast = std::min(minimumContrast, sameEndContrast - .02);
-        }
     }
     // Keep the measured hue and move only its lightness until the pair separates, so a blue link
     // stays blue and a warm caption keeps its warmth.
@@ -3834,7 +4897,7 @@ COLORREF ReadableTextColor(COLORREF preferred, COLORREF background, bool preserv
         };
         const COLORREF candidate =
             RGB(mix(GetRValue(preferred)), mix(GetGValue(preferred)), mix(GetBValue(preferred)));
-        if (contrast(candidate) >= requiredContrast)
+        if (contrast(candidate) >= minimumContrast)
             return candidate;
     }
     return target == 0 ? RGB(0, 0, 0) : RGB(255, 255, 255);

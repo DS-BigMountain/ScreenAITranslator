@@ -211,7 +211,8 @@ OverlayPalette ResolveOverlayPalette() {
     return p;
 }
 std::vector<OverlayBlock> BuildOverlay(const TranslationResult& result, Image roi, RECT screenRoi,
-                                       const Monitor& monitor, const Settings& settings, bool retainSource) {
+                                       const Monitor& monitor, const Settings& settings, bool retainSource,
+                                       const PrecomputedCovers* precomputed) {
     if (result.segments.empty())
         return {};
     if (!Valid(screenRoi))
@@ -270,7 +271,7 @@ std::vector<OverlayBlock> BuildOverlay(const TranslationResult& result, Image ro
     CheckHR(block.layout->GetMetrics(&metrics), "layout");
     block.contentHeight = metrics.height;
     if (settings.spatialOverlay) {
-        block.positioned = LayoutPositioned(result, roi, settings, monitor.dpi);
+        block.positioned = LayoutPositioned(result, roi, settings, monitor.dpi, precomputed);
     }
     if (retainSource) {
         block.image = std::make_shared<Image>(std::move(roi));

@@ -819,6 +819,163 @@ bool HasBubbleBoundaryBetween(const Image& image, RECT leftRect, RECT rightRect,
     }
     return false;
 }
+struct CellTextProfile {
+    int nonSpace{};
+    int digits{};
+    int letters{};
+    int cjk{};
+    int words{};
+    int tokenCount{};
+    bool hasDashOrCurrency{};
+    bool endsSentencePunct{};
+    bool endsStrongSentencePunct{};
+    bool endsClausePunct{};
+    bool hasInteriorSentenceEnd{};
+    bool endsColon{};
+    bool endsWordHyphen{};
+    bool startsLowerAscii{};
+};
+CellTextProfile AnalyzeCellText(std::string_view text) {
+    CellTextProfile profile;
+    bool inWord = false;
+    bool inToken = false;
+    bool seenNonSpace = false;
+    int curAsciiWordLen = 0;
+    bool sawCjkSentenceEnd = false;
+    bool sawAsciiSentenceEnd = false;
+    bool sawSpaceAfterAsciiEnd = false;
+    char32_t prevNonSpace = 0;
+    char32_t lastNonSpace = 0;
+    for (size_t idx = 0; idx < text.size();) {
+        const char32_t cp = NextCodePoint(text, idx);
+        if (cp == U' ' || cp == U'\t' || cp == U'\r' || cp == U'\n' || cp == 0x3000) {
+            inWord = false;
+            inToken = false;
+            curAsciiWordLen = 0;
+            if (sawAsciiSentenceEnd)
+                sawSpaceAfterAsciiEnd = true;
+            continue;
+        }
+        if (sawCjkSentenceEnd || (sawAsciiSentenceEnd && sawSpaceAfterAsciiEnd))
+            profile.hasInteriorSentenceEnd = true;
+        sawCjkSentenceEnd = false;
+        sawAsciiSentenceEnd = false;
+        sawSpaceAfterAsciiEnd = false;
+        if (!seenNonSpace) {
+            seenNonSpace = true;
+            profile.startsLowerAscii = (cp >= U'a' && cp <= U'z');
+        }
+        if (!inToken) {
+            ++profile.tokenCount;
+            inToken = true;
+        }
+        ++profile.nonSpace;
+        const bool isAsciiDigit = (cp >= U'0' && cp <= U'9');
+        const bool isFullDigit = (cp >= 0xFF10 && cp <= 0xFF19);
+        const bool isAsciiLetter = (cp >= U'A' && cp <= U'Z') || (cp >= U'a' && cp <= U'z');
+        const bool isExtLetter =
+            (cp >= 0x00C0 && cp <= 0x024F) || (cp >= 0x0370 && cp <= 0x052F) ||
+            (cp >= 0x0590 && cp <= 0x06FF) || (cp >= 0x0900 && cp <= 0x0E7F) ||
+            (cp >= 0x1E00 && cp <= 0x1EFF);
+        const bool isCjk =
+            (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+            (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF) ||
+            (cp >= 0xFF65 && cp <= 0xFF9F);
+        if (isAsciiDigit || isFullDigit) {
+            ++profile.digits;
+            inWord = false;
+            curAsciiWordLen = 0;
+        } else if (isAsciiLetter || isExtLetter) {
+            ++profile.letters;
+            if (!inWord) {
+                ++profile.words;
+                inWord = true;
+            }
+            curAsciiWordLen = isAsciiLetter ? (curAsciiWordLen + 1) : 0;
+        } else if (isCjk) {
+            ++profile.cjk;
+            inWord = false;
+            curAsciiWordLen = 0;
+        } else {
+            inWord = false;
+            if (cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F) {
+                sawCjkSentenceEnd = true;
+            } else if (cp == U'!' || cp == U'?' ||
+                       (cp == U'.' && (curAsciiWordLen >= 4 || lastNonSpace == U')' ||
+                                       lastNonSpace == U'%' || lastNonSpace == U'"'))) {
+                sawAsciiSentenceEnd = true;
+            }
+            curAsciiWordLen = 0;
+            if (cp == U'$' || cp == 0xFF04 || cp == 0x20AC || cp == 0x00A3 || cp == 0x00A5 ||
+                cp == 0xFFE5 || cp == U'-' || cp == 0x2013 || cp == 0x2014 || cp == 0x2015 ||
+                cp == 0x2212 || cp == 0x2500 || cp == 0xFF0D) {
+                profile.hasDashOrCurrency = true;
+            }
+        }
+        prevNonSpace = lastNonSpace;
+        lastNonSpace = cp;
+    }
+    if (lastNonSpace == U'.' || lastNonSpace == U'!' || lastNonSpace == U'?' ||
+        lastNonSpace == U',' || lastNonSpace == U';' || lastNonSpace == U':' ||
+        lastNonSpace == 0x3002 || lastNonSpace == 0xFF01 || lastNonSpace == 0xFF1F ||
+        lastNonSpace == 0xFF0C || lastNonSpace == 0xFF1B || lastNonSpace == 0xFF1A) {
+        profile.endsSentencePunct = true;
+    }
+    if (lastNonSpace == 0x3002 || lastNonSpace == U'!' || lastNonSpace == U'?' ||
+        lastNonSpace == 0xFF01 || lastNonSpace == 0xFF1F) {
+        profile.endsStrongSentencePunct = true;
+    }
+    profile.endsClausePunct = (lastNonSpace == U',' || lastNonSpace == U';' ||
+                               lastNonSpace == 0xFF0C || lastNonSpace == 0xFF1B ||
+                               lastNonSpace == 0x3001);
+    profile.endsColon = (lastNonSpace == U':' || lastNonSpace == 0xFF1A);
+    profile.endsWordHyphen =
+        (lastNonSpace == U'-' || lastNonSpace == 0x2010 || lastNonSpace == 0x00AD) &&
+        ((prevNonSpace >= U'A' && prevNonSpace <= U'Z') ||
+         (prevNonSpace >= U'a' && prevNonSpace <= U'z'));
+    return profile;
+}
+bool IsNumericTabularCell(const CellTextProfile& profile, RECT rect, float refH) {
+    if (profile.nonSpace == 0 || profile.endsStrongSentencePunct)
+        return false;
+    // Pure dash / currency-dash / null-cell marker (e.g. "—", "-", "$—", "--").
+    if (profile.digits == 0 && profile.letters == 0 && profile.cjk == 0)
+        return profile.hasDashOrCurrency && profile.nonSpace <= 4 && float(Width(rect)) <= refH * 6.f;
+    if (profile.digits == 0)
+        return false;
+    // Pure numeric / financial / scientific range cell (including horizontally merged multi-column
+    // numeric strips like "$177,015 $222,398 $221,474" or "27.6±4.3 (14.5-51.8)" or "< 0.001").
+    if (profile.letters == 0 && profile.cjk == 0)
+        return true;
+    // Short numeric + unit / date / code token (e.g. "12.5 ms", "Q1 2024", "2015年", "p < 0.05"),
+    // excluding wide prose lines that merely mention numbers.
+    if (float(Width(rect)) > refH * 14.f || profile.cjk > 3)
+        return false;
+    if (profile.letters <= 3 && profile.cjk <= 2)
+        return profile.nonSpace <= 16;
+    return profile.digits >= 2 && profile.letters <= 10 && profile.words <= 2 &&
+           profile.digits * 2 >= profile.letters + profile.cjk * 2;
+}
+bool IsShortTabularValue(const CellTextProfile& profile, RECT rect, float refH) {
+    if (IsNumericTabularCell(profile, rect, refH))
+        return true;
+    if (profile.nonSpace == 0 || profile.endsSentencePunct || profile.endsWordHyphen)
+        return false;
+    if (float(Width(rect)) > refH * 11.f)
+        return false;
+    return profile.tokenCount == 1 && profile.nonSpace <= 12 && profile.cjk <= 4;
+}
+bool IsCompactTableCell(const CellTextProfile& profile, RECT rect, float refH) {
+    if (IsShortTabularValue(profile, rect, refH))
+        return true;
+    if (profile.nonSpace == 0 || profile.endsWordHyphen || profile.startsLowerAscii)
+        return false;
+    if (profile.endsSentencePunct && !profile.endsColon)
+        return false;
+    if (float(Width(rect)) > refH * 12.f)
+        return false;
+    return profile.words <= 3 && profile.cjk <= 7 && profile.nonSpace <= 20;
+}
 } // namespace
 std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image& image) {
     if (image.width <= 0 || image.height <= 0 || image.bgra.size() != size_t(image.width) * image.height * 4)
@@ -1150,8 +1307,286 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
     std::vector<LineAppearance> appearances(lines.size());
     for (size_t i = 0; i < lines.size(); ++i)
         appearances[i] = MeasureLineAppearance(image, lines[i].rect);
+    std::vector<CellTextProfile> lineProfiles;
+    std::vector<LONG> maxBottomPrefix;
+    std::vector<std::vector<size_t>> rowSiblingsCache;
+    std::vector<unsigned char> rowSiblingsReady;
+    if (!columnPage) {
+        lineProfiles.resize(lines.size());
+        maxBottomPrefix.resize(lines.size());
+        rowSiblingsCache.resize(lines.size());
+        rowSiblingsReady.assign(lines.size(), 0);
+        for (size_t i = 0; i < lines.size(); ++i) {
+            lineProfiles[i] = AnalyzeCellText(lines[i].text);
+            maxBottomPrefix[i] =
+                i == 0 ? lines[i].rect.bottom : std::max(maxBottomPrefix[i - 1], lines[i].rect.bottom);
+        }
+    }
+    auto getRowSiblings = [&](size_t idx) -> const std::vector<size_t>& {
+        if (rowSiblingsReady[idx])
+            return rowSiblingsCache[idx];
+        rowSiblingsReady[idx] = 1;
+        auto& sibs = rowSiblingsCache[idx];
+        const RECT& rowRect = lines[idx].rect;
+        const int rowH = Height(rowRect);
+        const float maxSibH = std::max(float(rowH) * 2.2f, float(rowH) + 10.f);
+        auto tryAdd = [&](size_t cand) {
+            const RECT& candRect = lines[cand].rect;
+            const int candH = Height(candRect);
+            if (candH <= 0 || float(candH) > maxSibH)
+                return;
+            const int vOv =
+                int(std::min(rowRect.bottom, candRect.bottom) - std::max(rowRect.top, candRect.top));
+            const int minH = std::min(rowH, candH);
+            if (vOv * 100 < minH * 45)
+                return;
+            const LONG hGap = std::max(candRect.left - rowRect.right, rowRect.left - candRect.right);
+            if (hGap < 0)
+                return;
+            sibs.push_back(cand);
+        };
+        for (size_t fwd = idx + 1; fwd < lines.size(); ++fwd) {
+            if (lines[fwd].rect.top >= rowRect.bottom)
+                break;
+            tryAdd(fwd);
+        }
+        for (size_t rev = idx; rev > 0; --rev) {
+            const size_t cand = rev - 1;
+            if (maxBottomPrefix[cand] <= rowRect.top)
+                break;
+            tryAdd(cand);
+        }
+        return sibs;
+    };
     std::vector<TextRegion> regions;
     std::vector<LineAppearance> regionAppearances;
+    std::vector<std::vector<size_t>> regionLineIndices;
+    auto areSeparateTableRows = [&](size_t rIdx, size_t lIdx, float refH) -> bool {
+        if (allUnread)
+            return false;
+        const auto& rLineIndices = regionLineIndices[rIdx];
+        const size_t lastIdx = rLineIndices.back();
+        const auto& lastProf = lineProfiles[lastIdx];
+        const auto& curProf = lineProfiles[lIdx];
+        const RECT& lastRect = lines[lastIdx].rect;
+        const RECT& curRect = lines[lIdx].rect;
+        const bool bothNumeric =
+            IsNumericTabularCell(lastProf, lastRect, refH) && IsNumericTabularCell(curProf, curRect, refH);
+        if (!bothNumeric && (curProf.startsLowerAscii || lastProf.endsWordHyphen))
+            return false;
+        const bool bothShortTabular =
+            bothNumeric ||
+            (IsShortTabularValue(lastProf, lastRect, refH) && IsShortTabularValue(curProf, curRect, refH));
+        const bool sameLeftEdge =
+            std::abs(curRect.left - lastRect.left) <= std::max<LONG>(6, LONG(std::lround(refH * 0.40f)));
+        const bool sameRightEdge =
+            std::abs(curRect.right - lastRect.right) <= std::max<LONG>(6, LONG(std::lround(refH * 0.55f)));
+        const bool lastEndsTerminal = EndsSentence(lines[lastIdx].text);
+        if (!bothShortTabular && (sameLeftEdge || sameRightEdge)) {
+            // Wide wrapped prose paragraphs (e.g. a 2-column academic paper with a prose column
+            // beside a table in the other page column) must never be split line-by-line as table
+            // rows, including first-line indented CJK paragraphs flush on the right margin.
+            const bool wideCjkProse =
+                float(Width(lastRect)) >= refH * 14.0f &&
+                ((!lastEndsTerminal && float(Width(curRect)) >= refH * 2.0f &&
+                  (lastProf.cjk >= 14 ||
+                   (lastProf.cjk >= 8 && (lastProf.endsClausePunct || lastProf.hasInteriorSentenceEnd)))) ||
+                 (sameLeftEdge && sameRightEdge && lastProf.cjk >= 14 && curProf.cjk >= 12 &&
+                  float(Width(curRect)) >= refH * 12.0f));
+            const bool widePunctProse =
+                float(Width(lastRect)) >= refH * 14.0f && float(Width(curRect)) >= refH * 6.0f &&
+                !lastEndsTerminal && (lastProf.endsClausePunct || lastProf.hasInteriorSentenceEnd);
+            if (wideCjkProse || widePunctProse)
+                return false;
+        }
+        const bool rtlPair = HasRtlScript(lines[lastIdx].text) || HasRtlScript(lines[lIdx].text);
+        const bool wideNonRtlText =
+            !rtlPair && !bothShortTabular && float(Width(lastRect)) >= refH * 14.0f &&
+            float(Width(curRect)) >= refH * 8.0f && (sameLeftEdge || sameRightEdge);
+        const float minHorizGap = std::max(2.f, refH * 0.4f);
+        const LONG minVertSep = std::max<LONG>(4, LONG(std::lround(refH * 0.45f)));
+        auto collectFilteredSibs = [&](size_t rowIdx, size_t excludeIdx, std::vector<size_t>& outSibs) {
+            outSibs.clear();
+            const RECT& baseRect = lines[rowIdx].rect;
+            const auto& rawSibs = getRowSiblings(rowIdx);
+            for (size_t s : rawSibs) {
+                if (s == excludeIdx || IsUnreadText(lines[s].text))
+                    continue;
+                const RECT& sRect = lines[s].rect;
+                const LONG hGap = std::max(sRect.left - baseRect.right, baseRect.left - sRect.right);
+                if (float(hGap) < minHorizGap)
+                    continue;
+                // Do not treat cells across an intervening wide prose column as same-table siblings.
+                const bool sOnRight = sRect.left >= baseRect.right;
+                bool crossedProseCol = false;
+                for (size_t m : rawSibs) {
+                    if (m == s || m == excludeIdx || IsUnreadText(lines[m].text))
+                        continue;
+                    const RECT& mRect = lines[m].rect;
+                    const bool between =
+                        sOnRight ? (mRect.left >= baseRect.right && mRect.right <= sRect.left)
+                                 : (mRect.left >= sRect.right && mRect.right <= baseRect.left);
+                    if (!between)
+                        continue;
+                    const auto& mp = lineProfiles[m];
+                    if (!IsCompactTableCell(mp, mRect, refH) && float(Width(mRect)) >= refH * 10.0f &&
+                        (mp.letters >= 14 || mp.cjk >= 8)) {
+                        crossedProseCol = true;
+                        break;
+                    }
+                }
+                if (!crossedProseCol)
+                    outSibs.push_back(s);
+            }
+        };
+        auto checkRowPair = [&](size_t rowAIdx, size_t rowBIdx, bool requireMultiNumeric,
+                                bool allowSubheaderChecks) -> bool {
+            std::vector<size_t> sibsA, sibsB;
+            collectFilteredSibs(rowAIdx, rowBIdx, sibsA);
+            collectFilteredSibs(rowBIdx, rowAIdx, sibsB);
+            const RECT& rectA = lines[rowAIdx].rect;
+            const RECT& rectB = lines[rowBIdx].rect;
+            int numRightA = 0, numLeftA = 0;
+            int numRightB = 0, numLeftB = 0;
+            int compactCountA = 0, compactCountB = 0;
+            int compactRightA = 0, compactRightB = 0;
+            int pureNumRightA = 0, pureNumLeftA = 0;
+            int pureNumRightB = 0, pureNumLeftB = 0;
+            for (size_t s : sibsA) {
+                const auto& sp = lineProfiles[s];
+                const RECT& sr = lines[s].rect;
+                const bool onRight = sr.left >= rectA.right;
+                if (IsNumericTabularCell(sp, sr, refH)) {
+                    if (onRight)
+                        ++numRightA;
+                    else
+                        ++numLeftA;
+                    if (sp.digits > 0 && sp.letters == 0 && sp.cjk == 0) {
+                        if (onRight)
+                            ++pureNumRightA;
+                        else
+                            ++pureNumLeftA;
+                    }
+                }
+                if (IsCompactTableCell(sp, sr, refH)) {
+                    ++compactCountA;
+                    if (onRight)
+                        ++compactRightA;
+                }
+            }
+            for (size_t s : sibsB) {
+                const auto& sp = lineProfiles[s];
+                const RECT& sr = lines[s].rect;
+                const bool onRight = sr.left >= rectB.right;
+                if (IsNumericTabularCell(sp, sr, refH)) {
+                    if (onRight)
+                        ++numRightB;
+                    else
+                        ++numLeftB;
+                    if (sp.digits > 0 && sp.letters == 0 && sp.cjk == 0) {
+                        if (onRight)
+                            ++pureNumRightB;
+                        else
+                            ++pureNumLeftB;
+                    }
+                }
+                if (IsCompactTableCell(sp, sr, refH)) {
+                    ++compactCountB;
+                    if (onRight)
+                        ++compactRightB;
+                }
+            }
+            const int numCountA = numRightA + numLeftA;
+            const int numCountB = numRightB + numLeftB;
+            if (wideNonRtlText && numRightA == 0 && numRightB == 0 && compactRightA == 0 &&
+                compactRightB == 0 &&
+                (numLeftA >= 2 || numLeftB >= 2 || (compactCountA >= 2 && compactCountB >= 2))) {
+                return false;
+            }
+            if (allowSubheaderChecks) {
+                // Table section subheader transitions: a label ending with ':'/'：' never merges with
+                // a numeric data row, and a narrower header row with zero siblings above a wider
+                // multi-column numeric data row starts a new row rather than wrapping.
+                if (numCountA >= 2 && sibsB.empty() && lineProfiles[rowBIdx].endsColon)
+                    return true;
+                if (sibsA.empty() && lineProfiles[rowAIdx].endsColon && numCountB >= 1)
+                    return true;
+                if (sibsA.empty() && numCountB >= 2 && float(Width(rectA)) < float(Width(rectB)) * 0.88f)
+                    return true;
+            }
+            if (sibsA.empty() || sibsB.empty())
+                return false;
+            int alignedAnyPairs = 0;
+            int alignedNumericPairs = 0;
+            int alignedTabularPairs = 0;
+            int alignedCompactPairs = 0;
+            bool sparseSameSidePureNumeric = false;
+            for (size_t aIdx : sibsA) {
+                const RECT& ra = lines[aIdx].rect;
+                const auto& pa = lineProfiles[aIdx];
+                const bool aOnRight = ra.left >= rectA.right;
+                const LONG cA = (ra.top + ra.bottom) / 2;
+                const bool aNumeric = IsNumericTabularCell(pa, ra, refH);
+                const bool aPureNum = aNumeric && pa.digits > 0 && pa.letters == 0 && pa.cjk == 0;
+                const bool aTabular = IsShortTabularValue(pa, ra, refH);
+                const bool aCompact = IsCompactTableCell(pa, ra, refH);
+                for (size_t bIdx : sibsB) {
+                    if (aIdx == bIdx)
+                        continue;
+                    const RECT& rb = lines[bIdx].rect;
+                    const bool bOnRight = rb.left >= rectB.right;
+                    if (aOnRight != bOnRight)
+                        continue;
+                    const LONG cB = (rb.top + rb.bottom) / 2;
+                    if (rb.top <= ra.top || cB - cA < minVertSep)
+                        continue;
+                    const int sibVOv =
+                        int(std::min(ra.bottom, rb.bottom) - std::max(ra.top, rb.top));
+                    if (sibVOv * 2 >= std::min(Height(ra), Height(rb)))
+                        continue;
+                    const auto& pb = lineProfiles[bIdx];
+                    const bool bNumeric = IsNumericTabularCell(pb, rb, refH);
+                    const bool bPureNum = bNumeric && pb.digits > 0 && pb.letters == 0 && pb.cjk == 0;
+                    if (aPureNum && bPureNum) {
+                        const bool multiEachSide =
+                            aOnRight ? (pureNumRightA >= 2 && pureNumRightB >= 2)
+                                     : (pureNumLeftA >= 2 && pureNumLeftB >= 2);
+                        if (multiEachSide)
+                            sparseSameSidePureNumeric = true;
+                    }
+                    const int xOv = int(std::min(ra.right, rb.right) - std::max(ra.left, rb.left));
+                    const int minW = std::min(Width(ra), Width(rb));
+                    if (minW <= 0 || xOv * 100 < minW * 35)
+                        continue;
+                    ++alignedAnyPairs;
+                    if (aNumeric && bNumeric)
+                        ++alignedNumericPairs;
+                    const bool bTabular = IsShortTabularValue(pb, rb, refH);
+                    if (aTabular && bTabular)
+                        ++alignedTabularPairs;
+                    const bool bCompact = IsCompactTableCell(pb, rb, refH);
+                    if (aCompact && bCompact)
+                        ++alignedCompactPairs;
+                }
+            }
+            if (requireMultiNumeric)
+                return sibsA.size() >= 2 && sibsB.size() >= 2 && alignedNumericPairs >= 2;
+            if (bothShortTabular && alignedAnyPairs >= 1)
+                return true;
+            if (alignedTabularPairs >= 1)
+                return true;
+            if (compactCountA >= 2 && compactCountB >= 2 && alignedCompactPairs >= 1)
+                return true;
+            if (sparseSameSidePureNumeric)
+                return true;
+            return false;
+        };
+        if (checkRowPair(lastIdx, lIdx, false, true))
+            return true;
+        if (rLineIndices.size() >= 2 && checkRowPair(rLineIndices.front(), lIdx, true, false))
+            return true;
+        return false;
+    };
     for (size_t lineIndex = 0; lineIndex < lines.size(); ++lineIndex) {
         const auto& line = lines[lineIndex];
         const auto& lineApp = appearances[lineIndex];
@@ -1275,6 +1710,8 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
                     // Short stacked UI labels/menu items with noticeable vertical spacing remain separate.
                     if (Width(last) < h * 5.5f && Width(line.rect) < h * 5.5f && gap > h * .32f)
                         continue;
+                    if (areSeparateTableRows(regionIndex, lineIndex, h))
+                        continue;
                     if (region.lines.size() >= 2) {
                         std::vector<int> intraGaps;
                         std::vector<int> intraPitches;
@@ -1322,6 +1759,7 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
             regions.push_back({0, line.rect, line.text, {line.rect}, float(Height(line.rect)), {},
                                line.confidence, line.obb});
             regionAppearances.push_back(lineApp);
+            regionLineIndices.push_back({lineIndex});
             continue;
         }
         auto* best = &regions[bestIndex];
@@ -1332,6 +1770,7 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
         best->text += '\n';
         best->text += line.text;
         best->lines.push_back(line.rect);
+        regionLineIndices[bestIndex].push_back(lineIndex);
         RECT merged{};
         UnionRect(&merged, &best->rect, &line.rect);
         best->rect = merged;
@@ -1903,12 +2342,58 @@ static TextDetection DetectLocal(const Image& image, std::stop_token stop, int m
         std::vector<RECT> uncoveredLines;
         if (useManga && !geometryOnly)
             FilterMangaRegions(regions, image, uncoveredLines);
+        constexpr size_t kMaxRegions = 1024;
+        constexpr size_t kMaxTextBytes = 512 * 1024;
         size_t textBytes = 0;
         for (const auto& r : regions)
             textBytes += r.text.size();
-        if (regions.size() > 256 || textBytes > 128 * 1024) {
-            DiagnosticEvent("ocr_fallback", {{"reason", "too_many_regions"}, {"regions", regions.size()}});
-            return {{}, "too-many-regions"};
+        if (regions.size() > kMaxRegions || textBytes > kMaxTextBytes) {
+            const size_t originalRegions = regions.size();
+            std::vector<size_t> order(originalRegions);
+            for (size_t i = 0; i < originalRegions; ++i)
+                order[i] = i;
+            auto regionScore = [](const TextRegion& reg) -> double {
+                const double area =
+                    double(std::max(1, Width(reg.rect))) * double(std::max(1, Height(reg.rect)));
+                const double conf =
+                    std::isfinite(reg.confidence) ? std::clamp(double(reg.confidence), 0.1, 1.0) : 0.1;
+                const double textBoost =
+                    IsUnreadText(reg.text) ? 1.0 : (1.0 + std::min(2.0, double(reg.text.size()) / 32.0));
+                return area * conf * textBoost;
+            };
+            std::stable_sort(order.begin(), order.end(), [&](size_t lhs, size_t rhs) {
+                const bool lhsReadable = !IsUnreadText(regions[lhs].text);
+                const bool rhsReadable = !IsUnreadText(regions[rhs].text);
+                if (lhsReadable != rhsReadable)
+                    return lhsReadable && !rhsReadable;
+                return regionScore(regions[lhs]) > regionScore(regions[rhs]);
+            });
+            std::vector<unsigned char> keep(originalRegions, 0);
+            size_t keptCount = 0;
+            size_t keptBytes = 0;
+            for (size_t idx : order) {
+                if (keptCount >= kMaxRegions)
+                    break;
+                const size_t bytes = regions[idx].text.size();
+                if (keptBytes + bytes > kMaxTextBytes)
+                    continue;
+                keep[idx] = 1;
+                ++keptCount;
+                keptBytes += bytes;
+            }
+            std::vector<TextRegion> capped;
+            capped.reserve(keptCount);
+            for (size_t i = 0; i < originalRegions; ++i) {
+                if (keep[i]) {
+                    capped.push_back(std::move(regions[i]));
+                    capped.back().id = int(capped.size());
+                }
+            }
+            DiagnosticEvent("ocr_regions_capped", {{"original_regions", originalRegions},
+                                                   {"kept_regions", capped.size()},
+                                                   {"original_text_bytes", textBytes},
+                                                   {"kept_text_bytes", keptBytes}});
+            regions = std::move(capped);
         }
         if (regions.empty())
             return {{}, "no-text"};

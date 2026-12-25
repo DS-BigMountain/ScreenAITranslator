@@ -73,8 +73,10 @@ struct OverlayBlock {
     std::vector<PositionedText> positioned;
     RECT monitorArea{}, workArea{};
 };
+struct PrecomputedCovers;
 std::vector<OverlayBlock> BuildOverlay(const TranslationResult&, Image roi, RECT screenRoi, const Monitor&,
-                                       const Settings&, bool retainSource = true);
+                                       const Settings&, bool retainSource = true,
+                                       const PrecomputedCovers* precomputed = nullptr);
 class TextSelection;
 class Overlay {
     struct DragState {

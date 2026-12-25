@@ -4,9 +4,9 @@
 #include <string_view>
 
 namespace sat {
-inline constexpr size_t TranslationSegmentLimit = 256;
+inline constexpr size_t TranslationSegmentLimit = 1024;
 inline constexpr size_t TranslationTextLimit = 8192;
-inline constexpr size_t TranslationTotalTextLimit = 256 * 1024;
+inline constexpr size_t TranslationTotalTextLimit = 512 * 1024;
 
 std::string_view UnwrapModelJson(std::string_view source);
 struct VisionCoordinates {

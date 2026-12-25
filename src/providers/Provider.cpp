@@ -131,36 +131,66 @@ struct InternetHandle {
     InternetHandle(const InternetHandle&) = delete;
     InternetHandle& operator=(const InternetHandle&) = delete;
 };
-// The worker survives individual translations. Keep one bounded connection per
-// thread; request handles and their cancellation callbacks remain request-local.
-struct HttpConnection {
-    InternetHandle session;
-    int proxyMode;
-    std::wstring proxyAddress;
-    explicit HttpConnection(const Settings& options)
-        : session(WinHttpOpen(L"ScreenAITranslator/1.0",
-                              options.proxyMode == 1   ? WINHTTP_ACCESS_TYPE_NO_PROXY
-                              : options.proxyMode == 2 ? WINHTTP_ACCESS_TYPE_NAMED_PROXY
-                                                       : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                              options.proxyMode == 2 ? options.proxyAddress.c_str() : WINHTTP_NO_PROXY_NAME,
-                              WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC)),
-          proxyMode(options.proxyMode), proxyAddress(options.proxyAddress) {}
-    std::unique_ptr<InternetHandle> connection;
-    std::wstring host;
-    INTERNET_PORT port{};
-    INTERNET_SCHEME scheme{};
-    HINTERNET Get(const std::wstring& nextHost, INTERNET_PORT nextPort, INTERNET_SCHEME nextScheme) {
-        if (!connection || host != nextHost || port != nextPort || scheme != nextScheme) {
-            connection.reset();
-            connection = std::make_unique<InternetHandle>(
-                WinHttpConnect(session.value, nextHost.c_str(), nextPort, 0));
-            host = nextHost;
-            port = nextPort;
-            scheme = nextScheme;
+struct PooledConnection {
+    std::shared_ptr<InternetHandle> session;
+    std::shared_ptr<InternetHandle> connection;
+};
+// Process-shared WinHTTP session and connection pool so concurrent chunk workers and consecutive
+// translations reuse Keep-Alive and TLS sessions instead of handshaking per transient std::async thread.
+class SharedHttpPool {
+    struct Entry {
+        std::wstring host;
+        INTERNET_PORT port{};
+        INTERNET_SCHEME scheme{};
+        std::shared_ptr<InternetHandle> handle;
+    };
+    std::mutex mutex_;
+    int proxyMode_{-1};
+    std::wstring proxyAddress_;
+    std::shared_ptr<InternetHandle> session_;
+    std::vector<Entry> connections_;
+
+public:
+    PooledConnection Acquire(const Settings& options, const std::wstring& host, INTERNET_PORT port,
+                             INTERNET_SCHEME scheme) {
+        std::lock_guard lock(mutex_);
+        if (!session_ || proxyMode_ != options.proxyMode || proxyAddress_ != options.proxyAddress) {
+            connections_.clear();
+            session_ = std::make_shared<InternetHandle>(
+                WinHttpOpen(L"ScreenAITranslator/1.0",
+                            options.proxyMode == 1   ? WINHTTP_ACCESS_TYPE_NO_PROXY
+                            : options.proxyMode == 2 ? WINHTTP_ACCESS_TYPE_NAMED_PROXY
+                                                     : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                            options.proxyMode == 2 ? options.proxyAddress.c_str() : WINHTTP_NO_PROXY_NAME,
+                            WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
+            proxyMode_ = options.proxyMode;
+            proxyAddress_ = options.proxyAddress;
         }
-        return connection->value;
+        for (size_t i = 0; i < connections_.size(); ++i) {
+            if (connections_[i].host == host && connections_[i].port == port &&
+                connections_[i].scheme == scheme) {
+                auto handle = connections_[i].handle;
+                if (i + 1 < connections_.size()) {
+                    auto moved = std::move(connections_[i]);
+                    connections_.erase(connections_.begin() + static_cast<std::ptrdiff_t>(i));
+                    connections_.push_back(std::move(moved));
+                }
+                return {session_, std::move(handle)};
+            }
+        }
+        auto conn =
+            std::make_shared<InternetHandle>(WinHttpConnect(session_->value, host.c_str(), port, 0));
+        constexpr size_t kMaxCachedConnections = 8;
+        if (connections_.size() >= kMaxCachedConnections)
+            connections_.erase(connections_.begin());
+        connections_.push_back({host, port, scheme, conn});
+        return {session_, std::move(conn)};
     }
 };
+SharedHttpPool& GlobalHttpPool() {
+    static SharedHttpPool pool;
+    return pool;
+}
 struct Event {
     HANDLE value{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     Event() {
@@ -328,10 +358,9 @@ HttpResponse SendHttpRequest(const Settings& options, const std::string& apiKey,
                 break;
             }
         path += endpoint;
-        thread_local std::unique_ptr<HttpConnection> pool;
-        if (!pool || pool->proxyMode != options.proxyMode || pool->proxyAddress != options.proxyAddress)
-            pool = std::make_unique<HttpConnection>(options);
-        auto connection = pool->Get(host, parts.nPort, parts.nScheme);
+        // Keep session and connection handles alive past AsyncRequest teardown.
+        auto pooled = GlobalHttpPool().Acquire(options, host, parts.nPort, parts.nScheme);
+        HINTERNET connection = pooled.connection->value;
         int timeout = std::clamp(options.timeoutSeconds, 1, 300) * 1000;
         AsyncState state;
         std::stop_callback cancel(stop, [&state] { SetEvent(state.cancelled.value); });
@@ -670,15 +699,16 @@ struct CoverageRepair {
 // LLM requests run in parallel (up to 4 workers) while preserving local neighbor context.
 std::vector<std::vector<TextRegion>> SplitRegionsIntoChunks(const std::vector<TextRegion>& regions) {
     constexpr size_t kMinChunkCountThreshold = 9;
-    constexpr size_t kMaxRegionsPerChunk = 6;
     constexpr size_t kMinBytesPerChunk = 1200;
     constexpr size_t kMaxBytesPerChunk = 3200;
     if (regions.size() < kMinChunkCountThreshold)
         return {regions};
+    const size_t kMaxRegionsPerChunk =
+        regions.size() <= 48 ? 6 : std::clamp<size_t>((regions.size() + 11) / 12, 8, 28);
     size_t totalBytes = 0;
     for (const auto& r : regions)
         totalBytes += r.text.size();
-    const size_t desiredChunks = std::clamp<size_t>((regions.size() + 4) / 5, 2, 8);
+    const size_t desiredChunks = std::clamp<size_t>((regions.size() + 4) / 5, 2, 16);
     const size_t capCount = std::clamp<size_t>((regions.size() + desiredChunks - 1) / desiredChunks, 4, kMaxRegionsPerChunk);
     const size_t capBytes = std::clamp<size_t>((totalBytes + desiredChunks - 1) / desiredChunks, kMinBytesPerChunk, kMaxBytesPerChunk);
     std::vector<std::vector<TextRegion>> chunks;
@@ -1001,7 +1031,7 @@ TranslationResult ParseTranslation(const std::string& source, const std::vector<
                 ExactKeys(item, {"original_text", "translated_text", "source_id"});
             if (!regions.empty() && !additional) {
                 const auto& id = item["source_id"];
-                if (!id.is_number_integer() || id < 1 || id > 256)
+                if (!id.is_number_integer() || id < 1 || id > static_cast<int>(TranslationSegmentLimit))
                     FormatError();
                 auto number = id.get<int>();
                 if (std::find(seenIds.begin(), seenIds.end(), number) != seenIds.end())
@@ -1053,7 +1083,7 @@ TranslationResult ParseTranslation(const std::string& source, const std::vector<
                 }
             } else {
                 const auto& id = item["source_id"];
-                if (!id.is_number_integer() || id < 1 || id > 256)
+                if (!id.is_number_integer() || id < 1 || id > static_cast<int>(TranslationSegmentLimit))
                     FormatError();
                 segment.sourceId = id.get<int>();
                 const auto found = std::find_if(regions.begin(), regions.end(), [&](const TextRegion& r) {
@@ -1116,7 +1146,9 @@ nlohmann::json TranslationSchema(bool located, bool textOnly, VisionCoordinates 
     if (located) {
         segment["required"] = {"original_text", "translated_text", "source_id"};
         segment["properties"].erase("bbox");
-        segment["properties"]["source_id"] = {{"type", "integer"}, {"minimum", 1}, {"maximum", 256}};
+        segment["properties"]["source_id"] = {{"type", "integer"},
+                                              {"minimum", 1},
+                                              {"maximum", static_cast<int>(TranslationSegmentLimit)}};
     }
     if (textOnly) {
         segment["required"] = {"translated_text", "source_id"};
@@ -1140,7 +1172,10 @@ nlohmann::json TranslationSchema(bool located, bool textOnly, VisionCoordinates 
                         {"required", {"translated_text", "source_id"}},
                         {"properties",
                          {{"translated_text", text},
-                          {"source_id", {{"type", "integer"}, {"minimum", 1}, {"maximum", 256}}}}}};
+                          {"source_id",
+                           {{"type", "integer"},
+                            {"minimum", 1},
+                            {"maximum", static_cast<int>(TranslationSegmentLimit)}}}}}};
         segment = {{"anyOf", Json::array({segment, additional, compact})}};
     }
     return {{"type", "object"},

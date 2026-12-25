@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -394,6 +395,7 @@ std::vector<float> OrientedTensor(const Image& image, const OrientedBox& obb, in
     }
     return result;
 }
+constexpr size_t kMaxDetectedBoxes = 2048;
 // DB post-processing parameters. The general detector keeps its original bias toward strict
 // contours; the manga detector pairs a low binarisation threshold with a soft average score and a
 // smaller expansion, which is what keeps thin vertical strokes and kana apart on artwork.
@@ -416,14 +418,19 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
     const float* map = output.GetTensorData<float>();
     std::vector<unsigned char> seen(size_t(w) * h);
     std::vector<int> pending;
-    std::vector<RECT> boxes;
-    std::vector<RECT> rawBoxes;
-    std::vector<OrientedBox> obbs;
+    struct BoxCandidate {
+        RECT rect{};
+        RECT rawRect{};
+        OrientedBox obb{};
+        double avgScore{};
+        int64_t area{};
+    };
+    std::vector<BoxCandidate> candidates;
     const double sx = double(image.width) / double(w);
     const double sy = double(image.height) / double(h);
     constexpr double kPi = 3.14159265358979323846;
     for (int p = 0; p < w * h; ++p) {
-        if (seen[p] || map[p] < params.threshold)
+        if (seen[p] || !(map[p] >= params.threshold))
             continue;
         pending.clear();
         pending.push_back(p);
@@ -449,10 +456,11 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     }
                 }
         }
-        if (pending.size() < params.minPixels || score / pending.size() < params.minAverage || b - t < 2 || r - l < 2)
+        if (pending.size() < params.minPixels || b - t < 2 || r - l < 2)
             continue;
-        if (boxes.size() >= 512)
-            throw AppError("ocr", "Too many text regions");
+        const double avgScore = score / double(pending.size());
+        if (!(avgScore >= params.minAverage) || !std::isfinite(avgScore))
+            continue;
         // DB's shrunken text mask is expanded along both axes for horizontal text.
         float pad = float(pending.size()) * params.unclip / (2 * ((r - l + 1) + (b - t + 1)));
         RECT rect{LONG(std::floor((l - pad) * image.width / w)),
@@ -526,9 +534,39 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
         }
         // A tall box is either a vertical column or a rotated line. Both reach recognition; the
         // recognizer decides which reading the crop supports.
-        boxes.push_back(rect);
-        rawBoxes.push_back(raw);
-        obbs.push_back(obb);
+        const int64_t area = int64_t(Width(rect)) * int64_t(Height(rect));
+        candidates.push_back({rect, raw, obb, avgScore, area});
+    }
+    if (candidates.size() > kMaxDetectedBoxes) {
+        DiagnosticEvent("ocr_boxes_capped", {{"boxes", candidates.size()}});
+        std::nth_element(candidates.begin(),
+                         candidates.begin() + static_cast<std::ptrdiff_t>(kMaxDetectedBoxes),
+                         candidates.end(), [](const BoxCandidate& a, const BoxCandidate& b) {
+                             if (a.avgScore != b.avgScore)
+                                 return a.avgScore > b.avgScore;
+                             if (a.area != b.area)
+                                 return a.area > b.area;
+                             return a.rect.top == b.rect.top ? a.rect.left < b.rect.left
+                                                             : a.rect.top < b.rect.top;
+                         });
+        candidates.resize(kMaxDetectedBoxes);
+        std::sort(candidates.begin(), candidates.end(), [](const BoxCandidate& a, const BoxCandidate& b) {
+            return a.rect.top == b.rect.top ? a.rect.left < b.rect.left : a.rect.top < b.rect.top;
+        });
+    }
+    std::vector<RECT> boxes;
+    std::vector<RECT> rawBoxes;
+    std::vector<OrientedBox> obbs;
+    std::vector<double> scores;
+    boxes.reserve(candidates.size());
+    rawBoxes.reserve(candidates.size());
+    obbs.reserve(candidates.size());
+    scores.reserve(candidates.size());
+    for (const auto& c : candidates) {
+        boxes.push_back(c.rect);
+        rawBoxes.push_back(c.rawRect);
+        obbs.push_back(c.obb);
+        scores.push_back(c.avgScore);
     }
     // Recognition expansion can touch adjacent baselines or neighbouring UI pills on the same row.
     // Split the shared margin at their midpoint so a crop cannot import strokes from its neighbour.
@@ -947,21 +985,33 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
         }
         return rect;
     };
-    std::vector<DetectedBox> splitBoxes;
-    splitBoxes.reserve(boxes.size());
+    struct SplitCandidate {
+        DetectedBox box{};
+        double avgScore{};
+        int64_t area{};
+    };
+    auto rectArea = [](const RECT& r) -> int64_t {
+        return int64_t(std::max(0, Width(r))) * int64_t(std::max(0, Height(r)));
+    };
+    std::vector<SplitCandidate> splitCandidates;
+    splitCandidates.reserve(boxes.size());
+    auto pushSplit = [&](const RECT& r, const OrientedBox& obb, double avgScore) {
+        splitCandidates.push_back({{r, obb}, avgScore, rectArea(r)});
+    };
     for (size_t idx = 0; idx < boxes.size(); ++idx) {
         const RECT rawRect = boxes[idx];
         const OrientedBox rawObb = obbs[idx];
+        const double boxScore = scores[idx];
         // Tilted lines must not be split or capsule-peeled by axis-aligned row/column scans.
         if (rawObb.valid()) {
-            splitBoxes.push_back({rawRect, rawObb});
+            pushSplit(rawRect, rawObb, boxScore);
             continue;
         }
         const RECT rect = peelCapsuleFrame(rawRect);
         const int bw = Width(rect), bh = Height(rect);
         if (bh < 10 || bh > 80 || bw <= bh * 3 / 2 ||
             image.bgra.size() != size_t(image.width) * image.height * 4) {
-            splitBoxes.push_back({trimGeometricAffixes(rect), {}});
+            pushSplit(trimGeometricAffixes(rect), {}, boxScore);
             continue;
         }
         // Per-tile local backdrop keeps segmented controls (white active pill next to light-grey track)
@@ -1351,12 +1401,12 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
             }
         }
         if (segments.size() <= 1) {
-            splitBoxes.push_back({trimGeometricAffixes(rect), {}});
+            pushSplit(trimGeometricAffixes(rect), {}, boxScore);
         } else {
             for (const auto& seg : segments) {
                 const LONG subLeft = rect.left + seg.left;
                 const LONG subRight = rect.left + seg.right;
-                if (subRight - subLeft >= 4 && splitBoxes.size() < 512) {
+                if (subRight - subLeft >= 4) {
                     // Tighten vertical bounds per split segment so a smaller side label separated from
                     // a tall KPI number carries its own exact ink height rather than the tall box height.
                     LONG subTop = rect.top, subBot = rect.bottom;
@@ -1378,11 +1428,31 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                         subTop = std::max<LONG>(rect.top, segMinY - 1);
                         subBot = std::min<LONG>(rect.bottom, segMaxY + 1);
                     }
-                    splitBoxes.push_back({trimGeometricAffixes({subLeft, subTop, subRight, subBot}), {}});
+                    pushSplit(trimGeometricAffixes({subLeft, subTop, subRight, subBot}), {}, boxScore);
                 }
             }
         }
     }
+    if (splitCandidates.size() > kMaxDetectedBoxes) {
+        DiagnosticEvent("ocr_boxes_capped", {{"boxes", splitCandidates.size()}});
+        std::nth_element(splitCandidates.begin(),
+                         splitCandidates.begin() + static_cast<std::ptrdiff_t>(kMaxDetectedBoxes),
+                         splitCandidates.end(),
+                         [](const SplitCandidate& a, const SplitCandidate& b) {
+                             if (a.avgScore != b.avgScore)
+                                 return a.avgScore > b.avgScore;
+                             if (a.area != b.area)
+                                 return a.area > b.area;
+                             return a.box.rect.top == b.box.rect.top
+                                        ? a.box.rect.left < b.box.rect.left
+                                        : a.box.rect.top < b.box.rect.top;
+                         });
+        splitCandidates.resize(kMaxDetectedBoxes);
+    }
+    std::vector<DetectedBox> splitBoxes;
+    splitBoxes.reserve(splitCandidates.size());
+    for (const auto& sc : splitCandidates)
+        splitBoxes.push_back(sc.box);
     std::sort(splitBoxes.begin(), splitBoxes.end(),
               [](const DetectedBox& a, const DetectedBox& b) {
                   return a.rect.top == b.rect.top ? a.rect.left < b.rect.left : a.rect.top < b.rect.top;
@@ -1719,20 +1789,67 @@ float UpsideDownScore(const float* data) {
         return 0.f;
     return 1.f / (1.f + std::exp(margin));
 }
+double BoxAspect(const RECT& box) {
+    const int w = std::max(0, Width(box));
+    const int h = std::max(0, Height(box));
+    return std::clamp(double(std::max(w, h)) / double(std::max(1, std::min(w, h))), 1.0, 48.0);
+}
+std::chrono::seconds RecognitionTimeoutFromStats(size_t boxCount, double aspectSum) {
+    const size_t extraCount = boxCount > 60 ? ((boxCount - 60) + 3) / 4 : size_t{0};
+    const size_t extraAspect =
+        aspectSum > 600.0 ? static_cast<size_t>(std::ceil((aspectSum - 600.0) / 45.0)) : size_t{0};
+    return std::chrono::seconds(
+        static_cast<long long>(30 + std::min<size_t>(210, std::max(extraCount, extraAspect))));
+}
+std::chrono::seconds RecognitionTimeout(const std::vector<RECT>& boxes) {
+    double aspectSum = 0.0;
+    for (const RECT& box : boxes)
+        aspectSum += BoxAspect(box);
+    return RecognitionTimeoutFromStats(boxes.size(), aspectSum);
+}
+std::chrono::seconds RecognitionTimeout(const std::vector<DetectedBox>& boxes) {
+    double aspectSum = 0.0;
+    for (const DetectedBox& box : boxes)
+        aspectSum += BoxAspect(box.rect);
+    return RecognitionTimeoutFromStats(boxes.size(), aspectSum);
+}
 struct TimeoutGuard {
     std::atomic<bool> timedOut{false};
     std::mutex mutex;
     std::condition_variable_any cv;
+    std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point deadline;
     std::jthread thread;
     explicit TimeoutGuard(Ort::RunOptions& run, std::chrono::seconds limit = std::chrono::seconds(15))
-        : thread([this, &run, limit](std::stop_token done) {
+        : deadline(start + limit),
+          thread([this, &run](std::stop_token done) {
               std::unique_lock lock(mutex);
-              cv.wait_for(lock, done, limit, [] { return false; });
-              if (!done.stop_requested()) {
-                  timedOut = true;
-                  run.SetTerminate();
+              while (!done.stop_requested()) {
+                  const auto target = deadline;
+                  if (!cv.wait_until(lock, done, target, [&] { return deadline != target; }) &&
+                      !done.stop_requested() && std::chrono::steady_clock::now() >= deadline) {
+                      timedOut = true;
+                      run.SetTerminate();
+                      return;
+                  }
               }
           }) {}
+    void Extend(std::chrono::seconds limit) {
+        {
+            std::lock_guard lock(mutex);
+            const auto next = start + limit;
+            if (next > deadline)
+                deadline = next;
+        }
+        cv.notify_all();
+    }
+    void ExtendFromNow(std::chrono::seconds limit) {
+        {
+            std::lock_guard lock(mutex);
+            deadline = std::max(deadline, std::chrono::steady_clock::now() + limit);
+        }
+        cv.notify_all();
+    }
 };
 } // namespace
 std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_token stop, bool geometryOnly,
@@ -1806,6 +1923,7 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
         }
         if (boxes.empty())
             return lines;
+        watchdog.ExtendFromNow(RecognitionTimeout(boxes));
         // Orientation classification runs once per detected line; unavailable or
         // unusable weights leave every line in its detected direction.
         std::vector<bool> upsideDown(boxes.size());
@@ -2069,7 +2187,7 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                 }
                 return diacriticLines >= 1 && cjkLines * 2 <= lines.size();
             };
-            auto lineNeedsRefine = [&](size_t i) {
+            auto lineNeedsRefine = [&](size_t i, bool needLatinRefine) {
                 const float q = quality(lines[i]);
                 if (q < .90f)
                     return true;
@@ -2078,7 +2196,7 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                 if (!triedRussian && LooksLikeMisreadCyrillic(lines[i].text) &&
                     lineLanguages[i] != OcrRussian)
                     return true;
-                if (pageNeedsLatinDiacriticRefine() && HasLatinLetters(lines[i].text) &&
+                if (needLatinRefine && HasLatinLetters(lines[i].text) &&
                     !HasCjkOrKanaOrHangul(lines[i].text) && lineLanguages[i] != OcrLatin)
                     return true;
                 return false;
@@ -2153,8 +2271,10 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                 std::vector<RecTask> tasks;
                 toRun.reserve(boxes.size());
                 tasks.reserve(boxes.size());
+                const bool needLatinRefine =
+                    mode == OcrLocalAuto && !lines.empty() && pageNeedsLatinDiacriticRefine();
                 for (size_t i = 0; i < boxes.size(); ++i) {
-                    if (mode == OcrLocalAuto && !lines.empty() && !lineNeedsRefine(i))
+                    if (mode == OcrLocalAuto && !lines.empty() && !lineNeedsRefine(i, needLatinRefine))
                         continue;
                     toRun.push_back(i);
                     tasks.push_back({boxes[i], obbs[i], upsideDown[i]});
@@ -2176,35 +2296,132 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                 std::error_code modelEc;
                 const bool hasUnifiedModel =
                     std::filesystem::is_regular_file(root / L"models/rec-ja-server.onnx", modelEc);
-                const auto recognitionStart = std::chrono::steady_clock::now();
-                constexpr auto kAutoCascadeBudget = std::chrono::seconds(6);
+                bool skippedPrimaryEnglish = false;
                 if (hasUnifiedModel) {
                     runAll(OcrJapanese);
                 } else {
-                    for (int language : {OcrEnglish, OcrJapanese, OcrKorean}) {
-                        runAll(language);
-                        if (satisfied())
-                            break;
+                    bool ranPrimaryEnglish = false;
+                    if (boxes.size() > 16) {
+                        // Probe a strided representative sample first so dense CJK/non-Latin pages
+                        // skip a full English pass before running the CJK recognizer.
+                        std::vector<size_t> probePool;
+                        probePool.reserve(boxes.size());
+                        for (size_t i = 0; i < boxes.size(); ++i) {
+                            const int bw = Width(boxes[i]), bh = Height(boxes[i]);
+                            if (bw >= std::max(28, bh * 2) && bh >= 8)
+                                probePool.push_back(i);
+                        }
+                        if (probePool.size() < 4) {
+                            probePool.clear();
+                            for (size_t i = 0; i < boxes.size(); ++i) {
+                                if (Width(boxes[i]) >= 16 && Height(boxes[i]) >= 8)
+                                    probePool.push_back(i);
+                            }
+                        }
+                        if (probePool.empty()) {
+                            for (size_t i = 0; i < boxes.size(); ++i)
+                                probePool.push_back(i);
+                        }
+                        constexpr size_t kMaxEnglishProbes = 12;
+                        const size_t probeCount = std::min(kMaxEnglishProbes, probePool.size());
+                        std::vector<size_t> probeIndices;
+                        probeIndices.reserve(probeCount);
+                        if (probePool.size() <= probeCount) {
+                            probeIndices = probePool;
+                        } else {
+                            for (size_t k = 0; k < probeCount; ++k) {
+                                const size_t pos = (k * probePool.size()) / probeCount;
+                                probeIndices.push_back(probePool[pos]);
+                            }
+                        }
+                        DiagnosticSpan probeLoad("ocr_recognizer_load", {{"ocr_mode", OcrEnglish}});
+                        auto& enModel = engine->Recognizer(OcrEnglish);
+                        probeLoad.End("ok", {{"model", engine->recognizerVariant}});
+                        DiagnosticSpan probeRec("ocr_recognize", {{"ocr_mode", OcrEnglish}});
+                        std::vector<RecTask> probeTasks;
+                        probeTasks.reserve(probeIndices.size());
+                        for (size_t idx : probeIndices)
+                            probeTasks.push_back({boxes[idx], obbs[idx], upsideDown[idx]});
+                        auto probeOut = recognizeBatch(enModel, probeTasks, false);
+                        probeRec.End("ok", {{"recognized_lines", probeIndices.size()}});
+                        double weightedScore = 0.0, totalWeight = 0.0, fallbackScore = 0.0;
+                        for (const auto& pl : probeOut) {
+                            const float q = quality(pl);
+                            fallbackScore += q;
+                            const int bw = Width(pl.rect), bh = Height(pl.rect);
+                            const bool iconNoise =
+                                bw <= 36 && bh <= 36 && bw * 2 <= bh * 3 && !HasAnyLetterOrCjk(pl.text);
+                            const bool pureNum = IsPureAsciiNumber(pl.text) && pl.confidence >= .60f;
+                            if (iconNoise || pureNum)
+                                continue;
+                            const double boxW = double(std::max(1, bw));
+                            weightedScore += double(q) * boxW;
+                            totalWeight += boxW;
+                        }
+                        const double sampleQuality =
+                            totalWeight > 0.0
+                                ? (weightedScore / totalWeight)
+                                : (probeOut.empty() ? 0.0 : fallbackScore / double(probeOut.size()));
+                        if (sampleQuality >= .72) {
+                            lines.reserve(boxes.size());
+                            for (size_t i = 0; i < boxes.size(); ++i)
+                                lines.push_back({boxes[i], "", 0.f, obbs[i]});
+                            lineLanguages.assign(boxes.size(), OcrEnglish);
+                            std::vector<unsigned char> probedMask(boxes.size(), 0);
+                            for (size_t k = 0; k < probeIndices.size(); ++k) {
+                                const size_t idx = probeIndices[k];
+                                lines[idx] = std::move(probeOut[k]);
+                                probedMask[idx] = 1;
+                            }
+                            std::vector<size_t> restIdx;
+                            std::vector<RecTask> restTasks;
+                            restIdx.reserve(boxes.size() - probeIndices.size());
+                            restTasks.reserve(boxes.size() - probeIndices.size());
+                            for (size_t i = 0; i < boxes.size(); ++i) {
+                                if (probedMask[i])
+                                    continue;
+                                restIdx.push_back(i);
+                                restTasks.push_back({boxes[i], obbs[i], upsideDown[i]});
+                            }
+                            if (!restTasks.empty()) {
+                                DiagnosticSpan recognition("ocr_recognize", {{"ocr_mode", OcrEnglish}});
+                                auto restOut = recognizeBatch(enModel, restTasks, false);
+                                recognition.End("ok", {{"recognized_lines", restIdx.size()}});
+                                for (size_t k = 0; k < restIdx.size(); ++k)
+                                    lines[restIdx[k]] = std::move(restOut[k]);
+                            }
+                            ranPrimaryEnglish = true;
+                        } else {
+                            skippedPrimaryEnglish = true;
+                        }
                     }
+                    if (!ranPrimaryEnglish && !skippedPrimaryEnglish) {
+                        runAll(OcrEnglish);
+                        ranPrimaryEnglish = true;
+                    }
+                    if (!ranPrimaryEnglish || !satisfied())
+                        runAll(OcrJapanese);
                 }
                 if (!satisfied()) {
-                    const std::array<int, 8> probeOrder{OcrRussian, OcrGreek,   OcrKorean,
+                    const auto cascadeStart = std::chrono::steady_clock::now();
+                    constexpr auto kAutoCascadeBudget = std::chrono::seconds(10);
+                    const std::array<int, 8> probeOrder{OcrKorean,  OcrRussian, OcrGreek,
                                                         OcrThai,    OcrArabic,  OcrDevanagari,
                                                         OcrEnglish, OcrLatin};
                     for (int language : probeOrder) {
-                        if (!hasUnifiedModel &&
-                            (language == OcrKorean || language == OcrEnglish))
+                        if (!hasUnifiedModel && language == OcrEnglish && !skippedPrimaryEnglish)
                             continue;
-                        if (std::chrono::steady_clock::now() - recognitionStart >= kAutoCascadeBudget)
+                        if (std::chrono::steady_clock::now() - cascadeStart >= kAutoCascadeBudget)
                             break;
                         if ((language == OcrKorean || language == OcrEnglish)
                                 ? !FindModel(root, RecognizerCandidates(language)).has_value()
                                 : !HasDedicatedRecognizer(root, language))
                             continue;
+                        const bool needLatinRefine = pageNeedsLatinDiacriticRefine();
                         std::vector<size_t> uncertain;
                         bool anyLatin = false, anyGreek = false, anyCyrillicHint = false;
                         for (size_t i = 0; i < lines.size(); ++i) {
-                            if (!lineNeedsRefine(i))
+                            if (!lineNeedsRefine(i, needLatinRefine))
                                 continue;
                             uncertain.push_back(i);
                             anyLatin = anyLatin || HasLatinLetters(lines[i].text);
@@ -2213,7 +2430,8 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                         }
                         if (uncertain.empty())
                             break;
-                        if (hasUnifiedModel && (language == OcrEnglish || language == OcrLatin) && !anyLatin)
+                        if ((hasUnifiedModel && (language == OcrEnglish || language == OcrLatin) && !anyLatin) ||
+                            (skippedPrimaryEnglish && language == OcrEnglish && !anyLatin))
                             continue;
                         if (language == OcrRussian)
                             triedRussian = true;
@@ -2779,6 +2997,7 @@ std::vector<TextLine> RecognizeMangaBundled(const Image& image, std::stop_token 
         std::vector<TextLine> lines;
         if (boxes.empty())
             return lines;
+        watchdog.ExtendFromNow(RecognitionTimeout(boxes));
         auto recognition = DiagnosticSpan("ocr_recognize_manga");
         const int inputHeight = recognizer->InputHeight(48);
         const int fixedWidth = recognizer->InputWidth();

@@ -71,7 +71,7 @@ nlohmann::json SafeFields(const nlohmann::json& fields) {
         else if ((key == "missing_ids" || key == "low_confidence_ids") && value.is_array()) {
             safe[key] = nlohmann::json::array();
             for (const auto& id : value)
-                if (id.is_number_integer() && id >= 1 && id <= 256 && safe[key].size() < 256)
+                if (id.is_number_integer() && id >= 1 && id <= 1024 && safe[key].size() < 1024)
                     safe[key].push_back(id);
         }
     }

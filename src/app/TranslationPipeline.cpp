@@ -4,10 +4,13 @@
 #include "common/Diagnostics.h"
 #include "common/Secret.h"
 #include "common/Trace.h"
+#include "overlay/SpatialLayout.h"
 #include "providers/Catalog.h"
 #include "providers/TranslationQuality.h"
 #include "settings/Store.h"
 #include <algorithm>
+#include <future>
+#include <unordered_map>
 
 namespace sat {
 namespace {
@@ -90,13 +93,100 @@ void CountLowConfidence(const TextDetection& detected, PreparedTranslation& prep
         if (!region.text.empty() && !(region.confidence >= .85f && region.confidence <= 1.f))
             ++prepared.lowConfidenceRegions;
 }
+
+uint64_t HashRegionPixels(const Image& image, RECT rect) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&h](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    const LONG x0 = std::clamp<LONG>(rect.left, 0, image.width);
+    const LONG y0 = std::clamp<LONG>(rect.top, 0, image.height);
+    const LONG x1 = std::clamp<LONG>(rect.right, x0, image.width);
+    const LONG y1 = std::clamp<LONG>(rect.bottom, y0, image.height);
+    mix(static_cast<uint64_t>(x1 - x0));
+    mix(static_cast<uint64_t>(y1 - y0));
+    for (LONG y = y0; y < y1; ++y) {
+        const unsigned char* row = &image.bgra[(size_t(y) * size_t(image.width) + size_t(x0)) * 4];
+        const size_t bytes = size_t(x1 - x0) * 4;
+        for (size_t i = 0; i < bytes; ++i)
+            mix(row[i]);
+    }
+    return h;
+}
+
+std::string CacheSignature(const Settings& options) {
+    uint64_t promptHash = 14695981039346656037ULL;
+    for (unsigned char c : options.prompt) {
+        promptHash ^= c;
+        promptHash *= 1099511628211ULL;
+    }
+    return std::to_string(LocalOcrLanguage(options.ocrMode)) + "|" + options.screenTargetLanguage + "|" +
+           options.provider + "|" + options.model + "|" + (options.translateAll ? "1" : "0") + "|" +
+           std::to_string(promptHash);
+}
 } // namespace
+
+void ContinuousRegionCache::Clear() {
+    std::lock_guard lock(mutex_);
+    signature_.clear();
+    entries_.clear();
+}
+
+void ContinuousRegionCache::Configure(const Settings& options) {
+    const std::string sig = CacheSignature(options);
+    std::lock_guard lock(mutex_);
+    if (signature_ != sig) {
+        signature_ = sig;
+        entries_.clear();
+    }
+}
+
+std::optional<std::string> ContinuousRegionCache::Lookup(uint64_t pixelHash, const std::string& text) {
+    std::lock_guard lock(mutex_);
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].pixelHash == pixelHash && entries_[i].text == text) {
+            auto value = entries_[i].translated;
+            if (i + 1 < entries_.size()) {
+                auto moved = std::move(entries_[i]);
+                entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+                entries_.push_back(std::move(moved));
+            }
+            return value;
+        }
+    }
+    return std::nullopt;
+}
+
+void ContinuousRegionCache::Store(uint64_t pixelHash, const std::string& text,
+                                  const std::string& translated) {
+    if (text.empty() || translated.empty())
+        return;
+    std::lock_guard lock(mutex_);
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].pixelHash == pixelHash && entries_[i].text == text) {
+            entries_[i].translated = translated;
+            if (i + 1 < entries_.size()) {
+                auto moved = std::move(entries_[i]);
+                entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+                entries_.push_back(std::move(moved));
+            }
+            return;
+        }
+    }
+    constexpr size_t kMaxEntries = 256;
+    if (entries_.size() >= kMaxEntries)
+        entries_.erase(entries_.begin());
+    entries_.push_back({pixelHash, text, translated});
+}
 
 PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& monitor,
                                        const Settings& options, const std::vector<ContextItem>& history,
                                        const std::string& key, std::stop_token stop,
                                        const ProviderFactory& createProvider,
-                                       const std::function<void(TranslationPhase)>& phaseChanged) {
+                                       const std::function<void(TranslationPhase)>& phaseChanged,
+                                       const TextDetection* precomputedDetection,
+                                       ContinuousRegionCache* continuousCache) {
     const auto start = Clock::now();
     DiagnosticSpan translation("translation", {{"width", image.width},
                                                {"height", image.height},
@@ -163,9 +253,16 @@ PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& 
         // from the recognized rows. It replaces the earlier arrangement where the vision model had to
         // find the text on its own and recognition only refined the rectangles afterwards.
         auto ocrStart = Clock::now();
-        phaseChanged(TranslationPhase::Recognizing);
-        detected = DetectSource(image, routed.ocrMode, stop);
-        prepared.ocrMs = ElapsedMs(ocrStart);
+        prepared.ocrModeUsed = LocalOcrLanguage(routed.ocrMode);
+        if (precomputedDetection) {
+            detected = *precomputedDetection;
+            prepared.ocrMs = 0;
+        } else {
+            phaseChanged(TranslationPhase::Recognizing);
+            detected = DetectSource(image, routed.ocrMode, stop);
+            prepared.ocrMs = ElapsedMs(ocrStart);
+        }
+        prepared.detection = detected;
         CountLowConfidence(detected, prepared);
         for (const auto& source : detected.regions)
             detectedAreas.push_back(source.rect);
@@ -239,8 +336,68 @@ PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& 
                                  return hasAdditional ? orderPos(a) < orderPos(b) : a.sourceId < b.sourceId;
                              });
         };
+        std::vector<Segment> cachedSegments;
+        std::vector<TextRegion> uncachedRegions;
+        std::unordered_map<int, uint64_t> regionPixelHashes;
+        if (continuousCache && prepared.textOnly && !sourceRegions.empty()) {
+            continuousCache->Configure(routed);
+            for (const auto& r : sourceRegions) {
+                const uint64_t ph = HashRegionPixels(image, r.rect);
+                if (auto hit = continuousCache->Lookup(ph, r.text)) {
+                    Segment seg;
+                    seg.original = r.text;
+                    seg.translated = *hit;
+                    seg.box = r.imageBox;
+                    seg.sourcePixels = r.rect;
+                    seg.sourceLines = r.lines;
+                    seg.sourceLineHeight = r.lineHeight;
+                    seg.obb = r.obb;
+                    seg.sourceId = r.id;
+                    cachedSegments.push_back(std::move(seg));
+                } else {
+                    regionPixelHashes[r.id] = ph;
+                    uncachedRegions.push_back(r);
+                }
+            }
+            if (!cachedSegments.empty())
+                DiagnosticEvent("continuous_cache",
+                                {{"hits", cachedSegments.size()}, {"misses", uncachedRegions.size()}});
+        } else {
+            uncachedRegions = sourceRegions;
+        }
+        auto appendCachedSegments = [&](TranslationResult& targetResult) {
+            if (cachedSegments.empty())
+                return;
+            for (auto& seg : cachedSegments) {
+                if (seg.sourceId &&
+                    std::find(targetResult.resolvedSourceIds.begin(), targetResult.resolvedSourceIds.end(),
+                              seg.sourceId) == targetResult.resolvedSourceIds.end())
+                    targetResult.resolvedSourceIds.push_back(seg.sourceId);
+                targetResult.segments.push_back(std::move(seg));
+            }
+            cachedSegments.clear();
+            const bool hasAdditional =
+                std::any_of(targetResult.segments.begin(), targetResult.segments.end(),
+                            [](const Segment& s) { return s.sourceId == 0; });
+            auto orderPos = [&](const Segment& s) -> std::pair<int, int> {
+                if (s.sourceId) {
+                    const auto it = std::find_if(allRegions.begin(), allRegions.end(),
+                                                 [&](const TextRegion& r) { return r.id == s.sourceId; });
+                    if (it != allRegions.end())
+                        return {it->imageBox.y, it->imageBox.x};
+                }
+                return {s.box.y, s.box.x};
+            };
+            std::stable_sort(targetResult.segments.begin(), targetResult.segments.end(),
+                             [&](const Segment& a, const Segment& b) {
+                                 return hasAdditional ? orderPos(a) < orderPos(b) : a.sourceId < b.sourceId;
+                             });
+        };
+        const bool allHandledLocally = allSkippedTargetLanguage || (!sourceRegions.empty() && uncachedRegions.empty());
         std::string data;
-        if (allSkippedTargetLanguage) {
+        PrecomputedCovers precomputedCovers;
+        if (allHandledLocally) {
+            appendCachedSegments(prepared.result);
             appendSkippedRegions(prepared.result);
             PopulateDetectedLanguages(prepared.result, allRegions, routed.ocrMode, screenHint);
             prepared.apiMs = 0;
@@ -252,14 +409,49 @@ PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& 
                 data = EncodeForVision(image, 1, stop);
             CheckStop(stop);
 
+            std::stop_source precomputeStopSource;
+            std::stop_callback forwardPrecomputeStop(stop, [&] { precomputeStopSource.request_stop(); });
+            std::future<PrecomputedCovers> precomputeFuture;
+            if (routed.spatialOverlay && !allRegions.empty()) {
+                precomputeFuture = std::async(
+                    std::launch::async,
+                    [&image, &allRegions, &detectedAreas, routed,
+                     token = precomputeStopSource.get_token()]() {
+                        return PrecomputeLayoutCovers(allRegions, detectedAreas, image, routed, token);
+                    });
+            }
+            struct PrecomputeJoinGuard {
+                std::stop_source& stopSource;
+                std::future<PrecomputedCovers>& future;
+                ~PrecomputeJoinGuard() {
+                    if (future.valid()) {
+                        stopSource.request_stop();
+                        try {
+                            future.wait();
+                        } catch (...) {
+                        }
+                    }
+                }
+            } precomputeGuard{precomputeStopSource, precomputeFuture};
+
             phaseChanged(TranslationPhase::Requesting);
             auto provider = createProvider(connection.provider, connection.model);
             auto apiStart = Clock::now();
             DiagnosticSpan api("api");
             try {
                 prepared.result = provider->TranslateLocated(data, history, connection, selectedKey.value, stop,
-                                                             sourceRegions);
+                                                             uncachedRegions);
                 FlagUntranslatedPassages(prepared.result, routed.screenTargetLanguage);
+                if (continuousCache && prepared.textOnly) {
+                    for (const auto& seg : prepared.result.segments) {
+                        if (seg.untranslated || seg.skippedTargetLanguage || seg.translated.empty() ||
+                            seg.sourceId <= 0)
+                            continue;
+                        if (auto it = regionPixelHashes.find(seg.sourceId); it != regionPixelHashes.end())
+                            continuousCache->Store(it->second, seg.original, seg.translated);
+                    }
+                }
+                appendCachedSegments(prepared.result);
                 appendSkippedRegions(prepared.result);
                 PopulateDetectedLanguages(prepared.result, allRegions, routed.ocrMode, screenHint);
                 api.End("ok", {{"request_count", prepared.result.requestCount},
@@ -273,6 +465,14 @@ PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& 
                 throw;
             }
             prepared.apiMs = ElapsedMs(apiStart);
+            if (precomputeFuture.valid()) {
+                precomputeStopSource.request_stop();
+                try {
+                    precomputedCovers = precomputeFuture.get();
+                } catch (...) {
+                    precomputedCovers = {};
+                }
+            }
         }
         if (prepared.textOnly)
             prepared.result.protectedRegions = std::move(detectedAreas);
@@ -309,7 +509,8 @@ PreparedTranslation PrepareTranslation(Image image, RECT region, const Monitor& 
         TraceParsed(prepared.result);
         phaseChanged(TranslationPhase::Layout);
         DiagnosticSpan layout("layout");
-        prepared.blocks = BuildOverlay(prepared.result, std::move(image), region, monitor, routed);
+        prepared.blocks = BuildOverlay(prepared.result, std::move(image), region, monitor, routed, true,
+                                       precomputedCovers.entries.empty() ? nullptr : &precomputedCovers);
         size_t suppressed = 0;
         for (const auto& block : prepared.blocks)
             for (const auto& item : block.positioned)
