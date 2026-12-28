@@ -1,8 +1,18 @@
 #include "Platform.h"
 #include "common/TextMetrics.h"
+#include <atomic>
 #include <sstream>
 #include <iomanip>
 namespace sat {
+namespace {
+std::atomic<bool> gAllowScreenCapture{false};
+} // namespace
+void SetAllowScreenCapture(bool allow) {
+    gAllowScreenCapture.store(allow, std::memory_order_relaxed);
+}
+bool AllowScreenCapture() {
+    return gAllowScreenCapture.load(std::memory_order_relaxed);
+}
 char32_t NextCodePoint(std::string_view text, size_t& index) {
     if (index >= text.size())
         return 0;

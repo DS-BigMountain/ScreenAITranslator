@@ -28,7 +28,7 @@ namespace sat {
 namespace {
 constexpr UINT UiMessage = WM_APP + 1, TrayMessage = WM_APP + 2, ContinuousClickMessage = WM_APP + 3,
                ContinuousEscapeMessage = WM_APP + 4;
-constexpr UINT_PTR HideTimer = 1, ContextTimer = 2, IdleTimer = 3, PollTimer = 4;
+constexpr UINT_PTR HideTimer = 1, ContextTimer = 2, IdleTimer = 3, PollTimer = 4, TrayRetryTimer = 5;
 enum class Stage { Idle, Capture, Selecting, Preprocessing, Requesting, Layout, Displaying };
 enum TrayCommand { OpenSettings = 100, ExitApp = 105, OpenLogs = 106 };
 bool IsPointInWindow(HWND hwnd, POINT pt) {
@@ -146,6 +146,7 @@ class App {
     Monitor currentMonitor_;
     RECT anchor_{};
     bool trayAdded_{};
+    int trayRetries_{};
     UINT taskbarCreated_{};
     bool background_{};
     bool apiActive_{};
@@ -159,10 +160,12 @@ class App {
     std::string IdleSnapshot() {
         nlohmann::json value = {{"version", 1},
                                 {"context", nlohmann::json::array()},
+                                {"contextLanguage", context_.TargetLanguage()},
                                 {"expires", context_.ExpiresAt()},
                                 {"recovery", Utf8(recovery_)},
                                 {"continuous", sessionContinuous_}};
-        for (const auto& item : context_.Get(settings_.contextEnabled, settings_.contextSize))
+        for (const auto& item :
+             context_.Get(settings_.contextEnabled, settings_.contextSize, settings_.screenTargetLanguage))
             value["context"].push_back({item.original, item.translated});
         if (sessionRegion_) {
             const auto& r = *sessionRegion_;
@@ -196,7 +199,8 @@ class App {
         for (const auto& item : value.at("context"))
             items.push_back({item.at(0).get<std::string>(), item.at(1).get<std::string>()});
         if (settings_.contextEnabled)
-            context_.Restore(std::move(items), value.at("expires").get<ULONGLONG>());
+            context_.Restore(std::move(items), value.at("expires").get<ULONGLONG>(),
+                             value.value("contextLanguage", std::string{}));
         if (value.contains("textSession"))
             settingsWindow_.RestoreTextSession(value.at("textSession").dump());
     }
@@ -268,10 +272,14 @@ class App {
             KillTimer(window_, IdleTimer);
     }
     void UpdateTray() {
+        if (!window_ || shuttingDown_)
+            return;
         NOTIFYICONDATAW ni{sizeof(ni)};
         ni.hWnd = window_;
         ni.uID = 1;
         if (!settings_.tray) {
+            KillTimer(window_, TrayRetryTimer);
+            trayRetries_ = 0;
             if (trayAdded_)
                 Shell_NotifyIconW(NIM_DELETE, &ni);
             trayAdded_ = false;
@@ -283,10 +291,26 @@ class App {
                                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
                                                  LR_SHARED));
         if (!ni.hIcon)
+            ni.hIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101),
+                                                     IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                                     GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+        if (!ni.hIcon)
             ni.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        wcsncpy_s(ni.szTip, Tr(AppName, L"Screen AI Translator"), _TRUNCATE);
-        if (Shell_NotifyIconW(trayAdded_ ? NIM_MODIFY : NIM_ADD, &ni))
-            trayAdded_ = true;
+        wcsncpy_s(ni.szTip, AppDisplayName(), _TRUNCATE);
+        bool ok = trayAdded_ && Shell_NotifyIconW(NIM_MODIFY, &ni) != FALSE;
+        if (!ok) {
+            if (trayAdded_)
+                Shell_NotifyIconW(NIM_DELETE, &ni);
+            ok = Shell_NotifyIconW(NIM_ADD, &ni) != FALSE;
+        }
+        trayAdded_ = ok;
+        if (ok) {
+            KillTimer(window_, TrayRetryTimer);
+            trayRetries_ = 0;
+        } else if (trayRetries_ < 30) {
+            ++trayRetries_;
+            SetTimer(window_, TrayRetryTimer, 2000, nullptr);
+        }
     }
     void ContextChanged() {
         KillTimer(window_, ContextTimer);
@@ -307,23 +331,37 @@ class App {
                               wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN;
             const bool up = wParam == WM_LBUTTONUP || wParam == WM_RBUTTONUP ||
                             wParam == WM_MBUTTONUP || wParam == WM_XBUTTONUP;
+            const bool wheel = AllowScreenCapture() && (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL);
             if (down || up)
                 activeHookApp_->HandleHookMouse(down, info->pt);
+            else if (wheel)
+                activeHookApp_->HandleHookMouse(true, info->pt);
         }
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
     static LRESULT CALLBACK KeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
         if (nCode == HC_ACTION && activeHookApp_ && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
             const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-            if (info->vkCode == VK_ESCAPE &&
-                (GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0 &&
-                (GetAsyncKeyState(VK_MENU) & 0x8000) == 0 &&
-                (GetAsyncKeyState(VK_LWIN) & 0x8000) == 0 &&
-                (GetAsyncKeyState(VK_RWIN) & 0x8000) == 0 &&
-                activeHookApp_->HandleHookEscape())
+            const bool noMod = (GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0 &&
+                               (GetAsyncKeyState(VK_MENU) & 0x8000) == 0 &&
+                               (GetAsyncKeyState(VK_LWIN) & 0x8000) == 0 &&
+                               (GetAsyncKeyState(VK_RWIN) & 0x8000) == 0;
+            if (info->vkCode == VK_ESCAPE && noMod && activeHookApp_->HandleHookEscape())
                 return 1;
+            if (AllowScreenCapture() && noMod &&
+                (info->vkCode == VK_LEFT || info->vkCode == VK_RIGHT || info->vkCode == VK_UP ||
+                 info->vkCode == VK_DOWN || info->vkCode == VK_PRIOR || info->vkCode == VK_NEXT ||
+                 info->vkCode == VK_SPACE || info->vkCode == VK_HOME || info->vkCode == VK_END ||
+                 info->vkCode == 'A' || info->vkCode == 'D' || info->vkCode == 'W' || info->vkCode == 'S' ||
+                 info->vkCode == 'J' || info->vkCode == 'K'))
+                activeHookApp_->HandleHookNavigationKey();
         }
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
+    void HandleHookNavigationKey() {
+        if (continuous_ == ContinuousState::Inactive || continuous_ == ContinuousState::Selecting)
+            return;
+        PostMessageW(window_, ContinuousClickMessage, 1, 0);
     }
     void HandleHookMouse(bool down, POINT pt) {
         if (continuous_ == ContinuousState::Inactive || continuous_ == ContinuousState::Selecting)
@@ -501,7 +539,7 @@ class App {
     void RunTranslationTask(unsigned long long id, const Monitor& monitor, RECT region,
                             std::shared_ptr<Image> existing = nullptr) {
         auto options = settings_;
-        auto history = context_.Get(options.contextEnabled, options.contextSize);
+        auto history = context_.Get(options.contextEnabled, options.contextSize, options.screenTargetLanguage);
         auto secret = std::make_shared<Secret>(key_);
         const bool recordBaseline = continuous_ != ContinuousState::Inactive && !baselineFrame_;
         const bool useContinuousCache = continuous_ != ContinuousState::Inactive;
@@ -624,9 +662,11 @@ class App {
         if (continuous_ == ContinuousState::Inactive || continuous_ == ContinuousState::Selecting ||
             monitorInFlight_ || !Valid(anchor_))
             return;
-        if (continuous_ == ContinuousState::Translating && !baselineFrame_)
+        if (continuous_ == ContinuousState::Translating &&
+            (!baselineFrame_ || AllowScreenCapture() || !progress_.CaptureExcluded()))
             return;
-        if (continuous_ == ContinuousState::Displaying && (!baselineFrame_ || !overlay_.CaptureExcluded()))
+        if (continuous_ == ContinuousState::Displaying &&
+            (!baselineFrame_ || AllowScreenCapture() || !overlay_.CaptureExcluded()))
             return;
         monitorInFlight_ = true;
         const auto epoch = continuousEpoch_;
@@ -844,9 +884,12 @@ class App {
             overlay_.SetWarning(Wide(e.what()));
             return;
         }
+        const bool targetChanged = newTargetLanguage != settings_.screenTargetLanguage;
         const int effectiveNewOcrMode = IsLocalOcrLanguage(newOcrMode) ? newOcrMode : OcrLocalAuto;
         std::optional<TextDetection> reusedDetection =
             (effectiveNewOcrMode == lastOcrMode_ && lastDetection_.has_value()) ? lastDetection_ : std::nullopt;
+        if (targetChanged)
+            ContextChanged();
         settings_ = std::move(updated);
         settingsWindow_.SyncScreenLanguages(settings_.ocrMode, settings_.screenTargetLanguage);
         const auto region = anchor_;
@@ -856,7 +899,7 @@ class App {
         currentMonitor_ = monitor;
         const auto id = generation_;
         const auto options = settings_;
-        const auto history = context_.Get(options.contextEnabled, options.contextSize);
+        const auto history = context_.Get(options.contextEnabled, options.contextSize, options.screenTargetLanguage);
         auto secret = std::make_shared<Secret>(key_);
         const bool passthrough = continuous_ != ContinuousState::Inactive;
         progress_.Progress(
@@ -882,6 +925,21 @@ class App {
         worker_.Submit([this, id, monitor, sourceImage, region, options, history, secret,
                         reusedDetection = std::move(reusedDetection)](std::stop_token stop) mutable {
             DiagnosticContext context(id);
+            TraceSession trace("screen_translation",
+                               {{"provider", options.provider},
+                                {"model", options.model},
+                                {"route", EffectiveTranslationMode(options) == TranslationOcrText ? "text"
+                                                                                                   : "vision"},
+                                {"quality", options.quality},
+                                {"ocr_mode", options.ocrMode},
+                                {"target_language", options.screenTargetLanguage},
+                                {"timeout_s", options.timeoutSeconds},
+                                {"translate_all", options.translateAll},
+                                {"context_enabled", options.contextEnabled},
+                                {"context_items", history.size()},
+                                {"proxy_mode", options.proxyMode},
+                                {"prompt", options.prompt},
+                                {"retranslate", true}});
             try {
                 ComScope com;
                 Image copy = *sourceImage;
@@ -980,7 +1038,7 @@ class App {
             }
         }
         if (options.contextEnabled) {
-            context_.Add(result, options.contextSize);
+            context_.Add(result, options.contextSize, options.screenTargetLanguage);
             SetTimer(window_, ContextTimer, 30 * 60 * 1000, nullptr);
         }
         settingsWindow_.Status(
@@ -1272,6 +1330,7 @@ class App {
             ExitContinuous();
         usedResources_ = true;
         KillTimer(window_, IdleTimer);
+        UpdateTray();
         SettingsCallbacks cb;
         cb.apply = [this](const Settings& s, const std::string& k) { return Apply(s, k); };
         cb.hotkeyEditing = [this](bool editing) {
@@ -1293,14 +1352,18 @@ class App {
             ApiOperation(fetch, s, secret);
         };
         cb.targetLanguage = [this](const std::string& language) {
+            const bool changed = settings_.screenTargetLanguage != language;
             auto updated = settings_;
             updated.textTargetLanguage = language;
             updated.screenTargetLanguage = language;
             store_.SaveSettings(updated);
             settings_.textTargetLanguage = language;
             settings_.screenTargetLanguage = language;
+            if (changed)
+                ContextChanged();
         };
         cb.workbenchLanguages = [this](const std::string& source, const std::string& target) {
+            const bool changed = settings_.screenTargetLanguage != target;
             auto updated = settings_;
             updated.sourceLanguage = source.empty() ? "auto" : source;
             updated.screenTargetLanguage = target;
@@ -1308,6 +1371,8 @@ class App {
             ValidateSettings(updated);
             store_.SaveSettings(updated);
             settings_ = std::move(updated);
+            if (changed)
+                ContextChanged();
         };
         cb.traceChanged = [this](bool enabled) {
             auto updated = settings_;
@@ -1443,9 +1508,13 @@ class App {
             else if (l == WM_RBUTTONUP || l == WM_CONTEXTMENU)
                 TrayMenu();
             return 0;
-        case WM_COPYDATA:
+        case WM_COPYDATA: {
+            const auto* cd = reinterpret_cast<const COPYDATASTRUCT*>(l);
+            if (cd && cd->dwData == 1)
+                SetAllowScreenCapture(true);
             ShowSettings();
             return TRUE;
+        }
         case WM_TIMER:
             if (w == HideTimer) {
                 if (!overlay_.Dragging())
@@ -1456,7 +1525,15 @@ class App {
                 TryIdle();
             else if (w == PollTimer)
                 OnPollTimer();
+            else if (w == TrayRetryTimer) {
+                KillTimer(window_, TrayRetryTimer);
+                UpdateTray();
+            }
             return 0;
+        case WM_POWERBROADCAST:
+            if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND)
+                UpdateTray();
+            return TRUE;
         case WM_DISPLAYCHANGE:
             ExitContinuous();
             currentMonitor_ = {};
@@ -1464,6 +1541,7 @@ class App {
                 sessionRegion_.reset();
                 SaveState();
             }
+            UpdateTray();
             return 0;
         case WM_QUERYENDSESSION:
             return TRUE;
@@ -1518,8 +1596,8 @@ public:
         try {
             settings_ = store_.LoadSettings();
         } catch (const AppError&) {
-            recovery_ = Tr(L"配置读取失败；请检查 %LOCALAPPDATA%\\ScreenAITranslator\\config.json，原文件已保留。",
-                           L"Failed to read config; check %LOCALAPPDATA%\\ScreenAITranslator\\config.json. Original file kept.");
+            recovery_ = Tr(L"配置读取失败；请检查 %LOCALAPPDATA%\\DefineTranslate\\config.json，原文件已保留。",
+                           L"Failed to read config; check %LOCALAPPDATA%\\DefineTranslate\\config.json. Original file kept.");
         }
         SetUiLanguage(settings_.uiLanguage);
         // Payload tracing shares the log root; every screen translation adds one directory there.
@@ -1546,6 +1624,8 @@ public:
                                   WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, this);
         if (!window_)
             return 1;
+        if (taskbarCreated_)
+            ChangeWindowMessageFilterEx(window_, taskbarCreated_, MSGFLT_ALLOW, nullptr);
         hotkeys_ = std::make_unique<Hotkeys>(window_);
         auto error = hotkeys_->Apply(settings_);
         if (!error.empty()) {
@@ -1564,9 +1644,20 @@ public:
         }
         if (migrateStartup_ && registeredStartup) {
             const auto executable = Executable();
-            const auto legacy = std::filesystem::path(executable).parent_path() / L"ScreenAITranslator.exe";
-            const auto previousCommand = L"\"" + legacy.wstring() + L"\" --background";
-            if (CompareStringOrdinal(startupCommand, -1, previousCommand.c_str(), -1, TRUE) == CSTR_EQUAL) {
+            const auto exeDir = std::filesystem::path(executable).parent_path();
+            const std::filesystem::path legacyPaths[] = {
+                exeDir / L"ScreenAITranslator.exe",
+                exeDir / L"你给我翻译翻译什么叫翻译.exe",
+            };
+            bool matchesLegacy = false;
+            for (const auto& legacy : legacyPaths) {
+                const auto previousCommand = L"\"" + legacy.wstring() + L"\" --background";
+                if (CompareStringOrdinal(startupCommand, -1, previousCommand.c_str(), -1, TRUE) == CSTR_EQUAL) {
+                    matchesLegacy = true;
+                    break;
+                }
+            }
+            if (matchesLegacy) {
                 try {
                     SetStartup(true, executable);
                 } catch (const AppError& e) {
@@ -1608,6 +1699,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_WIN95_CLASSES | ICC_HOTKEY_CLASS};
     InitCommonControlsEx(&controls);
     const bool background = wcsstr(command, L"--background") != nullptr;
+    const bool allowCapture = wcsstr(command, L"--allow-capture") != nullptr;
+    sat::SetAllowScreenCapture(allowCapture);
     HANDLE mutex{};
     int exitCode = 0;
     try {
@@ -1618,9 +1711,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
             if (!mutex)
                 return 1;
             if (GetLastError() == ERROR_ALREADY_EXISTS) {
-                if (!background) {
+                if (!background || allowCapture) {
                     if (auto existing = FindWindowW(L"SAT.Controller", L"ScreenAITranslator.Controller")) {
                         COPYDATASTRUCT cd{};
+                        cd.dwData = allowCapture ? 1 : 0;
                         DWORD_PTR result{};
                         SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cd),
                                             SMTO_ABORTIFHUNG, 1000, &result);
@@ -1634,7 +1728,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
         sat::App app(
             background, {}, sat::CreateProvider,
             [mutex](const std::string& payload) {
-                return sat::StartIdleReplacement(sat::Executable(), mutex, payload);
+                return sat::StartIdleReplacement(sat::Executable(), mutex, payload,
+                                                 sat::AllowScreenCapture() ? L"--allow-capture" : L"");
             },
             std::move(resume.payload));
         exitCode = app.Run();

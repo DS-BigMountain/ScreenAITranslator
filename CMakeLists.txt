@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
-project(ScreenAITranslator VERSION 3.4.6 LANGUAGES CXX RC)
-set(SAT_APP_NAME "你给我翻译翻译什么叫翻译")
+project(ScreenAITranslator VERSION 3.5.0 LANGUAGES CXX RC)
+set(SAT_APP_NAME "Define Translate")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

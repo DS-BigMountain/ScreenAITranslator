@@ -644,7 +644,7 @@ void Overlay::ShowToolbar() {
                                wc.hInstance, this);
     if (!toolbar_)
         throw AppError("overlay", TrU8("无法创建翻译工具条", "Failed to create translation toolbar"));
-    if (passthrough_)
+    if (passthrough_ && !AllowScreenCapture())
         SetWindowDisplayAffinity(toolbar_, ExcludeFromCapture);
 
     tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,

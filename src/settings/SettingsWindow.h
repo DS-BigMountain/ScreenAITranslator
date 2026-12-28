@@ -33,6 +33,7 @@ class SettingsWindow {
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
     void Build(const std::string& key);
     void UpdateIcons();
+    void UpdateTaskbarDisplayName();
     void UpdateCaptionTheme();
     void Layout();
     void Save();

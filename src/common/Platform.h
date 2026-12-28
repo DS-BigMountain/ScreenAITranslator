@@ -3,6 +3,8 @@
 #include <wrl/client.h>
 namespace sat {
 using Microsoft::WRL::ComPtr;
+void SetAllowScreenCapture(bool allow);
+bool AllowScreenCapture();
 class ComScope {
     HRESULT hr_;
 

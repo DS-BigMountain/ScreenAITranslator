@@ -1,7 +1,8 @@
-#define AppName "你给我翻译翻译什么叫翻译"
+#define AppName "Define Translate"
+#define AppNameZh "你给我翻译翻译什么叫翻译"
 #define AppExeName AppName + ".exe"
 #ifndef AppVersion
-  #define AppVersion "3.4.6"
+  #define AppVersion "3.5.0"
 #endif
 #ifndef AppStage
   #define AppStage "..\build\package-stage\Release"
@@ -18,9 +19,9 @@
 
 [Setup]
 AppId={{2B5E7B5E-E962-42F0-A42D-6A5843E925FA}
-AppName={#AppName}
+AppName={cm:AppDisplayName}
 AppVersion={#AppVersion}
-AppVerName={#AppName} V{#AppVersion}
+AppVerName={cm:AppDisplayName} V{#AppVersion}
 UninstallDisplayName={#AppName}
 AppPublisher={#AppName}
 DefaultDirName={localappdata}\Programs\{#AppName}
@@ -56,11 +57,13 @@ chinesesimplified.ButtonOK=OK
 chinesesimplified.ButtonCancel=Cancel
 
 [CustomMessages]
+chinesesimplified.AppDisplayName={#AppNameZh}
 chinesesimplified.TaskGroup=启动选项：
 chinesesimplified.TaskStartup=登录 Windows 后在后台启动
 chinesesimplified.TaskDesktop=创建桌面快捷方式
-chinesesimplified.LaunchApp=打开{#AppName}
-chinesesimplified.UninstallApp=卸载{#AppName}
+chinesesimplified.LaunchApp=打开{#AppNameZh}
+chinesesimplified.UninstallApp=卸载 {#AppName}
+english.AppDisplayName={#AppName}
 english.TaskGroup=Startup options:
 english.TaskStartup=Start in background when signing in to Windows
 english.TaskDesktop=Create a desktop shortcut
@@ -76,10 +79,15 @@ Source: "{#AppStage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 
 [InstallDelete]
 Type: files; Name: "{app}\ScreenAITranslator.exe"
+Type: files; Name: "{app}\{#AppNameZh}.exe"
 Type: files; Name: "{autoprograms}\Screen AI Translator\Screen AI Translator.lnk"
 Type: files; Name: "{autoprograms}\Screen AI Translator\卸载屏幕翻译.lnk"
 Type: dirifempty; Name: "{autoprograms}\Screen AI Translator"
 Type: files; Name: "{autodesktop}\Screen AI Translator.lnk"
+Type: files; Name: "{autoprograms}\{#AppNameZh}\{#AppNameZh}.lnk"
+Type: files; Name: "{autoprograms}\{#AppNameZh}\卸载{#AppNameZh}.lnk"
+Type: dirifempty; Name: "{autoprograms}\{#AppNameZh}"
+Type: files; Name: "{autodesktop}\{#AppNameZh}.lnk"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppIconName}"; AppUserModelID: "ScreenAITranslator.Desktop"
@@ -160,18 +168,20 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ConfigPath: String;
+  LegacyConfigPath: String;
   UiLang: String;
 begin
   if CurStep = ssPostInstall then
   begin
-    ConfigPath := ExpandConstant('{localappdata}\ScreenAITranslator\config.json');
-    if not FileExists(ConfigPath) then
+    ConfigPath := ExpandConstant('{localappdata}\DefineTranslate\config.json');
+    LegacyConfigPath := ExpandConstant('{localappdata}\ScreenAITranslator\config.json');
+    if (not FileExists(ConfigPath)) and (not FileExists(LegacyConfigPath)) then
     begin
       if ActiveLanguage = 'english' then
         UiLang := 'en'
       else
         UiLang := 'zh-CN';
-      RegWriteStringValue(HKCU, 'Software\ScreenAITranslator', 'FirstInstallLanguage', UiLang);
+      RegWriteStringValue(HKCU, 'Software\DefineTranslate', 'FirstInstallLanguage', UiLang);
     end;
   end;
 end;

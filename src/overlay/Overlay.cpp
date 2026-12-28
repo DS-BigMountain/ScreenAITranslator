@@ -695,7 +695,7 @@ void Overlay::Show(const std::vector<OverlayBlock>& blocks, const Settings& sett
             if (!ptr->hwnd)
                 throw AppError("overlay", TrU8("无法创建翻译层", "Failed to create translation overlay"));
             if (passthrough)
-                captureExcluded_ = SetWindowDisplayAffinity(ptr->hwnd, 0x00000011) != FALSE;
+                captureExcluded_ = !AllowScreenCapture() && SetWindowDisplayAffinity(ptr->hwnd, 0x00000011) != FALSE;
             RebuildSelection(*ptr);
             Render(*ptr);
             ShowWindow(ptr->hwnd, SW_SHOWNOACTIVATE);
@@ -757,7 +757,7 @@ void Overlay::Notice(const std::wstring& text, RECT anchor, const Monitor& m,
     auto blocks = BuildOverlay(r, image, roi, m, s, false);
     // Show calls Close(), so the notice state must be armed afterward and the header repainted.
     Show(blocks, s, m.dpi, std::move(dismissed));
-    if (excludeFromCapture && !windows_.empty() && windows_.front()->hwnd)
+    if (excludeFromCapture && !AllowScreenCapture() && !windows_.empty() && windows_.front()->hwnd)
         SetWindowDisplayAffinity(windows_.front()->hwnd, 0x00000011);
     noticeActive_ = true;
     noticeText_ = text;
@@ -844,7 +844,7 @@ void Overlay::Progress(RECT region, const Monitor& monitor, Image frozen,
             throw AppError("overlay",
                            TrU8("无法创建处理中的选区边框", "Failed to create progress frame"));
         if (continuous)
-            captureExcluded_ = SetWindowDisplayAffinity(ptr->hwnd, 0x00000011) != FALSE;
+            captureExcluded_ = !AllowScreenCapture() && SetWindowDisplayAffinity(ptr->hwnd, 0x00000011) != FALSE;
         Render(*ptr);
         ShowWindow(ptr->hwnd, SW_SHOWNOACTIVATE);
         ShowToolbar();

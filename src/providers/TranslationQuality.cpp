@@ -412,6 +412,155 @@ void FlagUntranslatedPassages(TranslationResult& result, std::string_view target
     DiagnosticEvent("translation_quality", {{"untranslated_segments", result.untranslatedSegments}});
 }
 namespace {
+enum class TargetScript {
+    Other,
+    Han,
+    Japanese,
+    Hangul,
+    Cyrillic,
+    Arabic,
+    Hebrew,
+    Greek,
+    Thai,
+    Devanagari,
+    Latin
+};
+TargetScript ClassifyTargetScript(std::string_view target) {
+    if (target.empty() || target == "zh-Hans" || target == "zh-Hant" || target == "yue" || target == "wyw")
+        return TargetScript::Han;
+    if (target == "ja")
+        return TargetScript::Japanese;
+    if (target == "ko")
+        return TargetScript::Hangul;
+    if (target == "ru" || target == "uk" || target == "bg" || target == "be" || target == "mk")
+        return TargetScript::Cyrillic;
+    if (target == "ar" || target == "fa" || target == "ur")
+        return TargetScript::Arabic;
+    if (target == "he" || target == "yi")
+        return TargetScript::Hebrew;
+    if (target == "el")
+        return TargetScript::Greek;
+    if (target == "th")
+        return TargetScript::Thai;
+    if (target == "hi" || target == "mr" || target == "ne")
+        return TargetScript::Devanagari;
+    constexpr std::string_view kLatin[]{
+        "en", "fr", "de", "es", "pt", "it", "nl", "pl", "tr", "vi", "id", "ms", "sv", "no", "da", "fi",
+        "cs", "sk", "ro", "hu", "hr", "sl", "et", "lv", "lt", "ca", "gl", "eu", "ga", "cy", "is", "sq",
+        "bs", "af", "sw", "tl", "ceb", "la", "eo", "lb", "mt", "haw", "yo", "ha", "uz", "az"};
+    if (std::find(std::begin(kLatin), std::end(kLatin), target) != std::end(kLatin))
+        return TargetScript::Latin;
+    return TargetScript::Other;
+}
+size_t TargetScriptLetterCount(const ScriptCounts& sc, TargetScript family) {
+    switch (family) {
+    case TargetScript::Han:
+        return sc.han;
+    case TargetScript::Japanese:
+        return sc.kana + sc.han;
+    case TargetScript::Hangul:
+        return sc.hangul;
+    case TargetScript::Cyrillic:
+        return sc.cyrillic;
+    case TargetScript::Arabic:
+        return sc.arabic;
+    case TargetScript::Hebrew:
+        return sc.hebrew;
+    case TargetScript::Greek:
+        return sc.greek;
+    case TargetScript::Thai:
+        return sc.thai;
+    case TargetScript::Devanagari:
+        return sc.devanagari;
+    case TargetScript::Latin:
+        return sc.latinAscii + sc.latinExt;
+    case TargetScript::Other:
+        return sc.otherLetters;
+    }
+    return 0;
+}
+} // namespace
+
+bool HasWrongTargetLanguageOutput(const TranslationResult& result, std::string_view targetLanguage) {
+    const TargetScript family = ClassifyTargetScript(targetLanguage);
+    ScriptCounts total{};
+    size_t nonCodeLetters = 0;
+    size_t nonCodeTargetLetters = 0;
+    for (const auto& segment : result.segments) {
+        if (segment.skippedTargetLanguage || segment.untranslated || segment.translated.empty())
+            continue;
+        const auto sc = CountScripts(Wide(segment.translated));
+        const size_t letters = sc.totalLetters();
+        if (letters == 0)
+            continue;
+        total.han += sc.han;
+        total.kana += sc.kana;
+        total.hangul += sc.hangul;
+        total.latinAscii += sc.latinAscii;
+        total.latinExt += sc.latinExt;
+        total.cyrillic += sc.cyrillic;
+        total.greek += sc.greek;
+        total.arabic += sc.arabic;
+        total.hebrew += sc.hebrew;
+        total.thai += sc.thai;
+        total.devanagari += sc.devanagari;
+        total.otherLetters += sc.otherLetters;
+        total.hasNonShiftJisHan = total.hasNonShiftJisHan || sc.hasNonShiftJisHan;
+
+        const size_t segTarget = TargetScriptLetterCount(sc, family);
+        if (!IsStandaloneUrl(segment.translated) && !IsStandaloneHandle(segment.translated)) {
+            nonCodeLetters += letters;
+            nonCodeTargetLetters += segTarget;
+        }
+        // Per-segment check catches mixed-language batches (e.g. half Chinese, half Russian/Korean).
+        if (letters >= 6) {
+            if (family != TargetScript::Han && family != TargetScript::Japanese) {
+                if ((sc.han + sc.kana >= 4 && segTarget == 0) ||
+                    (sc.han >= 4 && sc.han * 3 >= letters))
+                    return true;
+            } else if (family == TargetScript::Japanese) {
+                if (sc.han >= 8 && sc.kana == 0 && sc.hasNonShiftJisHan)
+                    return true;
+            } else if (family == TargetScript::Han) {
+                if (sc.han == 0 &&
+                    (sc.kana >= 4 || sc.hangul >= 4 || sc.cyrillic >= 8 || sc.arabic >= 6 || sc.thai >= 6))
+                    return true;
+            }
+        }
+    }
+    const size_t totalLetters = total.totalLetters();
+    if (totalLetters < 10 || nonCodeLetters < 10)
+        return false;
+    switch (family) {
+    case TargetScript::Cyrillic:
+    case TargetScript::Hangul:
+    case TargetScript::Arabic:
+    case TargetScript::Hebrew:
+    case TargetScript::Greek:
+    case TargetScript::Thai:
+    case TargetScript::Devanagari:
+        return nonCodeTargetLetters * 5 < nonCodeLetters;
+    case TargetScript::Latin:
+        return (total.han + total.kana + total.hangul + total.cyrillic + total.arabic + total.thai +
+                total.devanagari) *
+                   2 >=
+               totalLetters;
+    case TargetScript::Japanese:
+        return total.kana == 0 &&
+               (total.hasNonShiftJisHan ||
+                (total.cyrillic + total.hangul + total.arabic + total.thai + total.devanagari) * 2 >=
+                    totalLetters);
+    case TargetScript::Han:
+        return total.han * 5 < totalLetters &&
+               (total.kana + total.hangul + total.cyrillic + total.arabic + total.thai + total.devanagari) *
+                       2 >=
+                   totalLetters;
+    case TargetScript::Other:
+        return (total.han + total.kana) >= 6 && (total.han + total.kana) * 2 >= totalLetters;
+    }
+    return false;
+}
+namespace {
 bool IsSpecificLatinDisplayName(std::string_view display) {
     return display != "简体中文" && display != "繁体中文" && display != "日语" && display != "韩语" &&
            display != "俄语" && display != "乌克兰语" && display != "保加利亚语" &&

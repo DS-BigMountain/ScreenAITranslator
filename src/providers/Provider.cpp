@@ -1,5 +1,6 @@
 #include "providers/Provider.h"
 #include "providers/ContentTranslation.h"
+#include "providers/TranslationQuality.h"
 #include "RequestParameters.h"
 #include "VisionResponse.h"
 #include "capture/Capture.h"
@@ -157,7 +158,7 @@ public:
         if (!session_ || proxyMode_ != options.proxyMode || proxyAddress_ != options.proxyAddress) {
             connections_.clear();
             session_ = std::make_shared<InternetHandle>(
-                WinHttpOpen(L"ScreenAITranslator/1.0",
+                WinHttpOpen(L"DefineTranslate/1.0",
                             options.proxyMode == 1   ? WINHTTP_ACCESS_TYPE_NO_PROXY
                             : options.proxyMode == 2 ? WINHTTP_ACCESS_TYPE_NAMED_PROXY
                                                      : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -842,13 +843,14 @@ class CompatibleProvider final : public ITranslationProvider {
         int requestCount = 0;
         bool retryNonEmpty = false;
         bool retryFormat = false;
+        bool retryLanguage = false;
         CoverageRepair coverage;
         for (;;) {
             CheckStop(stop);
             if (Clock::now() >= deadline)
                 throw AppError("Requesting", TrU8("请求超时", "Request timed out"));
             auto request = BuildRequest(image, context, options, strict, regions, coverage.missing,
-                                        retryNonEmpty, retryFormat);
+                                        retryNonEmpty, retryFormat, retryLanguage);
             ConfigureCompatibleRequest(request, options, deepseek_);
             ++requestCount;
             // Record the exact request object once configured, before serialization adds nothing.
@@ -895,6 +897,23 @@ class CompatibleProvider final : public ITranslationProvider {
                                                                          : VisionCoordinates{},
                                             allowAllEmpty);
                 result = coverage.Accept(std::move(result), regions, options.translateAll);
+                if (!retryLanguage && !regions.empty() &&
+                    HasWrongTargetLanguageOutput(result, options.screenTargetLanguage)) {
+                    retryLanguage = true;
+                    coverage = CoverageRepair{};
+                    parse.End("ok", {{"segments", result.segments.size()},
+                                     {"request_count", requestCount},
+                                     {"wrong_target_language", true}});
+                    DiagnosticEvent(
+                        "retry",
+                        {{"reason", "wrong_target_language"},
+                         {"target_language", options.screenTargetLanguage},
+                         {"attempt", requestCount},
+                         {"remaining_ms",
+                          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
+                              .count()}});
+                    continue;
+                }
                 result.requestCount = requestCount;
                 parse.End("ok", {{"segments", result.segments.size()}, {"request_count", requestCount}});
                 if (recordParsed)
@@ -1238,7 +1257,8 @@ std::string SanitizeProseAsciiQuotes(const std::string& text) {
 
 nlohmann::json BuildRequest(const std::string& image, const std::vector<ContextItem>& context,
                             const Settings& options, bool strict, const std::vector<TextRegion>& regions,
-                            const std::vector<int>& repairIds, bool retryNonEmpty, bool retryFormat) {
+                            const std::vector<int>& repairIds, bool retryNonEmpty, bool retryFormat,
+                            bool retryLanguage) {
     const bool textOnly = options.translationMode == TranslationOcrText;
     const auto coordinates =
         !textOnly && regions.empty() ? UploadedImageCoordinates(image) : VisionCoordinates{};
@@ -1291,7 +1311,7 @@ nlohmann::json BuildRequest(const std::string& image, const std::vector<ContextI
         "width/height>=1, x+width<=1000, y+height<=1000). Keep distinct UI labels/columns/paragraphs "
         "separate in reading order with tight bboxes. Omit unreadable text; empty means segments:[]. ";
     Json contextData = Json::array();
-    if (options.contextEnabled) {
+    if (options.contextEnabled && !retryLanguage) {
         const size_t count = static_cast<size_t>(std::clamp(options.contextSize, 5, 10));
         const size_t begin = context.size() > count ? context.size() - count : 0;
         for (size_t i = begin; i < context.size(); ++i) {
@@ -1303,8 +1323,11 @@ nlohmann::json BuildRequest(const std::string& image, const std::vector<ContextI
                                                                  : context[i].translated}});
         }
     }
-    Json userData = Json::object();
-    if (!options.prompt.empty())
+    Json userData = {{"target_language", targetDesc}};
+    constexpr std::string_view kLegacyChineseDefaultPrompt =
+        "请准确翻译画面中的所有可见文字为简体中文。优先忠实原意，不进行文学化润色，不添加原文不存在的信息。角"
+        "色名、专有名词应尽量保持一致。默认翻译所有字幕、对话、按钮和 UI 文本。";
+    if (!options.prompt.empty() && (chineseTarget || options.prompt != kLegacyChineseDefaultPrompt))
         userData["translation_preferences"] = options.prompt;
     if (!contextData.empty())
         userData["previous_context"] = std::move(contextData);
@@ -1396,6 +1419,18 @@ nlohmann::json BuildRequest(const std::string& image, const std::vector<ContextI
             "quotes. Output ONLY one valid JSON object matching the exact schema; inside translated_text, "
             "NEVER output unescaped ASCII \", use typographic quotes \xE2\x80\x9C...\xE2\x80\x9D or escaped "
             "\\\" instead. ";
+    }
+    if (retryLanguage) {
+        protocol +=
+            chineseTarget
+                ? "Retry correction: the previous response used the wrong output language. Translate EVERY "
+                  "segment strictly into natural Simplified Chinese (zh-CN); NEVER leave source-language text "
+                  "untranslated. "
+                : "Retry correction: the previous response used the wrong output language. Translate EVERY "
+                  "segment strictly into natural " +
+                      targetName + " using " + targetShort +
+                      " script ONLY; NEVER output Simplified Chinese or leave source-language text "
+                      "untranslated. ";
     }
     const bool chineseTypographicQuotes =
         chineseTarget || std::string_view(targetLang.id) == "zh-Hant" ||
@@ -1617,6 +1652,7 @@ std::vector<std::string> FetchModels(const Settings& options, const std::string&
 TranslationResult TestTextApi(const Settings& options, const std::string& apiKey, std::stop_token stop) {
     Settings diagnostic = options;
     diagnostic.translationMode = TranslationOcrText;
+    diagnostic.screenTargetLanguage = "zh-Hans";
     diagnostic.contextEnabled = false;
     diagnostic.translateAll = true;
     diagnostic.prompt = "忠实翻译为简体中文，保留数字。";
@@ -1638,6 +1674,7 @@ TranslationResult TestVisionApi(const Settings& options, const std::string& apiK
     ComScope com;
     Settings diagnostic = options;
     diagnostic.translationMode = TranslationAiVision;
+    diagnostic.screenTargetLanguage = "zh-Hans";
     diagnostic.contextEnabled = false;
     diagnostic.prompt = "请识别并忠实翻译图片中的所有文字为简体中文。准确保留数字，不遗漏文字。";
     auto image = VisionTestImage();
@@ -1660,11 +1697,16 @@ TranslationResult TestVisionApi(const Settings& options, const std::string& apiK
 }
 void TranslationContext::Clear() {
     items_.clear();
+    targetLanguage_.clear();
     expires_ = 0;
 }
-void TranslationContext::Add(const TranslationResult& result, int limit) {
+void TranslationContext::Add(const TranslationResult& result, int limit, const std::string& targetLanguage) {
     if (expires_ && GetTickCount64() >= expires_)
         Clear();
+    if (!targetLanguage.empty() && !targetLanguage_.empty() && targetLanguage_ != targetLanguage)
+        Clear();
+    if (!targetLanguage.empty())
+        targetLanguage_ = targetLanguage;
     const size_t count = static_cast<size_t>(std::clamp(limit, 5, 10));
     for (const auto& segment : result.segments) {
         if (!segment.untranslated && !segment.skippedTargetLanguage && !segment.original.empty() &&
@@ -1675,17 +1717,20 @@ void TranslationContext::Add(const TranslationResult& result, int limit) {
         items_.erase(items_.begin(), items_.end() - count);
     expires_ = GetTickCount64() + 30 * 60 * 1000;
 }
-std::vector<ContextItem> TranslationContext::Get(bool enabled, int limit) {
+std::vector<ContextItem> TranslationContext::Get(bool enabled, int limit, const std::string& targetLanguage) {
     if (expires_ && GetTickCount64() >= expires_)
         Clear();
     if (!enabled)
+        return {};
+    if (!targetLanguage.empty() && !targetLanguage_.empty() && targetLanguage_ != targetLanguage)
         return {};
     const size_t count = static_cast<size_t>(std::clamp(limit, 5, 10));
     if (items_.size() > count)
         items_.erase(items_.begin(), items_.end() - count);
     return items_;
 }
-void TranslationContext::Restore(std::vector<ContextItem> items, ULONGLONG expires) {
+void TranslationContext::Restore(std::vector<ContextItem> items, ULONGLONG expires,
+                                 std::string targetLanguage) {
     Clear();
     auto now = GetTickCount64();
     if (expires <= now || expires - now > 30 * 60 * 1000 || items.size() > 10)
@@ -1694,6 +1739,7 @@ void TranslationContext::Restore(std::vector<ContextItem> items, ULONGLONG expir
         if (item.original.size() > MaxText || item.translated.size() > MaxText)
             return;
     items_ = std::move(items);
+    targetLanguage_ = std::move(targetLanguage);
     expires_ = expires;
 }
 } // namespace sat

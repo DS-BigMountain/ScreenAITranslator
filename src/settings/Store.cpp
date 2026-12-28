@@ -110,13 +110,69 @@ void ValidateState(const PersistentState& state) {
 }
 } // namespace
 
+void MigrateLegacyDataDirectory(const std::filesystem::path& legacyRoot,
+                                const std::filesystem::path& targetRoot) {
+    std::error_code ec;
+    if (legacyRoot.empty() || targetRoot.empty() || legacyRoot == targetRoot)
+        return;
+    if (!std::filesystem::is_directory(legacyRoot, ec) || ec)
+        return;
+    if (std::filesystem::exists(targetRoot / L"config.json", ec) && !ec)
+        return;
+
+    ec.clear();
+    if (!std::filesystem::exists(targetRoot, ec) && !ec) {
+        std::filesystem::rename(legacyRoot, targetRoot, ec);
+        if (!ec)
+            return;
+    }
+
+    ec.clear();
+    std::filesystem::create_directories(targetRoot, ec);
+    if (ec)
+        return;
+    bool allCopied = true;
+    const wchar_t* files[]{L"config.json", L"config.json.bak", L"state.json", L"state.json.bak"};
+    for (const wchar_t* name : files) {
+        const auto src = legacyRoot / name;
+        const auto dst = targetRoot / name;
+        ec.clear();
+        if (!std::filesystem::is_regular_file(src, ec) || ec)
+            continue;
+        ec.clear();
+        if (std::filesystem::exists(dst, ec) && !ec)
+            continue;
+        ec.clear();
+        std::filesystem::copy_file(src, dst, std::filesystem::copy_options::skip_existing, ec);
+        if (ec)
+            allCopied = false;
+    }
+    const auto legacyLogs = legacyRoot / L"logs";
+    ec.clear();
+    if (std::filesystem::is_directory(legacyLogs, ec) && !ec) {
+        ec.clear();
+        std::filesystem::copy(legacyLogs, targetRoot / L"logs",
+                              std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::skip_existing,
+                              ec);
+        if (ec)
+            allCopied = false;
+    }
+    if (allCopied) {
+        ec.clear();
+        std::filesystem::remove_all(legacyRoot, ec);
+    }
+}
+
 Store::Store(std::filesystem::path root) : root_(std::move(root)) {
     if (root_.empty()) {
         PWSTR path = nullptr;
         if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &path)))
             Failure("Cannot resolve LocalAppData");
-        root_ = std::filesystem::path(path) / L"ScreenAITranslator";
+        const std::filesystem::path base(path);
         CoTaskMemFree(path);
+        root_ = base / L"DefineTranslate";
+        MigrateLegacyDataDirectory(base / L"ScreenAITranslator", root_);
     }
 }
 
@@ -129,7 +185,7 @@ std::string ProtectSecret(const std::string& secret) {
     DATA_BLOB input{static_cast<DWORD>(secret.size()),
                     reinterpret_cast<BYTE*>(const_cast<char*>(secret.data()))},
         output{};
-    if (!CryptProtectData(&input, L"ScreenAITranslator API key", nullptr, nullptr, nullptr,
+    if (!CryptProtectData(&input, L"DefineTranslate API key", nullptr, nullptr, nullptr,
                           CRYPTPROTECT_UI_FORBIDDEN, &output))
         Failure("Cannot protect API key for current Windows user");
     DWORD length = 0;
@@ -370,11 +426,18 @@ Settings Store::LoadSettings() {
             }
         }
         if (firstRun) {
-            wchar_t installLang[32]{};
-            DWORD langBytes = sizeof(installLang);
-            if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\ScreenAITranslator", L"FirstInstallLanguage",
-                             RRF_RT_REG_SZ, nullptr, installLang, &langBytes) == ERROR_SUCCESS &&
-                std::wstring_view(installLang) == L"en") {
+            auto readInstallLang = [](const wchar_t* subkey) -> std::wstring {
+                wchar_t installLang[32]{};
+                DWORD langBytes = sizeof(installLang);
+                if (RegGetValueW(HKEY_CURRENT_USER, subkey, L"FirstInstallLanguage", RRF_RT_REG_SZ, nullptr,
+                                 installLang, &langBytes) == ERROR_SUCCESS)
+                    return installLang;
+                return {};
+            };
+            auto installLang = readInstallLang(L"Software\\DefineTranslate");
+            if (installLang.empty())
+                installLang = readInstallLang(L"Software\\ScreenAITranslator");
+            if (installLang == L"en") {
                 s.uiLanguage = "en";
                 s.screenTargetLanguage = "en";
                 s.textTargetLanguage = "en";
@@ -449,6 +512,7 @@ void Store::SaveSettings(const Settings& s) {
     std::lock_guard lock(storeMutex);
     (void)ReadJson(root_ / L"config.json"); // Never overwrite malformed input with defaults.
     AtomicWrite(root_ / L"config.json", j.dump(2), true);
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\DefineTranslate", L"FirstInstallLanguage");
     RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\ScreenAITranslator", L"FirstInstallLanguage");
 }
 

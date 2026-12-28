@@ -48,8 +48,9 @@ std::string ModelPath(const std::string& model) {
 Json NativeLlmBody(ApiProtocol protocol, const std::string& image, const std::vector<ContextItem>& context,
                    const Settings& s, const std::vector<TextRegion>& regions,
                    const std::vector<int>& repairIds = {}, bool retryNonEmpty = false,
-                   bool retryFormat = false) {
-    auto compatible = BuildRequest(image, context, s, false, regions, repairIds, retryNonEmpty, retryFormat);
+                   bool retryFormat = false, bool retryLanguage = false) {
+    auto compatible = BuildRequest(image, context, s, false, regions, repairIds, retryNonEmpty, retryFormat,
+                                   retryLanguage);
     auto system = compatible["messages"][0]["content"].get<std::string>();
     auto content = compatible["messages"][1]["content"];
     bool textOnly = content.is_string();
@@ -194,10 +195,11 @@ public:
                 int batchCalls = 0;
                 bool retryNonEmpty = false;
                 bool retryFormat = false;
+                bool retryLanguage = false;
                 for (int retry = 0;; ++retry) {
                     try {
                         auto body = NativeLlmBody(protocol_, image, context, s, batch, coverage.missing,
-                                                  retryNonEmpty, retryFormat);
+                                                  retryNonEmpty, retryFormat, retryLanguage);
                         auto result = ParseTranslation(
                             NativeContent(protocol_, post(body, path, token, &batchCalls)), batch,
                             s.translationMode == TranslationOcrText,
@@ -206,6 +208,19 @@ public:
                                 : VisionCoordinates{},
                             allowAllEmpty);
                         result = coverage.Accept(std::move(result), batch, s.translateAll);
+                        if (!retryLanguage && !batch.empty() &&
+                            HasWrongTargetLanguageOutput(result, s.screenTargetLanguage)) {
+                            retryLanguage = true;
+                            coverage = CoverageRepair{};
+                            DiagnosticEvent(
+                                "retry",
+                                {{"reason", "wrong_target_language"},
+                                 {"target_language", s.screenTargetLanguage},
+                                 {"remaining_ms",
+                                  std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
+                                      .count()}});
+                            continue;
+                        }
                         result.requestCount = batchCalls;
                         if (recordParsed)
                             TraceParsed(result);

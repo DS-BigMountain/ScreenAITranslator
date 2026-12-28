@@ -1183,7 +1183,7 @@ TextHaloInfo AnalyzeLineHalo(const Image& image, RECT rect) {
         PolarityEval ev;
         std::vector<unsigned char> barrier(nPx, 0);
         std::vector<unsigned char> core(nPx, 0);
-        const int barThresh = darkCore ? (result.halftoneBackground ? 220 : 190) : 75;
+        const int barThresh = darkCore ? (result.halftoneBackground ? 200 : 190) : 75;
         for (size_t i = 0; i < nPx; ++i) {
             if (darkCore) {
                 barrier[i] = (lum[i] >= barThresh && !halftoneBg[i]) ? 1 : 0;
@@ -1259,6 +1259,11 @@ TextHaloInfo AnalyzeLineHalo(const Image& image, RECT rect) {
         }
         if (q.empty() || outBorderLums.empty() || barBorderLums.empty())
             return ev;
+        // Bridge 1px anti-aliased transition pixels trapped inside an enclosed halo so sharp
+        // high-resolution scans do not block geodesic distance walks between glyph core and halo.
+        auto isHaloWalkable = [&](size_t idx) -> bool {
+            return barrier[idx] != 0 || (!outside[idx] && !core[idx]);
+        };
         for (size_t head = 0; head < q.size(); ++head) {
             const int cur = q[head];
             const short nd = short(dist[size_t(cur)] + 1);
@@ -1270,7 +1275,7 @@ TextHaloInfo AnalyzeLineHalo(const Image& image, RECT rect) {
                 if (nx < 0 || nx >= pw || ny < 0 || ny >= ph)
                     continue;
                 const int ni = ny * pw + nx;
-                if (barrier[size_t(ni)] && dist[size_t(ni)] > nd) {
+                if (isHaloWalkable(size_t(ni)) && dist[size_t(ni)] > nd) {
                     dist[size_t(ni)] = nd;
                     q.push_back(ni);
                 }
@@ -1318,7 +1323,7 @@ TextHaloInfo AnalyzeLineHalo(const Image& image, RECT rect) {
                         const int nx = x + kDx[d], ny = y + kDy[d];
                         if (nx >= 0 && nx < pw && ny >= 0 && ny < ph) {
                             const size_t ni = size_t(ny) * size_t(pw) + size_t(nx);
-                            if (barrier[ni] && dist[ni] < bestD)
+                            if (isHaloWalkable(ni) && dist[ni] < bestD)
                                 bestD = dist[ni];
                         }
                     }
@@ -1365,7 +1370,7 @@ TextHaloInfo AnalyzeLineHalo(const Image& image, RECT rect) {
                     if (nx < 0 || nx >= pw || ny < 0 || ny >= ph)
                         continue;
                     const int ni = ny * pw + nx;
-                    if (barrier[size_t(ni)] && encDist[size_t(ni)] > nd) {
+                    if (isHaloWalkable(size_t(ni)) && encDist[size_t(ni)] > nd) {
                         encDist[size_t(ni)] = nd;
                         q.push_back(ni);
                     }
@@ -2469,7 +2474,12 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
                 const auto& aKeep = regionAppearances[i];
                 const auto& aJoin = regionAppearances[j];
                 bool canMerge = false;
-                const bool bothStrictBubble = bKeep.strict && bJoin.strict;
+                const bool keepIsHaloFloating =
+                    hKeep.kind != TextHaloKind::None && (hKeep.complexBackground || hKeep.halftoneBackground);
+                const bool joinIsHaloFloating =
+                    hJoin.kind != TextHaloKind::None && (hJoin.complexBackground || hJoin.halftoneBackground);
+                const bool bothStrictBubble =
+                    bKeep.strict && bJoin.strict && !keepIsHaloFloating && !joinIsHaloFloating;
                 const bool anyHalo =
                     hKeep.kind != TextHaloKind::None || hJoin.kind != TextHaloKind::None;
                 if (!bothStrictBubble && anyHalo) {
@@ -2481,10 +2491,13 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
                             hKeep.kind != TextHaloKind::None ? hKeep.kind : hJoin.kind;
                         const auto& otherApp = hKeep.kind != TextHaloKind::None ? aJoin : aKeep;
                         const auto& otherBubble = hKeep.kind != TextHaloKind::None ? bJoin : bKeep;
+                        const auto& otherHalo = hKeep.kind != TextHaloKind::None ? hJoin : hKeep;
+                        const bool otherTrueBubble =
+                            otherBubble.strict && !otherHalo.complexBackground && !otherHalo.halftoneBackground;
                         // Allow a haloed column to merge with an immediately adjacent column sitting
                         // on a bright/dark part of the same split/gradient panel, never crossing into
                         // an unrelated strictly-enclosed speech bubble.
-                        if (!otherBubble.strict && spacing <= LONG(strip * .72f) &&
+                        if (!otherTrueBubble && spacing <= LONG(strip * .72f) &&
                             (topAligned || centerAligned)) {
                             if (!otherApp.hasInk) {
                                 haloCompatible = true;

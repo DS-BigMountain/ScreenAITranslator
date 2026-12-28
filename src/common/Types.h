@@ -116,9 +116,7 @@ struct Settings {
     // Payload tracing records each screen translation into one directory under logs\trace. It stays off
     // until the user asks for it, because every trace keeps a screenshot and the full request payload.
     bool traceEnabled{};
-    std::string prompt{
-        "请准确翻译画面中的所有可见文字为简体中文。优先忠实原意，不进行文学化润色，不添加原文不存在的信息。角"
-        "色名、专有名词应尽量保持一致。默认翻译所有字幕、对话、按钮和 UI 文本。"};
+    std::string prompt;
     std::wstring font{L"Microsoft YaHei UI"};
     bool matchTextColor{true};
     bool autoFont{true};

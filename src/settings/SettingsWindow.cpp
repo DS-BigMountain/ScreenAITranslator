@@ -340,7 +340,7 @@ void SettingsWindow::Show(const Settings& s, const std::string& key, const Persi
         }
     }
     hwnd_ =
-        CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, Tr(AppName, L"Screen AI Translator"),
+        CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, AppDisplayName(),
                         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, width, height, nullptr, nullptr,
                         wc.hInstance, this);
     if (!hwnd_)
@@ -389,7 +389,8 @@ void SettingsWindow::UpdateIcons() {
     };
     property(PKEY_AppUserModel_RelaunchIconResource, iconPath.wstring() + L",0");
     property(PKEY_AppUserModel_RelaunchCommand, L"\"" + executable + L"\"");
-    property(PKEY_AppUserModel_RelaunchDisplayNameResource, L"@" + executable + L",-301");
+    property(PKEY_AppUserModel_RelaunchDisplayNameResource,
+             L"@" + executable + (IsEnglishUi() ? L",-301" : L",-302"));
     property(PKEY_AppUserModel_ID, L"ScreenAITranslator.Desktop");
     auto appWindow = winrt::Microsoft::UI::Windowing::AppWindow::GetFromWindowId(
         winrt::Microsoft::UI::GetWindowIdFromWindow(hwnd_));
@@ -403,6 +404,24 @@ void SettingsWindow::UpdateIcons() {
     }
     SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(large));
     SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+}
+void SettingsWindow::UpdateTaskbarDisplayName() {
+    if (!hwnd_)
+        return;
+    std::wstring executable(32768, 0);
+    auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (!length || length >= executable.size())
+        return;
+    executable.resize(length);
+    ComPtr<IPropertyStore> properties;
+    if (FAILED(SHGetPropertyStoreForWindow(hwnd_, IID_PPV_ARGS(&properties))))
+        return;
+    PROPVARIANT value{};
+    const std::wstring resource = L"@" + executable + (IsEnglishUi() ? L",-301" : L",-302");
+    if (SUCCEEDED(InitPropVariantFromString(resource.c_str(), &value))) {
+        properties->SetValue(PKEY_AppUserModel_RelaunchDisplayNameResource, value);
+        PropVariantClear(&value);
+    }
 }
 void SettingsWindow::UpdateCaptionTheme() {
     if (!ui_ || !ui_->root)
@@ -440,7 +459,10 @@ void SettingsWindow::UpdateCaptionTheme() {
         ui_->refreshPreview();
 }
 void SettingsWindow::Close() {
+    const bool hadWindow = hwnd_ != nullptr;
     SetUiLanguage(settings_.uiLanguage);
+    if (hadWindow && callbacks_.uiLanguageChanged)
+        callbacks_.uiLanguageChanged(settings_.uiLanguage);
     textPage_.Detach();
     SetHotkeyEditing(false);
     if (ui_) {
@@ -1170,8 +1192,11 @@ void SettingsWindow::Build(const std::string& key) {
         if (ui_->updating)
             return;
         const int idx = sender.template as<ComboBox>().SelectedIndex();
-        SetUiLanguage(idx == 1 ? "en" : "zh-CN");
+        const std::string nextLang = idx == 1 ? "en" : "zh-CN";
+        SetUiLanguage(nextLang);
         ApplyUiLanguage();
+        if (callbacks_.uiLanguageChanged)
+            callbacks_.uiLanguageChanged(nextLang);
     });
     UpdateTranslationMode();
     textPage_.Attach(ui_->root, hwnd_, settings_, key, [this](const std::string& language) {
@@ -1234,9 +1259,11 @@ void SettingsWindow::ApplyUiLanguage() {
         }
     } restore{ui_->updating, previousUpdating};
 
-    if (hwnd_)
-        SetWindowTextW(hwnd_, Tr(AppName, L"Screen AI Translator"));
-    ui_->Get<TextBlock>(L"CaptionTitle").Text(Tr(AppName, L"Screen AI Translator"));
+    if (hwnd_) {
+        SetWindowTextW(hwnd_, AppDisplayName());
+        UpdateTaskbarDisplayName();
+    }
+    ui_->Get<TextBlock>(L"CaptionTitle").Text(AppDisplayName());
 
     // Navigation items
     ui_->Get<NavigationViewItem>(L"NavTranslate").Content(winrt::box_value(Tr(L"翻译工作台", L"Translate")));

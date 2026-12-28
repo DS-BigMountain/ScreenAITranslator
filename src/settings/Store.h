@@ -17,6 +17,8 @@ public:
 };
 std::string ProtectSecret(const std::string& secret);
 std::string UnprotectSecret(const std::string& encrypted);
+void MigrateLegacyDataDirectory(const std::filesystem::path& legacyRoot,
+                                const std::filesystem::path& targetRoot);
 void SetStartup(bool enabled, const std::wstring& executable);
 void ValidateSettings(const Settings& settings);
 std::string Sanitize(const std::string& text, const std::string& key = {});

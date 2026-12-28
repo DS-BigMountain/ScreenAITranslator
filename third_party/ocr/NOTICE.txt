@@ -1,4 +1,4 @@
-Bundled OCR dependencies for Screen AI Translator
+Bundled OCR dependencies for Define Translate
 
 ONNX Runtime 1.22.1 (Microsoft, MIT):
 https://github.com/microsoft/onnxruntime/tree/v1.22.1

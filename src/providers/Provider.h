@@ -19,7 +19,7 @@ nlohmann::json TranslationSchema(bool located = false, bool textOnly = false,
 nlohmann::json BuildRequest(const std::string& imageBase64, const std::vector<ContextItem>& context,
                             const Settings& options, bool strict, const std::vector<TextRegion>& regions = {},
                             const std::vector<int>& repairIds = {}, bool retryNonEmpty = false,
-                            bool retryFormat = false);
+                            bool retryFormat = false, bool retryLanguage = false);
 class ITranslationProvider {
 public:
     virtual ~ITranslationProvider() = default;
@@ -42,15 +42,19 @@ TranslationResult TestVisionApi(const Settings& options, const std::string& apiK
 TranslationResult TestTextApi(const Settings& options, const std::string& apiKey, std::stop_token stop);
 class TranslationContext {
     std::vector<ContextItem> items_;
+    std::string targetLanguage_;
     ULONGLONG expires_{};
 
 public:
     void Clear();
-    void Add(const TranslationResult& result, int limit);
-    std::vector<ContextItem> Get(bool enabled, int limit);
+    void Add(const TranslationResult& result, int limit, const std::string& targetLanguage = {});
+    std::vector<ContextItem> Get(bool enabled, int limit, const std::string& targetLanguage = {});
+    const std::string& TargetLanguage() const {
+        return targetLanguage_;
+    }
     ULONGLONG ExpiresAt() const {
         return expires_;
     }
-    void Restore(std::vector<ContextItem> items, ULONGLONG expires);
+    void Restore(std::vector<ContextItem> items, ULONGLONG expires, std::string targetLanguage = {});
 };
 } // namespace sat

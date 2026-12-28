@@ -14,7 +14,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $buildRoot = Join-Path $projectRoot 'build'
-$appName = '你给我翻译翻译什么叫翻译'
+$appName = 'Define Translate'
 $appExeName = "$appName.exe"
 function Resolve-VsGenerator {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -99,7 +99,7 @@ Get-ChildItem -LiteralPath (Join-Path $buildRoot 'winui-runtime') | Copy-Item -D
 Copy-Item -LiteralPath (Join-Path $projectRoot 'third_party/nlohmann/LICENSE.MIT') -Destination (Join-Path $stageRoot 'licenses/nlohmann-json-LICENSE.txt')
 $projectLicense = Join-Path $projectRoot 'LICENSE'
 if (Test-Path -LiteralPath $projectLicense) {
-    Copy-Item -LiteralPath $projectLicense -Destination (Join-Path $stageRoot 'licenses/ScreenAITranslator-LICENSE.txt')
+    Copy-Item -LiteralPath $projectLicense -Destination (Join-Path $stageRoot 'licenses/DefineTranslate-LICENSE.txt')
 }
 foreach ($name in @('Foundation.1.8.260803002', 'InteractiveExperiences.1.8.260708001', 'WinUI.1.8.260803003')) {
     Copy-Item -LiteralPath (Join-Path $buildRoot "_deps/packages/Microsoft.WindowsAppSDK.$name/license.txt") -Destination (Join-Path $stageRoot "licenses/WindowsAppSDK-$name.txt")

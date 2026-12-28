@@ -306,7 +306,7 @@
         Padding="16,0,152,0" Background="Transparent">
     <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
       <Image x:Name="CaptionIcon" Width="16" Height="16"/>
-      <TextBlock x:Name="CaptionTitle" Text="你给我翻译翻译什么叫翻译"
+      <TextBlock x:Name="CaptionTitle" Text="Define Translate"
                  FontSize="12" LineHeight="16"
                  Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                  TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>

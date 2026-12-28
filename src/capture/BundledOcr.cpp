@@ -181,7 +181,7 @@ struct Engine {
         if (!api)
             throw AppError("ocr", "Bundled OCR runtime incompatible");
         Ort::InitApi(api);
-        env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_ERROR, "ScreenAITranslator");
+        env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_ERROR, "DefineTranslate");
         options = std::make_unique<Ort::SessionOptions>();
         const int intraThreads =
             std::clamp(int(std::thread::hardware_concurrency() / 2), 4, 8);
