@@ -24,6 +24,18 @@ struct TextDetection {
     std::vector<std::string> detectedLanguages;
     std::vector<RECT> uncoveredLines;
 };
+enum class TextHaloKind { None, DarkCoreLightHalo, LightCoreDarkHalo };
+struct TextHaloInfo {
+    TextHaloKind kind{TextHaloKind::None};
+    COLORREF coreColor{};
+    COLORREF haloColor{};
+    float haloRadius{};
+    float coreWidthEstimate{};
+    bool complexBackground{};
+    bool halftoneBackground{};
+};
+TextHaloInfo AnalyzeLineHalo(const Image& image, RECT rect);
+TextHaloInfo AnalyzeRegionHalo(const Image& image, const std::vector<RECT>& lines, RECT rect);
 std::vector<std::string> DetectScriptLanguages(const std::vector<TextRegion>& regions, int ocrHint = OcrLocalAuto,
                                                std::string_view sourceHint = "auto");
 std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image& image);

@@ -10,6 +10,7 @@ class RimRenderer final : public IDWriteTextRenderer {
     float stroke_;
     int style_;
     float scale_;
+    RimPass pass_;
     // Round joins keep large strokes free of miter spikes, which otherwise shoot out of the sharp
     // corners a glyph outline carries.
     ComPtr<ID2D1StrokeStyle> strokeStyle_;
@@ -52,11 +53,11 @@ class RimRenderer final : public IDWriteTextRenderer {
 
 public:
     RimRenderer(ID2D1RenderTarget* t, ID2D1Factory* f, ID2D1SolidColorBrush* fill,
-                ID2D1SolidColorBrush* edge, float stroke, int style, float scale)
+                ID2D1SolidColorBrush* edge, float stroke, int style, float scale, RimPass pass)
         : target_(t), factory_(f), fill_(fill), edge_(edge), stroke_(stroke), style_(style),
-          scale_(scale) {
-        f->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
-                                                          D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND),
+          scale_(scale), pass_(pass) {
+        f->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                                          D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
                               nullptr, 0, &strokeStyle_);
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID i, void** out) override {
@@ -117,11 +118,13 @@ public:
         D2D1_MATRIX_3X2_F previous;
         target_->GetTransform(&previous);
         const auto base = D2D1::Matrix3x2F::Translation(x, y) * previous;
-        if (stroke_ > 0)
+        if (pass_ != RimPass::FillOnly && stroke_ > 0)
             PaintEdge(geometry.Get(), base);
         // The rim styles move the transform, so the fill is placed again on the untranslated run.
-        target_->SetTransform(base);
-        target_->FillGeometry(geometry.Get(), fill_);
+        if (pass_ != RimPass::StrokeOnly) {
+            target_->SetTransform(base);
+            target_->FillGeometry(geometry.Get(), fill_);
+        }
         target_->SetTransform(previous);
         return S_OK;
     }
@@ -141,9 +144,9 @@ public:
 } // namespace
 ComPtr<IDWriteTextRenderer> CreateRimRenderer(ID2D1RenderTarget* target, ID2D1Factory* factory,
                                               ID2D1SolidColorBrush* fill, ID2D1SolidColorBrush* edge,
-                                              float stroke, int style, float scale) {
+                                              float stroke, int style, float scale, RimPass pass) {
     ComPtr<IDWriteTextRenderer> renderer;
-    renderer.Attach(new RimRenderer(target, factory, fill, edge, stroke, style, scale));
+    renderer.Attach(new RimRenderer(target, factory, fill, edge, stroke, style, scale, pass));
     return renderer;
 }
 } // namespace sat

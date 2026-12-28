@@ -4,10 +4,27 @@ $ErrorActionPreference = 'Stop'
 $cache = Join-Path $BuildRoot '_deps/ocr'
 $runtime = Join-Path $BuildRoot 'ocr-runtime'
 New-Item -ItemType Directory -Force -Path $cache, "$runtime/models", "$runtime/licenses" | Out-Null
-function Get-Verified([string]$Url, [string]$Path, [string]$Hash) {
+function Get-Verified([string]$Url, [string]$Path, [string]$Hash, [string]$FallbackUrl = '') {
     if (!(Test-Path -LiteralPath $Path) -or (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Hash) {
-        Invoke-WebRequest -Uri $Url -OutFile "$Path.download"
-        if ((Get-FileHash -LiteralPath "$Path.download" -Algorithm SHA256).Hash -ne $Hash) { throw "OCR dependency integrity failure: $Path" }
+        $urls = @($Url)
+        if ($FallbackUrl) { $urls += $FallbackUrl }
+        $downloaded = $false
+        $lastError = $null
+        foreach ($candidate in $urls) {
+            try {
+                Invoke-WebRequest -Uri $candidate -OutFile "$Path.download" -UseBasicParsing
+                $downloaded = $true
+                break
+            } catch {
+                $lastError = $_
+                Remove-Item -LiteralPath "$Path.download" -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (!$downloaded) { throw $lastError }
+        if ((Get-FileHash -LiteralPath "$Path.download" -Algorithm SHA256).Hash -ne $Hash) {
+            Remove-Item -LiteralPath "$Path.download" -Force -ErrorAction SilentlyContinue
+            throw "OCR dependency integrity failure: $Path"
+        }
         Move-Item -LiteralPath "$Path.download" -Destination $Path -Force
     }
 }
@@ -41,6 +58,12 @@ $v6 = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-
 Get-Verified "$v6/rec/PP-OCRv6_rec_small.onnx" "$runtime/models/rec-ja-server.onnx" '6F327246B50388F3C176AE304BD95767EA6DC0C9AE92153EF8CBE210B3C14884'
 # Text-line orientation (0/180 degrees): corrects upside-down crops before recognition.
 Get-Verified "$base/cls/ch_PP-LCNet_x1_0_textline_ori_cls_server.onnx" "$runtime/models/cls.onnx" '7D3C02EF6C7DA8AE08B4347CC7695B2081AAE68C325D64375724ECF39C99E743'
+$mangaRev = 'd65838996a00ef6b1c73ca3a700d7a8c5fbbef8a'
+$mangaBase = "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/$mangaRev"
+$mangaMirror = "https://hf-mirror.com/Kellenok/PP-OCRv6_manga/resolve/$mangaRev"
+Get-Verified "$mangaBase/det/manga_det.onnx" "$runtime/models/manga_det.onnx" '97C434AE8DEAAD83513FB132B605D5085A3AF8FFAC2CB15E2AA096815C206172' "$mangaMirror/det/manga_det.onnx"
+Get-Verified "$mangaBase/rec/manga_rec.onnx" "$runtime/models/manga_rec.onnx" '5288BD221A9A047C6B7D1FF56BB98DE8C875FB613DF98EBE8754946448BDA540' "$mangaMirror/rec/manga_rec.onnx"
+Get-Verified "$mangaBase/ppocrv6_dict.txt" "$runtime/models/ppocrv6_dict.txt" '4F0F8971ECB95E3A4D278985D6EAAC154413E81FDA0B4C941DB17389580E9E9B' "$mangaMirror/ppocrv6_dict.txt"
 Copy-Item -LiteralPath "$cache/ort/runtimes/win-x64/native/onnxruntime.dll" -Destination $runtime -Force
 Copy-Item -LiteralPath "$cache/ort/LICENSE" -Destination "$runtime/licenses/ONNXRuntime-LICENSE.txt" -Force
 Copy-Item -LiteralPath "$cache/ort/ThirdPartyNotices.txt" -Destination "$runtime/licenses/ONNXRuntime-ThirdPartyNotices.txt" -Force

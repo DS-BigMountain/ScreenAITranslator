@@ -14,6 +14,7 @@ struct PrecomputedCoverEntry {
     bool hasGlyphColor{};
     bool isColumn{};
     bool tiltedObb{};
+    TextHaloKind haloKind{TextHaloKind::None};
     int grow{};
     size_t lineCount{};
     std::vector<unsigned char> cover;

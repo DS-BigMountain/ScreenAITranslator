@@ -971,6 +971,7 @@ struct CoverWorkItem {
     OrientedBox obb{};
     bool tiltedObb{};
     bool isColumn{};
+    TextHaloInfo halo{};
     int grow{};
     float detectedHeight{};
     std::optional<COLORREF> textColor{};
@@ -1222,14 +1223,20 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
     std::vector<unsigned char> glyphMask(size_t(coverWidth) * size_t(coverHeight), 0);
     std::vector<unsigned char> rawInk(size_t(coverWidth) * size_t(coverHeight), 0);
     std::vector<unsigned char> structMask(size_t(coverWidth) * size_t(coverHeight), 0);
+    const int surfLumAll = (GetRValue(surfaceRef) + GetGValue(surfaceRef) + GetBValue(surfaceRef)) / 3;
+    const int glyphLumAll =
+        hasGlyphColor ? (GetRValue(glyphColor) + GetGValue(glyphColor) + GetBValue(glyphColor)) / 3 : 0;
+    const bool brightColumnOnDark = isColumn && hasGlyphColor && surfLumAll < 95 && glyphLumAll >= 190;
     // Clean-moat barrier: once expansion outside `source` has crossed >= 2 clean surface
     // pixels, any further ink encountered farther out belongs to an enclosing pill rim,
     // swatch border, or adjacent icon rather than leftover strokes of this text.
-    RECT moatBounds{source.left - grow, source.top - grow,
+    RECT moatBounds{brightColumnOnDark ? std::min<LONG>(region.left, source.left - grow) : (source.left - grow),
+                    brightColumnOnDark ? std::min<LONG>(region.top, source.top - grow) : (source.top - grow),
                     isColumn ? std::max<LONG>(region.right, source.right + grow)
                                : (source.right + grow),
-                    source.bottom + grow};
-    {
+                    brightColumnOnDark ? std::max<LONG>(region.bottom, source.bottom + grow)
+                                       : (source.bottom + grow)};
+    if (!brightColumnOnDark) {
         const int sR = GetRValue(surfaceRef), sG = GetGValue(surfaceRef),
                   sB = GetBValue(surfaceRef);
         const LONG scanY0 = std::clamp<LONG>(std::max(region.top, source.top), 0, image.height);
@@ -1326,8 +1333,8 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
                    std::abs(ly) <= obb.height * .5f + 2.5f;
         }
         if (!detectedLines.empty()) {
-            const int hGrow = isColumn ? 1 : std::min(3, grow);
-            const int vGrow = isColumn ? 2 : std::min(3, grow);
+            const int hGrow = isColumn ? (brightColumnOnDark ? 5 : 1) : std::min(3, grow);
+            const int vGrow = isColumn ? (brightColumnOnDark ? 5 : 2) : std::min(3, grow);
             return std::any_of(detectedLines.begin(), detectedLines.end(),
                                [&](RECT line) {
                                    const int rReach =
@@ -1367,25 +1374,25 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
                 ((departure > 14 && distToGlyph < departure) ||
                  (isColumn && glyphSurfDiff >= 96 && distToGlyph <= 64));
             unsigned char active = (departure > threshold || closerToGlyph) ? 1 : 0;
-            // White-haloed black kanji on dark panels report a dark background and bright glyph;
-            // mark enclosed near-black strokes inside the detected line so both halo and core erase.
-            if (!active && isColumn && hasGlyphColor && insideDetectedLine(sx, sy)) {
-                const int surfLum = (GetRValue(surfaceRef) + GetGValue(surfaceRef) + GetBValue(surfaceRef)) / 3;
-                const int glyphLum = (GetRValue(glyphColor) + GetGValue(glyphColor) + GetBValue(glyphColor)) / 3;
+            // White-haloed black kanji or dark-outlined white kanji on dark panels:
+            // mark enclosed dark strokes or dark outline rings adjacent to bright glyph pixels.
+            if (!active && brightColumnOnDark && insideDetectedLine(sx, sy)) {
                 const int pLum = (int(p[2]) + int(p[1]) + int(p[0])) / 3;
-                if (surfLum < 80 && glyphLum > 190 && pLum < 75) {
-                    bool nearBrightHalo = false;
-                    for (int oy = -4; oy <= 4 && !nearBrightHalo; ++oy)
-                        for (int ox = -4; ox <= 4; ++ox) {
+                if (pLum <= std::max(28, surfLumAll - 6)) {
+                    bool nearBright = false;
+                    for (int oy = -5; oy <= 5 && !nearBright; ++oy)
+                        for (int ox = -5; ox <= 5; ++ox) {
+                            if (ox * ox + oy * oy > 29)
+                                continue;
                             const int nx = std::clamp(sx + ox, 0, image.width - 1);
                             const int ny = std::clamp(sy + oy, 0, image.height - 1);
                             const auto* np = &image.bgra[(size_t(ny) * image.width + nx) * 4];
-                            if ((int(np[2]) + int(np[1]) + int(np[0])) / 3 >= 195) {
-                                nearBrightHalo = true;
+                            if ((int(np[2]) + int(np[1]) + int(np[0])) / 3 >= 155) {
+                                nearBright = true;
                                 break;
                             }
                         }
-                    if (nearBrightHalo)
+                    if (nearBright)
                         active = 1;
                 }
             }
@@ -1403,6 +1410,13 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
             if (sx >= other.left - 1 && sx < other.right + 1 &&
                 sy >= other.top - 1 && sy < other.bottom + 1)
                 return true;
+        }
+        if (isColumn && detectedLines.size() >= 2) {
+            for (const auto& ln : detectedLines) {
+                if (sx >= ln.left && sx < ln.right && sy >= ln.top && sy < ln.bottom &&
+                    !(sx >= region.left && sx < region.right && sy >= region.top && sy < region.bottom))
+                    return true;
+            }
         }
         return false;
     };
@@ -1598,14 +1612,16 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
                 return std::abs(dx * ca - dy * sa) <= obb.width * .5f &&
                        std::abs(dx * sa + dy * ca) <= obb.height * .5f;
             }
+            const int tightPad = brightColumnOnDark ? 5 : 0;
             if (!detectedLines.empty()) {
                 return std::any_of(detectedLines.begin(), detectedLines.end(),
                                    [&](RECT line) {
-                                       return sx >= line.left && sx < line.right &&
-                                              sy >= line.top && sy < line.bottom;
+                                       return sx >= line.left - tightPad && sx < line.right + tightPad &&
+                                              sy >= line.top - tightPad && sy < line.bottom + tightPad;
                                    });
             }
-            return sx >= source.left && sx < source.right && sy >= source.top && sy < source.bottom;
+            return sx >= source.left - tightPad && sx < source.right + tightPad &&
+                   sy >= source.top - tightPad && sy < source.bottom + tightPad;
         };
         std::vector<unsigned char> visited(rawInk.size(), 0);
         std::vector<int> stack;
@@ -1620,6 +1636,7 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
                 comp.clear();
                 stack.push_back(startIdx);
                 int borderExits = 0;
+                int exitsLeft = 0, exitsRight = 0;
                 int inTight = 0, outTight = 0;
                 int minX = sx0, maxX = sx0, minY = sy0, maxY = sy0;
                 while (!stack.empty()) {
@@ -1635,6 +1652,11 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
                     const int imgX = int(region.left) + cx;
                     const int imgY = int(region.top) + cy;
                     const bool insideText = insideTightText(imgX, imgY);
+                    if (cx == 0 && (outsideImgInk(imgX - 1, imgY) || outsideImgInk(imgX - 2, imgY)))
+                        ++exitsLeft;
+                    if (cx == coverWidth - 1 &&
+                        (outsideImgInk(imgX + 1, imgY) || outsideImgInk(imgX + 2, imgY)))
+                        ++exitsRight;
                     if (insideText) {
                         ++inTight;
                     } else {
@@ -1665,7 +1687,17 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
                         }
                     }
                 }
-                if (borderExits > 0 && outTight > 0) {
+                const bool crossingBar =
+                    isColumn && !brightColumnOnDark && exitsLeft >= 4 && exitsRight >= 4 &&
+                    (maxX - minX + 1) >= coverWidth - 2 && comp.size() >= size_t(coverWidth) * 6;
+                const bool sideEnteringBar =
+                    isColumn && !brightColumnOnDark && comp.size() >= 24 &&
+                    ((exitsLeft >= 4 && maxX <= (coverWidth * 2) / 3) ||
+                     (exitsRight >= 4 && minX >= coverWidth / 3));
+                if (crossingBar || sideEnteringBar) {
+                    for (int idx : comp)
+                        structMask[size_t(idx)] = 1;
+                } else if (!brightColumnOnDark && borderExits > 0 && outTight > 0) {
                     const bool exteriorSpill = borderExits >= 3 && outTight * 10 >= (inTight + outTight) * 6;
                     for (int idx : comp) {
                         const int cx = idx % coverWidth, cy = idx / coverWidth;
@@ -1946,19 +1978,648 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
     return cover;
 }
 
+std::vector<unsigned char> BuildFloatingHaloCover(const Image& image, const RECT& region, const RECT& source,
+                                                  const std::vector<RECT>& detectedLines, const TextHaloInfo& halo,
+                                                  const std::vector<RECT>& protectedRegions) {
+    const int coverWidth = int(region.right - region.left);
+    const int coverHeight = int(region.bottom - region.top);
+    if (coverWidth <= 0 || coverHeight <= 0 || !Valid(region))
+        return {};
+    const size_t nPx = size_t(coverWidth) * size_t(coverHeight);
+    std::vector<unsigned char> lum(nPx);
+    for (int y = 0; y < coverHeight; ++y) {
+        const int sy = std::clamp(int(region.top) + y, 0, image.height - 1);
+        const auto* row = &image.bgra[size_t(sy) * size_t(image.width) * 4];
+        auto* dst = &lum[size_t(y) * size_t(coverWidth)];
+        for (int x = 0; x < coverWidth; ++x) {
+            const int sx = std::clamp(int(region.left) + x, 0, image.width - 1);
+            const auto* p = row + size_t(sx) * 4;
+            dst[x] = static_cast<unsigned char>((int(p[2]) * 30 + int(p[1]) * 59 + int(p[0]) * 11) / 100);
+        }
+    }
+
+    const int haloRad = std::clamp(int(std::ceil(halo.haloRadius)), 2, 8);
+    const int lineBandPad = haloRad + 3;
+    const auto insideOtherRegion = [&](int sx, int sy) -> bool {
+        for (const auto& other : protectedRegions) {
+            if (!Valid(other) || EqualRect(&other, &source) || Conflicts(source, other))
+                continue;
+            if (sx >= other.left - 1 && sx < other.right + 1 &&
+                sy >= other.top - 1 && sy < other.bottom + 1)
+                return true;
+        }
+        return false;
+    };
+    const auto insideLines = [&](int sx, int sy, int pad) -> bool {
+        if (insideOtherRegion(sx, sy))
+            return false;
+        if (!detectedLines.empty()) {
+            for (const RECT& ln : detectedLines)
+                if (sx >= ln.left - pad && sx < ln.right + pad &&
+                    sy >= ln.top - pad && sy < ln.bottom + pad)
+                    return true;
+            return false;
+        }
+        return sx >= source.left - pad && sx < source.right + pad &&
+               sy >= source.top - pad && sy < source.bottom + pad;
+    };
+
+    const bool darkCore = halo.kind == TextHaloKind::DarkCoreLightHalo;
+    std::vector<unsigned char> halftoneBg(nPx, 0);
+    if (darkCore && halo.halftoneBackground) {
+        std::vector<unsigned char> seen(nPx, 0);
+        std::vector<unsigned char> dotMask(nPx, 0);
+        std::vector<int> stack, comp;
+        stack.reserve(32);
+        comp.reserve(32);
+        for (int y = 0; y < coverHeight; ++y) {
+            for (int x = 0; x < coverWidth; ++x) {
+                const int idx = y * coverWidth + x;
+                if (lum[size_t(idx)] >= 185 || seen[size_t(idx)])
+                    continue;
+                seen[size_t(idx)] = 1;
+                stack.clear();
+                comp.clear();
+                stack.push_back(idx);
+                int mnx = x, mxx = x, mny = y, mxy = y;
+                while (!stack.empty()) {
+                    const int cur = stack.back();
+                    stack.pop_back();
+                    comp.push_back(cur);
+                    const int cx = cur % coverWidth, cy = cur / coverWidth;
+                    mnx = std::min(mnx, cx);
+                    mxx = std::max(mxx, cx);
+                    mny = std::min(mny, cy);
+                    mxy = std::max(mxy, cy);
+                    static constexpr int kDx[4]{-1, 1, 0, 0};
+                    static constexpr int kDy[4]{0, 0, -1, 1};
+                    for (int d = 0; d < 4; ++d) {
+                        const int nx = cx + kDx[d], ny = cy + kDy[d];
+                        if (nx < 0 || nx >= coverWidth || ny < 0 || ny >= coverHeight)
+                            continue;
+                        const int ni = ny * coverWidth + nx;
+                        if (!seen[size_t(ni)] && lum[size_t(ni)] < 185) {
+                            seen[size_t(ni)] = 1;
+                            stack.push_back(ni);
+                        }
+                    }
+                }
+                if (comp.size() <= 20 && (mxx - mnx) <= 5 && (mxy - mny) <= 5)
+                    for (int ci : comp)
+                        dotMask[size_t(ci)] = 1;
+            }
+        }
+        std::vector<unsigned char> dil(nPx, 0);
+        for (int y = 0; y < coverHeight; ++y)
+            for (int x = 0; x < coverWidth; ++x) {
+                if (!dotMask[size_t(y) * size_t(coverWidth) + size_t(x)])
+                    continue;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    const int ny = y + dy;
+                    if (ny < 0 || ny >= coverHeight)
+                        continue;
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        if (dx * dx + dy * dy > 5)
+                            continue;
+                        const int nx = x + dx;
+                        if (nx >= 0 && nx < coverWidth)
+                            dil[size_t(ny) * size_t(coverWidth) + size_t(nx)] = 1;
+                    }
+                }
+            }
+        for (int y = 0; y < coverHeight; ++y)
+            for (int x = 0; x < coverWidth; ++x) {
+                const size_t idx = size_t(y) * size_t(coverWidth) + size_t(x);
+                if (dotMask[idx]) {
+                    halftoneBg[idx] = 1;
+                    continue;
+                }
+                if (!dil[idx])
+                    continue;
+                bool allDil = true;
+                for (int dy = -1; dy <= 1 && allDil; ++dy) {
+                    const int ny = y + dy;
+                    if (ny < 0 || ny >= coverHeight) {
+                        allDil = false;
+                        break;
+                    }
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int nx = x + dx;
+                        if (nx < 0 || nx >= coverWidth || !dil[size_t(ny) * size_t(coverWidth) + size_t(nx)]) {
+                            allDil = false;
+                            break;
+                        }
+                    }
+                }
+                if (allDil)
+                    halftoneBg[idx] = 1;
+            }
+    }
+
+    std::vector<unsigned char> barrier(nPx, 0);
+    std::vector<unsigned char> core(nPx, 0);
+    const int barThresh = darkCore ? (halo.halftoneBackground ? 215 : 185) : 80;
+    for (size_t i = 0; i < nPx; ++i) {
+        if (darkCore) {
+            barrier[i] = (lum[i] >= barThresh && !halftoneBg[i]) ? 1 : 0;
+            core[i] = (lum[i] <= 125) ? 1 : 0;
+        } else {
+            barrier[i] = (lum[i] <= barThresh) ? 1 : 0;
+            core[i] = (lum[i] >= 160) ? 1 : 0;
+        }
+    }
+    // Seal 1-pixel JPEG pinholes inside barrier so outside flood-fill cannot leak into a glyph core.
+    std::vector<unsigned char> barrierClosed = barrier;
+    for (int y = 1; y + 1 < coverHeight; ++y)
+        for (int x = 1; x + 1 < coverWidth; ++x) {
+            const size_t idx = size_t(y) * size_t(coverWidth) + size_t(x);
+            if (barrier[idx])
+                continue;
+            int nb = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                    if ((dx || dy) && barrier[size_t(y + dy) * size_t(coverWidth) + size_t(x + dx)])
+                        ++nb;
+            if (nb >= 6)
+                barrierClosed[idx] = 1;
+        }
+
+    std::vector<unsigned char> outside(nPx, 0);
+    std::vector<int> q;
+    q.reserve(nPx / 2);
+    auto seedOut = [&](int x, int y) {
+        const int idx = y * coverWidth + x;
+        if (!outside[size_t(idx)] && !barrierClosed[size_t(idx)]) {
+            outside[size_t(idx)] = 1;
+            q.push_back(idx);
+        }
+    };
+    for (int x = 0; x < coverWidth; ++x) {
+        seedOut(x, 0);
+        seedOut(x, coverHeight - 1);
+    }
+    for (int y = 0; y < coverHeight; ++y) {
+        seedOut(0, y);
+        seedOut(coverWidth - 1, y);
+    }
+    static constexpr int kDx[4]{-1, 1, 0, 0};
+    static constexpr int kDy[4]{0, 0, -1, 1};
+    for (size_t head = 0; head < q.size(); ++head) {
+        const int cur = q[head];
+        const int cx = cur % coverWidth, cy = cur / coverWidth;
+        for (int d = 0; d < 4; ++d) {
+            const int nx = cx + kDx[d], ny = cy + kDy[d];
+            if (nx < 0 || nx >= coverWidth || ny < 0 || ny >= coverHeight)
+                continue;
+            const int ni = ny * coverWidth + nx;
+            if (!outside[size_t(ni)] && !barrierClosed[size_t(ni)]) {
+                outside[size_t(ni)] = 1;
+                q.push_back(ni);
+            }
+        }
+    }
+
+    std::vector<unsigned char> eraseMask(nPx, 0);
+    // 1. Every isolated (non-border-touching) component of !outside that intersects tight line bounds
+    //    is a complete glyph+halo island (including punctuation, furigana, and vertical dashes).
+    {
+        std::vector<unsigned char> seen(nPx, 0);
+        std::vector<int> stack, comp;
+        for (int y = 0; y < coverHeight; ++y) {
+            for (int x = 0; x < coverWidth; ++x) {
+                const int idx = y * coverWidth + x;
+                if (outside[size_t(idx)] || seen[size_t(idx)])
+                    continue;
+                seen[size_t(idx)] = 1;
+                stack.clear();
+                comp.clear();
+                stack.push_back(idx);
+                bool touchesBorder = false;
+                bool hitsLine = false;
+                while (!stack.empty()) {
+                    const int cur = stack.back();
+                    stack.pop_back();
+                    comp.push_back(cur);
+                    const int cx = cur % coverWidth, cy = cur / coverWidth;
+                    if (cx == 0 || cx == coverWidth - 1 || cy == 0 || cy == coverHeight - 1)
+                        touchesBorder = true;
+                    if (!hitsLine && insideLines(int(region.left) + cx, int(region.top) + cy, 3))
+                        hitsLine = true;
+                    for (int d = 0; d < 4; ++d) {
+                        const int nx = cx + kDx[d], ny = cy + kDy[d];
+                        if (nx < 0 || nx >= coverWidth || ny < 0 || ny >= coverHeight)
+                            continue;
+                        const int ni = ny * coverWidth + nx;
+                        if (!outside[size_t(ni)] && !seen[size_t(ni)]) {
+                            seen[size_t(ni)] = 1;
+                            stack.push_back(ni);
+                        }
+                    }
+                }
+                if (!touchesBorder && hitsLine) {
+                    for (int ci : comp) {
+                        const int cx = ci % coverWidth, cy = ci / coverWidth;
+                        if (!insideOtherRegion(int(region.left) + cx, int(region.top) + cy))
+                            eraseMask[size_t(ci)] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. For glyph strokes sitting on a border-touching bright (or dark) background slice of a
+    //    split/gradient panel, seed from core pixels inside tight line bounds and expand by haloRad+2
+    //    within !outside so the glyph and its halo erase without touching dark/bright exterior artwork.
+    {
+        std::vector<short> coreDist(nPx, 99);
+        q.clear();
+        for (int y = 0; y < coverHeight; ++y) {
+            for (int x = 0; x < coverWidth; ++x) {
+                const size_t idx = size_t(y) * size_t(coverWidth) + size_t(x);
+                if (!outside[idx] && core[idx] &&
+                    insideLines(int(region.left) + x, int(region.top) + y, 3)) {
+                    coreDist[idx] = 0;
+                    eraseMask[idx] = 1;
+                    q.push_back(int(idx));
+                }
+            }
+        }
+        const int maxExpand = haloRad + 2;
+        for (size_t head = 0; head < q.size(); ++head) {
+            const int cur = q[head];
+            const short nd = short(coreDist[size_t(cur)] + 1);
+            if (nd > maxExpand)
+                continue;
+            const int cx = cur % coverWidth, cy = cur / coverWidth;
+            for (int d = 0; d < 4; ++d) {
+                const int nx = cx + kDx[d], ny = cy + kDy[d];
+                if (nx < 0 || nx >= coverWidth || ny < 0 || ny >= coverHeight)
+                    continue;
+                const size_t ni = size_t(ny) * size_t(coverWidth) + size_t(nx);
+                if (!outside[ni] && coreDist[ni] > nd &&
+                    insideLines(int(region.left) + nx, int(region.top) + ny, lineBandPad)) {
+                    coreDist[ni] = nd;
+                    eraseMask[ni] = 1;
+                    q.push_back(int(ni));
+                }
+            }
+        }
+    }
+
+    // Detect thin continuous horizontal/vertical panel frame borders crossing region so floating
+    // halo erasure never punches notches into adjacent panel borders or bleeds into page gutters.
+    std::vector<unsigned char> frameProtectMask(nPx, 0);
+    std::vector<unsigned char> frameRestoreMask(nPx, 0);
+    std::vector<unsigned char> frameRestoreRgb(nPx * 3, 0);
+    {
+        auto imgLumAt = [&](int sx, int sy) -> int {
+            sx = std::clamp(sx, 0, image.width - 1);
+            sy = std::clamp(sy, 0, image.height - 1);
+            const auto* p = &image.bgra[(size_t(sy) * size_t(image.width) + size_t(sx)) * 4];
+            return (int(p[2]) * 30 + int(p[1]) * 59 + int(p[0]) * 11) / 100;
+        };
+        if (region.left >= 10 && region.right + 10 <= image.width) {
+            int topBorderBot = -1, botBorderTop = coverHeight;
+            for (int y = 0; y < coverHeight; ++y) {
+                const int sy = int(region.top) + y;
+                int lDark = 0, rDark = 0;
+                int sr = 0, sg = 0, sb = 0, sc = 0;
+                for (int dx = 1; dx <= 10; ++dx) {
+                    const int lx = int(region.left) - dx;
+                    const int rx = int(region.right) - 1 + dx;
+                    if (imgLumAt(lx, sy) <= 60) {
+                        ++lDark;
+                        const auto* p = &image.bgra[(size_t(sy) * size_t(image.width) + size_t(lx)) * 4];
+                        sr += p[2]; sg += p[1]; sb += p[0]; ++sc;
+                    }
+                    if (imgLumAt(rx, sy) <= 60) {
+                        ++rDark;
+                        const auto* p = &image.bgra[(size_t(sy) * size_t(image.width) + size_t(rx)) * 4];
+                        sr += p[2]; sg += p[1]; sb += p[0]; ++sc;
+                    }
+                }
+                if (lDark < 8 || rDark < 8)
+                    continue;
+                bool thinLine = false;
+                for (int dy = 1; dy <= 10 && !thinLine; ++dy) {
+                    const bool upBright =
+                        sy - dy >= 0 &&
+                        imgLumAt(int(region.left) - 4, sy - dy) >= 120 &&
+                        imgLumAt(int(region.right) + 3, sy - dy) >= 120;
+                    const bool dnBright =
+                        sy + dy < image.height &&
+                        imgLumAt(int(region.left) - 4, sy + dy) >= 120 &&
+                        imgLumAt(int(region.right) + 3, sy + dy) >= 120;
+                    if (upBright || dnBright)
+                        thinLine = true;
+                }
+                if (!thinLine)
+                    continue;
+                if (y < coverHeight / 3)
+                    topBorderBot = std::max(topBorderBot, y);
+                else if (y >= (coverHeight * 2) / 3)
+                    botBorderTop = std::min(botBorderTop, y);
+                const unsigned char br = static_cast<unsigned char>(sc > 0 ? sr / sc : 10);
+                const unsigned char bg = static_cast<unsigned char>(sc > 0 ? sg / sc : 10);
+                const unsigned char bb = static_cast<unsigned char>(sc > 0 ? sb / sc : 10);
+                for (int x = 0; x < coverWidth; ++x) {
+                    const size_t idx = size_t(y) * size_t(coverWidth) + size_t(x);
+                    frameProtectMask[idx] = 1;
+                    if (lum[idx] > 85 && eraseMask[idx]) {
+                        frameRestoreMask[idx] = 1;
+                        frameRestoreRgb[idx * 3 + 0] = br;
+                        frameRestoreRgb[idx * 3 + 1] = bg;
+                        frameRestoreRgb[idx * 3 + 2] = bb;
+                    }
+                }
+            }
+            if (topBorderBot >= 0) {
+                for (int y = 0; y < topBorderBot; ++y)
+                    for (int x = 0; x < coverWidth; ++x)
+                        frameProtectMask[size_t(y) * size_t(coverWidth) + size_t(x)] = 1;
+            }
+            if (botBorderTop < coverHeight) {
+                for (int y = botBorderTop + 1; y < coverHeight; ++y)
+                    for (int x = 0; x < coverWidth; ++x)
+                        frameProtectMask[size_t(y) * size_t(coverWidth) + size_t(x)] = 1;
+            }
+        }
+        if (region.top >= 10 && region.bottom + 10 <= image.height) {
+            int leftBorderRight = -1, rightBorderLeft = coverWidth;
+            for (int x = 0; x < coverWidth; ++x) {
+                const int sx = int(region.left) + x;
+                int tDark = 0, bDark = 0;
+                int sr = 0, sg = 0, sb = 0, sc = 0;
+                for (int dy = 1; dy <= 10; ++dy) {
+                    const int ty = int(region.top) - dy;
+                    const int by = int(region.bottom) - 1 + dy;
+                    if (imgLumAt(sx, ty) <= 60) {
+                        ++tDark;
+                        const auto* p = &image.bgra[(size_t(ty) * size_t(image.width) + size_t(sx)) * 4];
+                        sr += p[2]; sg += p[1]; sb += p[0]; ++sc;
+                    }
+                    if (imgLumAt(sx, by) <= 60) {
+                        ++bDark;
+                        const auto* p = &image.bgra[(size_t(by) * size_t(image.width) + size_t(sx)) * 4];
+                        sr += p[2]; sg += p[1]; sb += p[0]; ++sc;
+                    }
+                }
+                if (tDark < 8 || bDark < 8)
+                    continue;
+                bool thinLine = false;
+                for (int dx = 1; dx <= 10 && !thinLine; ++dx) {
+                    const bool lBright =
+                        sx - dx >= 0 &&
+                        imgLumAt(sx - dx, int(region.top) - 4) >= 120 &&
+                        imgLumAt(sx - dx, int(region.bottom) + 3) >= 120;
+                    const bool rBright =
+                        sx + dx < image.width &&
+                        imgLumAt(sx + dx, int(region.top) - 4) >= 120 &&
+                        imgLumAt(sx + dx, int(region.bottom) + 3) >= 120;
+                    if (lBright || rBright)
+                        thinLine = true;
+                }
+                if (!thinLine)
+                    continue;
+                if (x < coverWidth / 3)
+                    leftBorderRight = std::max(leftBorderRight, x);
+                else if (x >= (coverWidth * 2) / 3)
+                    rightBorderLeft = std::min(rightBorderLeft, x);
+                const unsigned char br = static_cast<unsigned char>(sc > 0 ? sr / sc : 10);
+                const unsigned char bg = static_cast<unsigned char>(sc > 0 ? sg / sc : 10);
+                const unsigned char bb = static_cast<unsigned char>(sc > 0 ? sb / sc : 10);
+                for (int y = 0; y < coverHeight; ++y) {
+                    const size_t idx = size_t(y) * size_t(coverWidth) + size_t(x);
+                    frameProtectMask[idx] = 1;
+                    if (lum[idx] > 85 && eraseMask[idx]) {
+                        frameRestoreMask[idx] = 1;
+                        frameRestoreRgb[idx * 3 + 0] = br;
+                        frameRestoreRgb[idx * 3 + 1] = bg;
+                        frameRestoreRgb[idx * 3 + 2] = bb;
+                    }
+                }
+            }
+            if (leftBorderRight >= 0) {
+                for (int y = 0; y < coverHeight; ++y)
+                    for (int x = 0; x < leftBorderRight; ++x)
+                        frameProtectMask[size_t(y) * size_t(coverWidth) + size_t(x)] = 1;
+            }
+            if (rightBorderLeft < coverWidth) {
+                for (int y = 0; y < coverHeight; ++y)
+                    for (int x = rightBorderLeft + 1; x < coverWidth; ++x)
+                        frameProtectMask[size_t(y) * size_t(coverWidth) + size_t(x)] = 1;
+            }
+        }
+    }
+
+    // 3. Dilate eraseMask by 2 px so the soft anti-aliased fringe on the outer edge of the halo is
+    //    completely removed and cannot bleed back during boundary-inward inpainting.
+    {
+        for (size_t idx = 0; idx < nPx; ++idx)
+            if (frameProtectMask[idx])
+                eraseMask[idx] = 0;
+        std::vector<unsigned char> dilated = eraseMask;
+        for (int y = 0; y < coverHeight; ++y)
+            for (int x = 0; x < coverWidth; ++x) {
+                if (!eraseMask[size_t(y) * size_t(coverWidth) + size_t(x)])
+                    continue;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    const int ny = y + dy;
+                    if (ny < 0 || ny >= coverHeight)
+                        continue;
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        if (dx * dx + dy * dy > 5)
+                            continue;
+                        const int nx = x + dx;
+                        if (nx < 0 || nx >= coverWidth)
+                            continue;
+                        const size_t ni = size_t(ny) * size_t(coverWidth) + size_t(nx);
+                        if (!frameProtectMask[ni] &&
+                            insideLines(int(region.left) + nx, int(region.top) + ny, lineBandPad))
+                            dilated[ni] = 1;
+                    }
+                }
+            }
+        eraseMask.swap(dilated);
+    }
+
+    std::vector<float> bufR(nPx), bufG(nPx), bufB(nPx);
+    std::vector<unsigned char> known(nPx, 0);
+    std::vector<int> maskedIndices;
+    maskedIndices.reserve(nPx / 2);
+    for (int y = 0; y < coverHeight; ++y) {
+        const int sy = std::clamp(int(region.top) + y, 0, image.height - 1);
+        const auto* row = &image.bgra[size_t(sy) * size_t(image.width) * 4];
+        for (int x = 0; x < coverWidth; ++x) {
+            const size_t idx = size_t(y) * size_t(coverWidth) + size_t(x);
+            const int sx = std::clamp(int(region.left) + x, 0, image.width - 1);
+            const auto* p = row + size_t(sx) * 4;
+            if (frameRestoreMask[idx]) {
+                bufR[idx] = float(frameRestoreRgb[idx * 3 + 0]);
+                bufG[idx] = float(frameRestoreRgb[idx * 3 + 1]);
+                bufB[idx] = float(frameRestoreRgb[idx * 3 + 2]);
+                known[idx] = 1;
+            } else {
+                bufB[idx] = float(p[0]);
+                bufG[idx] = float(p[1]);
+                bufR[idx] = float(p[2]);
+                if (eraseMask[idx])
+                    maskedIndices.push_back(int(idx));
+                else
+                    known[idx] = 1;
+            }
+        }
+    }
+    if (maskedIndices.empty())
+        return std::vector<unsigned char>(nPx * 4, 0);
+
+    // 4. Boundary-inward onion-peel BFS initialization from known clean background pixels.
+    {
+        std::vector<unsigned char> queued(nPx, 0);
+        std::vector<int> wave, nextWave;
+        wave.reserve(maskedIndices.size());
+        nextWave.reserve(maskedIndices.size());
+        for (int idx : maskedIndices) {
+            const int cx = idx % coverWidth, cy = idx / coverWidth;
+            bool touchesKnown = false;
+            for (int d = 0; d < 4; ++d) {
+                const int nx = cx + kDx[d], ny = cy + kDy[d];
+                if (nx >= 0 && nx < coverWidth && ny >= 0 && ny < coverHeight &&
+                    known[size_t(ny) * size_t(coverWidth) + size_t(nx)]) {
+                    touchesKnown = true;
+                    break;
+                }
+            }
+            if (touchesKnown) {
+                wave.push_back(idx);
+                queued[size_t(idx)] = 1;
+            }
+        }
+        while (!wave.empty()) {
+            nextWave.clear();
+            for (int idx : wave) {
+                const int cx = idx % coverWidth, cy = idx / coverWidth;
+                float sr = 0.f, sg = 0.f, sb = 0.f, sw = 0.f;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int ny = cy + dy;
+                    if (ny < 0 || ny >= coverHeight)
+                        continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (!dx && !dy)
+                            continue;
+                        const int nx = cx + dx;
+                        if (nx < 0 || nx >= coverWidth)
+                            continue;
+                        const size_t ni = size_t(ny) * size_t(coverWidth) + size_t(nx);
+                        if (!known[ni])
+                            continue;
+                        const float w = (dx == 0 || dy == 0) ? 2.f : 1.f;
+                        sr += bufR[ni] * w;
+                        sg += bufG[ni] * w;
+                        sb += bufB[ni] * w;
+                        sw += w;
+                    }
+                }
+                if (sw > 0.f) {
+                    bufR[size_t(idx)] = sr / sw;
+                    bufG[size_t(idx)] = sg / sw;
+                    bufB[size_t(idx)] = sb / sw;
+                }
+            }
+            for (int idx : wave)
+                known[size_t(idx)] = 1;
+            for (int idx : wave) {
+                const int cx = idx % coverWidth, cy = idx / coverWidth;
+                for (int d = 0; d < 4; ++d) {
+                    const int nx = cx + kDx[d], ny = cy + kDy[d];
+                    if (nx < 0 || nx >= coverWidth || ny < 0 || ny >= coverHeight)
+                        continue;
+                    const int ni = ny * coverWidth + nx;
+                    if (eraseMask[size_t(ni)] && !known[size_t(ni)] && !queued[size_t(ni)]) {
+                        queued[size_t(ni)] = 1;
+                        nextWave.push_back(ni);
+                    }
+                }
+            }
+            wave.swap(nextWave);
+        }
+    }
+
+    // 5. Alternating SOR harmonic relaxation strictly inside eraseMask to remove any peel seams.
+    constexpr float kOmega = 1.60f;
+    for (int iter = 0; iter < 28; ++iter) {
+        const bool rev = (iter & 1) != 0;
+        const size_t count = maskedIndices.size();
+        for (size_t k = 0; k < count; ++k) {
+            const int idx = maskedIndices[rev ? (count - 1 - k) : k];
+            const int cx = idx % coverWidth, cy = idx / coverWidth;
+            float sr = 0.f, sg = 0.f, sb = 0.f;
+            int cnt = 0;
+            if (cx > 0) {
+                const size_t ni = size_t(idx - 1);
+                sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+            }
+            if (cx + 1 < coverWidth) {
+                const size_t ni = size_t(idx + 1);
+                sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+            }
+            if (cy > 0) {
+                const size_t ni = size_t(idx - coverWidth);
+                sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+            }
+            if (cy + 1 < coverHeight) {
+                const size_t ni = size_t(idx + coverWidth);
+                sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+            }
+            if (cnt > 0) {
+                const float inv = 1.f / float(cnt);
+                bufR[size_t(idx)] = std::clamp(bufR[size_t(idx)] + kOmega * (sr * inv - bufR[size_t(idx)]), 0.f, 255.f);
+                bufG[size_t(idx)] = std::clamp(bufG[size_t(idx)] + kOmega * (sg * inv - bufG[size_t(idx)]), 0.f, 255.f);
+                bufB[size_t(idx)] = std::clamp(bufB[size_t(idx)] + kOmega * (sb * inv - bufB[size_t(idx)]), 0.f, 255.f);
+            }
+        }
+    }
+
+    std::vector<unsigned char> cover(nPx * 4, 0);
+    for (int idx : maskedIndices) {
+        auto* p = &cover[size_t(idx) * 4];
+        p[0] = static_cast<unsigned char>(std::clamp(int(bufB[size_t(idx)] + .5f), 0, 255));
+        p[1] = static_cast<unsigned char>(std::clamp(int(bufG[size_t(idx)] + .5f), 0, 255));
+        p[2] = static_cast<unsigned char>(std::clamp(int(bufR[size_t(idx)] + .5f), 0, 255));
+        p[3] = 255;
+    }
+    for (size_t idx = 0; idx < nPx; ++idx) {
+        if (!frameRestoreMask[idx])
+            continue;
+        auto* p = &cover[idx * 4];
+        p[0] = frameRestoreRgb[idx * 3 + 2];
+        p[1] = frameRestoreRgb[idx * 3 + 1];
+        p[2] = frameRestoreRgb[idx * 3 + 0];
+        p[3] = 255;
+    }
+    return cover;
+}
+
 void RunCoverWorkItems(const Image& image, const std::vector<RECT>& protectedRegions,
                        std::vector<CoverWorkItem>& jobs, std::stop_token stop = {}) {
     if (jobs.empty())
         return;
+    const auto runJob = [&](CoverWorkItem& job) {
+        if (job.halo.kind != TextHaloKind::None)
+            job.cover = BuildFloatingHaloCover(image, job.region, job.source, *job.detectedLines,
+                                               job.halo, protectedRegions);
+        else
+            job.cover = BuildRegionCover(image, job.region, job.surfaceRef, job.source, *job.detectedLines,
+                                         job.obb, job.tiltedObb, job.isColumn, job.grow, job.detectedHeight,
+                                         job.textColor, protectedRegions);
+    };
     const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency() / 2);
     const size_t workers = jobs.size() >= 4 ? std::min<size_t>({jobs.size(), size_t(4), hw}) : 1;
     if (workers <= 1) {
         for (auto& job : jobs) {
             if (stop.stop_requested())
                 break;
-            job.cover = BuildRegionCover(image, job.region, job.surfaceRef, job.source, *job.detectedLines,
-                                         job.obb, job.tiltedObb, job.isColumn, job.grow, job.detectedHeight,
-                                         job.textColor, protectedRegions);
+            runJob(job);
         }
         return;
     }
@@ -1973,10 +2634,7 @@ void RunCoverWorkItems(const Image& image, const std::vector<RECT>& protectedReg
                 const size_t idx = next.fetch_add(1);
                 if (idx >= jobs.size())
                     return;
-                auto& job = jobs[idx];
-                job.cover = BuildRegionCover(image, job.region, job.surfaceRef, job.source, *job.detectedLines,
-                                             job.obb, job.tiltedObb, job.isColumn, job.grow, job.detectedHeight,
-                                             job.textColor, protectedRegions);
+                runJob(jobs[idx]);
             }
         }));
     }
@@ -1998,6 +2656,7 @@ PrecomputedCovers PrecomputeLayoutCovers(const std::vector<TextRegion>& regions,
     std::vector<float> lineHeights(n);
     std::vector<std::optional<COLORREF>> surfaceColors(n);
     std::vector<std::optional<COLORREF>> textColors(n);
+    std::vector<TextHaloInfo> halos(n);
     std::vector<bool> columns(n, false);
     std::vector<RECT> allProtected = protectedRegions;
     allProtected.reserve(protectedRegions.size() + n);
@@ -2014,6 +2673,8 @@ PrecomputedCovers PrecomputeLayoutCovers(const std::vector<TextRegion>& regions,
         auto pixels = InspectTextPixels(image, clipped);
         lineHeights[i] = r.lineHeight;
         const bool tiltedObb = r.obb.valid() && std::abs(r.obb.angleDeg) > 4.f;
+        if (!tiltedObb)
+            halos[i] = AnalyzeRegionHalo(image, r.lines, clipped);
         if (!tiltedObb && IsVerticalSource(r.lines, clipped)) {
             columns[i] = true;
             std::vector<float> widths;
@@ -2024,6 +2685,10 @@ PrecomputedCovers PrecomputeLayoutCovers(const std::vector<TextRegion>& regions,
                 widths.push_back(float(Width(clipped)));
             std::sort(widths.begin(), widths.end());
             lineHeights[i] = std::max(1.f, widths[widths.size() / 2]);
+            if (halos[i].kind != TextHaloKind::None && halos[i].coreWidthEstimate > 0.f) {
+                const float rawW = lineHeights[i];
+                lineHeights[i] = std::clamp(halos[i].coreWidthEstimate + 2.f, rawW * .68f, rawW * .94f);
+            }
         } else if (tiltedObb) {
             lineHeights[i] = std::max(8.f, r.obb.height);
         }
@@ -2033,7 +2698,10 @@ PrecomputedCovers PrecomputeLayoutCovers(const std::vector<TextRegion>& regions,
             pixels.lineHeight <= lineHeights[i] * .95f && !AnalyzeText(r.text).cjk) {
             lineHeights[i] = pixels.lineHeight;
         }
-        textColors[i] = pixels.color;
+        if (halos[i].kind != TextHaloKind::None)
+            textColors[i] = halos[i].coreColor;
+        else
+            textColors[i] = pixels.color;
         surfaceColors[i] = pixels.background;
     }
     // Same peer text-color harmonization as LayoutPositioned so precomputed glyph colors match.
@@ -2078,7 +2746,8 @@ PrecomputedCovers PrecomputeLayoutCovers(const std::vector<TextRegion>& regions,
         }
         std::vector<std::optional<COLORREF>> harmonized = textColors;
         for (size_t i = 0; i < n; ++i) {
-            if (!Valid(sources[i]) || !textColors[i].has_value() || regions[i].text.empty())
+            if (!Valid(sources[i]) || !textColors[i].has_value() || regions[i].text.empty() ||
+                halos[i].kind != TextHaloKind::None)
                 continue;
             const COLORREF ci = *textColors[i];
             const int bgLumI = lum(resolvedBg[i]);
@@ -2142,12 +2811,28 @@ PrecomputedCovers PrecomputeLayoutCovers(const std::vector<TextRegion>& regions,
         const COLORREF itemBg = surfaceColors[i].value_or(AnalyzeBackground(image, source).color);
         const int grow = std::max(columns[i] ? 2 : 4,
                                   int(std::ceil((detectedHeight > 0 ? detectedHeight : 12.f) * .12f)));
-        const int lineGrow = columns[i] ? 2 : std::min(4, grow);
+        if (halos[i].kind != TextHaloKind::None) {
+            const int haloPad = std::clamp(int(std::ceil(halos[i].haloRadius)) + 4, 6, 14);
+            const RECT padded = ComputePaddedCoverRect(source, haloPad, source, true, image, allProtected);
+            if (Valid(padded))
+                jobs.push_back({i, 0, padded, source, itemBg, &r.lines, r.obb, false, columns[i],
+                                halos[i], grow, detectedHeight, textColors[i], {}});
+            continue;
+        }
+        const int surfLumPre =
+            (GetRValue(itemBg) * 30 + GetGValue(itemBg) * 59 + GetBValue(itemBg) * 11) / 100;
+        const int glyphLumPre = textColors[i].has_value()
+                                    ? (GetRValue(*textColors[i]) * 30 + GetGValue(*textColors[i]) * 59 +
+                                       GetBValue(*textColors[i]) * 11) /
+                                          100
+                                    : 0;
+        const int lineGrow =
+            columns[i] ? ((surfLumPre < 95 && glyphLumPre >= 190) ? 7 : 2) : std::min(4, grow);
         for (const RECT& line : r.lines) {
             if (!Valid(line))
                 continue;
             RECT coverTarget = line;
-            if (columns[i] && surfaceColors[i].has_value() && Width(line) >= 12) {
+            if (columns[i] && surfaceColors[i].has_value() && !halos[i].complexBackground && Width(line) >= 12) {
                 const COLORREF sbg = *surfaceColors[i];
                 const int sbr = GetRValue(sbg), sbgG = GetGValue(sbg), sbb = GetBValue(sbg);
                 const int maxRuby = std::clamp(int(Width(line) * 2 / 3), 6, 18);
@@ -2198,8 +2883,8 @@ PrecomputedCovers PrecomputeLayoutCovers(const std::vector<TextRegion>& regions,
                 (!columns[i] && r.lines.size() >= 2)
                     ? InspectTextPixels(image, coverTarget).background.value_or(AnalyzeBackground(image, padded).color)
                     : itemBg;
-            jobs.push_back({i, 0, padded, source, localSurface, &r.lines, r.obb, false, columns[i], grow,
-                            detectedHeight, textColors[i], {}});
+            jobs.push_back({i, 0, padded, source, localSurface, &r.lines, r.obb, false, columns[i],
+                            halos[i], grow, detectedHeight, textColors[i], {}});
         }
     }
     RunCoverWorkItems(image, allProtected, jobs, stop);
@@ -2209,8 +2894,8 @@ PrecomputedCovers PrecomputeLayoutCovers(const std::vector<TextRegion>& regions,
             continue;
         result.entries.push_back({job.region, job.source, job.surfaceRef,
                                   job.textColor.value_or(RGB(0, 0, 0)), job.textColor.has_value(),
-                                  job.isColumn, job.tiltedObb, job.grow, job.detectedLines->size(),
-                                  std::move(job.cover)});
+                                  job.isColumn, job.tiltedObb, job.halo.kind, job.grow,
+                                  job.detectedLines->size(), std::move(job.cover)});
     }
     return result;
 }
@@ -2238,6 +2923,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
     std::vector<float> coreHeights(segments.size());
     std::vector<std::optional<COLORREF>> surfaceColors(segments.size());
     std::vector<std::optional<COLORREF>> textColors(segments.size());
+    std::vector<TextHaloInfo> halos(segments.size());
     std::vector<bool> columns(segments.size());
     const RECT bounds{0, 0, image.width, image.height};
     const float scale = dpi / 96.f;
@@ -2340,6 +3026,8 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         output[i].obb = s.obb;
         lineHeights[i] = s.sourceLineHeight;
         const bool tiltedObb = s.obb.valid() && std::abs(s.obb.angleDeg) > 4.f;
+        if (!tiltedObb)
+            halos[i] = AnalyzeRegionHalo(image, s.sourceLines, clipped);
         // A vertical column carries its run length in the band and its glyph size in the strip width. The
         // glyph size is what the face follows, so the column takes its own measurement: one strip, or the
         // median strip of a balloon that wraps across several of them.
@@ -2353,6 +3041,10 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 widths.push_back(float(Width(clipped)));
             std::sort(widths.begin(), widths.end());
             lineHeights[i] = std::max(1.f, widths[widths.size() / 2]);
+            if (halos[i].kind != TextHaloKind::None && halos[i].coreWidthEstimate > 0.f) {
+                const float rawW = lineHeights[i];
+                lineHeights[i] = std::clamp(halos[i].coreWidthEstimate + 2.f, rawW * .68f, rawW * .94f);
+            }
         } else if (tiltedObb) {
             lineHeights[i] = std::max(8.f, s.obb.height);
         }
@@ -2373,11 +3065,34 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             // it means the pixel pass lost the row and the detector band stands.
             lineHeights[i] = pixels.lineHeight;
         }
-        if (settings.matchTextColor)
-            output[i].sourceColor = pixels.color;
+        if (halos[i].kind != TextHaloKind::None) {
+            COLORREF coreC = halos[i].coreColor;
+            COLORREF haloC = halos[i].haloColor;
+            const int coreL = (GetRValue(coreC) * 30 + GetGValue(coreC) * 59 + GetBValue(coreC) * 11) / 100;
+            const int haloL = (GetRValue(haloC) * 30 + GetGValue(haloC) * 59 + GetBValue(haloC) * 11) / 100;
+            if (halos[i].kind == TextHaloKind::DarkCoreLightHalo) {
+                if (coreL < 55)
+                    coreC = RGB(12, 12, 12);
+                if (haloL >= 215)
+                    haloC = RGB(255, 255, 255);
+            } else {
+                if (coreL > 200)
+                    coreC = RGB(252, 252, 252);
+                if (haloL <= 45)
+                    haloC = RGB(12, 12, 12);
+            }
+            textColors[i] = coreC;
+            if (settings.matchTextColor) {
+                output[i].sourceColor = coreC;
+                output[i].sourceOutlineColor = haloC;
+            }
+        } else {
+            if (settings.matchTextColor)
+                output[i].sourceColor = pixels.color;
+            textColors[i] = pixels.color;
+        }
         output[i].bold = false;
         coreHeights[i] = pixels.xHeight;
-        textColors[i] = pixels.color;
         surfaceColors[i] = pixels.background;
         output[i].sourceRect = clipped;
         protectedRegions.push_back(clipped);
@@ -2432,7 +3147,8 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
         }
         std::vector<std::optional<COLORREF>> harmonized = textColors;
         for (size_t i = 0; i < output.size(); ++i) {
-            if (output[i].suppressed || !Valid(output[i].sourceRect) || !textColors[i].has_value())
+            if (output[i].suppressed || !Valid(output[i].sourceRect) || !textColors[i].has_value() ||
+                halos[i].kind != TextHaloKind::None)
                 continue;
             if (segments[i].translated.empty() && segments[i].original.empty())
                 continue;
@@ -2484,10 +3200,31 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
             }
         }
         for (size_t i = 0; i < output.size(); ++i) {
-            if (harmonized[i].has_value()) {
+            if (harmonized[i].has_value() && halos[i].kind == TextHaloKind::None) {
                 textColors[i] = harmonized[i];
                 if (settings.matchTextColor)
                     output[i].sourceColor = harmonized[i];
+            }
+        }
+        // Absorbed furigana strips (cover-only entries from uncoveredLines) sitting beside a haloed
+        // vertical region inherit its halo profile so their white outlines erase completely.
+        for (size_t i = 0; i < output.size(); ++i) {
+            if (output[i].suppressed || !Valid(output[i].sourceRect) || halos[i].kind != TextHaloKind::None)
+                continue;
+            if (!segments[i].original.empty() || !segments[i].translated.empty())
+                continue;
+            const RECT ri = output[i].sourceRect;
+            for (size_t j = 0; j < output.size(); ++j) {
+                if (i == j || output[j].suppressed || !Valid(output[j].sourceRect) ||
+                    !columns[j] || halos[j].kind == TextHaloKind::None)
+                    continue;
+                const RECT rj = output[j].sourceRect;
+                const LONG hGap = std::max(ri.left - rj.right, rj.left - ri.right);
+                const LONG vOv = std::min(ri.bottom, rj.bottom) - std::max(ri.top, rj.top);
+                if (hGap <= 20 && vOv > 0) {
+                    halos[i] = halos[j];
+                    break;
+                }
             }
         }
     }
@@ -3220,7 +3957,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                             if (EqualRect(&e.padded, &padded) && EqualRect(&e.source, &source) &&
                                 e.surfaceRef == localSurface && e.hasGlyphColor == hasGlyph &&
                                 (!hasGlyph || e.glyphColor == glyph) && e.isColumn == columns[i] &&
-                                e.tiltedObb == tiltedObb && e.grow == grow &&
+                                e.tiltedObb == tiltedObb && e.haloKind == halos[i].kind && e.grow == grow &&
                                 e.lineCount == item.detectedLines.size()) {
                                 block.cover = e.cover;
                                 break;
@@ -3234,19 +3971,33 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     const size_t eraseIdx = item.eraseLines.size();
                     item.eraseLines.push_back(std::move(block));
                     pendingCovers.push_back({i, eraseIdx, padded, source, localSurface, &item.detectedLines,
-                                             item.obb, tiltedObb, columns[i], grow, detectedHeight,
+                                             item.obb, tiltedObb, columns[i], halos[i], grow, detectedHeight,
                                              textColors[i], {}});
                 }
             };
-            if (!tiltedObb && !item.detectedLines.empty()) {
-                const int lineGrow = columns[i] ? 2 : std::min(4, grow);
+            if (!tiltedObb && halos[i].kind != TextHaloKind::None) {
+                const int haloPad = std::clamp(int(std::ceil(halos[i].haloRadius)) + 4, 6, 14);
+                addCoverBlock(source, haloPad);
+            } else if (!tiltedObb && !item.detectedLines.empty()) {
+                const int surfLumCov =
+                    (GetRValue(item.background) * 30 + GetGValue(item.background) * 59 +
+                     GetBValue(item.background) * 11) /
+                    100;
+                const int glyphLumCov = textColors[i].has_value()
+                                            ? (GetRValue(*textColors[i]) * 30 + GetGValue(*textColors[i]) * 59 +
+                                               GetBValue(*textColors[i]) * 11) /
+                                                  100
+                                            : 0;
+                const int lineGrow =
+                    columns[i] ? ((surfLumCov < 95 && glyphLumCov >= 190) ? 7 : 2) : std::min(4, grow);
                 for (const RECT& line : item.detectedLines) {
                     if (!Valid(line))
                         continue;
                     RECT coverTarget = line;
                     // For vertical manga columns inside a uniform speech bubble, gently reach right
                     // to absorb narrow attached furigana (ruby) without crossing any bubble wall.
-                    if (columns[i] && !coverOnly && surfaceColors[i].has_value() && Width(line) >= 12) {
+                    if (columns[i] && !coverOnly && surfaceColors[i].has_value() &&
+                        !halos[i].complexBackground && Width(line) >= 12) {
                         const COLORREF sbg = *surfaceColors[i];
                         const int sbr = GetRValue(sbg), sbgG = GetGValue(sbg), sbb = GetBValue(sbg);
                         const int maxRuby = std::clamp(int(Width(line) * 2 / 3), 6, 18);
@@ -4306,8 +5057,23 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     caps[k] = room(pitch, k);
                 // Choose a centered contiguous subset of columns when fewer than K strips are needed
                 // so speech bubbles remain symmetrically balanced rather than hugging one side.
+                // On floating/haloed text over complex or dark artwork, spread across available columns
+                // so outer erased strips do not remain exposed as blank patches.
+                const int colBgLum = (GetRValue(item.background) * 30 + GetGValue(item.background) * 59 +
+                                      GetBValue(item.background) * 11) /
+                                     100;
+                const int colFgLum = textColors[i].has_value()
+                                         ? (GetRValue(*textColors[i]) * 30 + GetGValue(*textColors[i]) * 59 +
+                                            GetBValue(*textColors[i]) * 11) /
+                                               100
+                                         : 0;
+                const bool floatingSpread =
+                    halos[i].kind != TextHaloKind::None || halos[i].complexBackground ||
+                    (colBgLum < 95 && colFgLum >= 190);
+                const size_t minCols =
+                    floatingSpread ? std::min(K, std::max<size_t>(1, (N + 1) / 4)) : size_t(1);
                 size_t bestStart = 0, bestEnd = K;
-                for (size_t c = 1; c <= K; ++c) {
+                for (size_t c = minCols; c <= K; ++c) {
                     const size_t start = (K - c) / 2;
                     const size_t end = start + c;
                     size_t sumCap = 0;
@@ -4434,6 +5200,26 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     }
                 }
             }
+            bool topAlignedBlock = false;
+            LONG sharedTop = source.top;
+            if (prep.strips.size() >= 2) {
+                LONG minStripTop = prep.strips.front().top, maxStripTop = prep.strips.front().top;
+                LONG minStripBot = prep.strips.front().bottom, maxStripBot = prep.strips.front().bottom;
+                for (const auto& st : prep.strips) {
+                    minStripTop = std::min(minStripTop, st.top);
+                    maxStripTop = std::max(maxStripTop, st.top);
+                    minStripBot = std::min(minStripBot, st.bottom);
+                    maxStripBot = std::max(maxStripBot, st.bottom);
+                }
+                const LONG topTol = std::max<LONG>(8, LONG(prep.detectedHeight * .45f));
+                const LONG botSpread = maxStripBot - minStripBot;
+                if ((maxStripTop - minStripTop) <= topTol &&
+                    (botSpread >= std::max<LONG>(10, LONG(prep.detectedHeight * .45f)) ||
+                     halos[i].kind != TextHaloKind::None || halos[i].complexBackground)) {
+                    topAlignedBlock = true;
+                    sharedTop = minStripTop;
+                }
+            }
             size_t at = 0;
             float contentBottom = float(source.top);
             std::wstring logicalAll;
@@ -4468,10 +5254,13 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 const float colH = float(actualCount) * pitch;
                 const float spanTop = float(prep.stripTops[k]);
                 const float spanBottom = float(prep.stripBottoms[k]);
-                const float centeredTop =
-                    std::clamp(.5f * (spanTop + spanBottom - colH), spanTop, std::max(spanTop, spanBottom - colH));
-                columnText.rect = RECT{strip.left, LONG(std::lround(centeredTop)), strip.right,
-                                       LONG(std::lround(centeredTop + colH))};
+                const float placedTop =
+                    topAlignedBlock
+                        ? std::clamp(float(sharedTop), spanTop, std::max(spanTop, spanBottom - colH))
+                        : std::clamp(.5f * (spanTop + spanBottom - colH), spanTop,
+                                     std::max(spanTop, spanBottom - colH));
+                columnText.rect = RECT{strip.left, LONG(std::lround(placedTop)), strip.right,
+                                       LONG(std::lround(placedTop + colH))};
                 columnText.text = columnLogical;
                 columnText.layoutText = body;
                 logicalAll += columnLogical;
@@ -4482,7 +5271,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 if (!item.layout)
                     item.layout = columnText.layout;
                 item.lineHeight = pitch;
-                contentBottom = std::max(contentBottom, centeredTop + colH);
+                contentBottom = std::max(contentBottom, placedTop + colH);
                 item.columnTexts.push_back(std::move(columnText));
             }
             item.text = std::move(logicalAll);
@@ -4856,6 +5645,30 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 layoutItem(i, finalSizes[i], false);
         }
     }
+    if (settings.matchTextColor) {
+        for (size_t i = 0; i < output.size(); ++i) {
+            auto& item = output[i];
+            if (!preps[i].active || item.suppressed || item.fontSize <= 0.f)
+                continue;
+            if (halos[i].kind != TextHaloKind::None && item.sourceOutlineColor.has_value()) {
+                item.sourceOutlineWidth =
+                    std::clamp(std::max(item.fontSize * .13f, halos[i].haloRadius * .62f), 2.2f, 4.6f);
+            } else if (columns[i] && halos[i].complexBackground && textColors[i].has_value()) {
+                const COLORREF tc = *textColors[i];
+                const int tcLum = (GetRValue(tc) * 30 + GetGValue(tc) * 59 + GetBValue(tc) * 11) / 100;
+                const int bgLum = (GetRValue(item.background) * 30 + GetGValue(item.background) * 59 +
+                                   GetBValue(item.background) * 11) /
+                                  100;
+                if (tcLum >= 195 && bgLum < 95) {
+                    item.sourceOutlineColor = RGB(12, 12, 12);
+                    item.sourceOutlineWidth = std::clamp(item.fontSize * .10f, 1.8f, 3.0f);
+                } else if (tcLum < 80 && bgLum >= 180) {
+                    item.sourceOutlineColor = RGB(255, 255, 255);
+                    item.sourceOutlineWidth = std::clamp(item.fontSize * .10f, 1.8f, 3.0f);
+                }
+            }
+        }
+    }
     return output;
 }
 COLORREF ReadableTextColor(COLORREF preferred, COLORREF background, bool preservePolarity) {
@@ -5135,8 +5948,11 @@ void DrawPositioned(ID2D1RenderTarget* target, const std::vector<PositionedText>
             }
             measured = RGB(int(sums[0] / count), int(sums[1] / count), int(sums[2] / count));
         }
+        const bool hasSourceHalo = item.sourceOutlineColor.has_value() && item.sourceOutlineWidth > 0.f;
         const COLORREF textFill =
-            ReadableTextColor(item.sourceColor.value_or(textColor), measured, item.sourceColor.has_value());
+            hasSourceHalo
+                ? ReadableTextColor(item.sourceColor.value_or(textColor), *item.sourceOutlineColor, true)
+                : ReadableTextColor(item.sourceColor.value_or(textColor), measured, item.sourceColor.has_value());
         brush->SetColor(color(textFill));
         // The inverse mode derives the rim from the rendered face colour, exactly as the reading
         // panel does, so the outline keeps its contrast on a dark cover as well as a light one.
@@ -5157,21 +5973,23 @@ void DrawPositioned(ID2D1RenderTarget* target, const std::vector<PositionedText>
         const COLORREF shadedSurface =
             RGB(int(GetRValue(measured) * .45f), int(GetGValue(measured) * .45f),
                 int(GetBValue(measured) * .45f));
-        COLORREF rimColor = settings.outlineColor;
-        if (settings.outlineColorMode == 1) {
-            if (surfLum >= 140.f && fillLum < surfLum)
+        COLORREF rimColor = hasSourceHalo ? *item.sourceOutlineColor : settings.outlineColor;
+        if (!hasSourceHalo) {
+            if (settings.outlineColorMode == 1) {
+                if (surfLum >= 140.f && fillLum < surfLum)
+                    rimColor = measured;
+                else if (vibrantLightTextSurface)
+                    rimColor = shadedSurface;
+                else
+                    rimColor = RGB(255 - GetRValue(textFill), 255 - GetGValue(textFill),
+                                   255 - GetBValue(textFill));
+            } else if (settings.matchTextColor && item.sourceColor.has_value() &&
+                       settings.outlineColor == RGB(0, 0, 0) && surfLum >= 140.f && fillLum < surfLum) {
                 rimColor = measured;
-            else if (vibrantLightTextSurface)
+            } else if (settings.matchTextColor && item.sourceColor.has_value() &&
+                       settings.outlineColor == RGB(0, 0, 0) && vibrantLightTextSurface) {
                 rimColor = shadedSurface;
-            else
-                rimColor = RGB(255 - GetRValue(textFill), 255 - GetGValue(textFill),
-                               255 - GetBValue(textFill));
-        } else if (settings.matchTextColor && item.sourceColor.has_value() &&
-                   settings.outlineColor == RGB(0, 0, 0) && surfLum >= 140.f && fillLum < surfLum) {
-            rimColor = measured;
-        } else if (settings.matchTextColor && item.sourceColor.has_value() &&
-                   settings.outlineColor == RGB(0, 0, 0) && vibrantLightTextSurface) {
-            rimColor = shadedSurface;
+            }
         }
         rimBrush->SetColor(color(rimColor));
         // The clip keeps the replacement on its surface while honouring the overhang the fit search
@@ -5184,30 +6002,63 @@ void DrawPositioned(ID2D1RenderTarget* target, const std::vector<PositionedText>
             const D2D1_POINT_2F center = D2D1::Point2F(item.obb.centerX, item.obb.centerY);
             target->SetTransform(D2D1::Matrix3x2F::Rotation(item.obb.angleDeg, center) * prevTransform);
         }
-        target->PushAxisAlignedClip(PositionedClipRect(item),
+        const float scale = dpi / 96.f;
+        const float effectiveStroke =
+            hasSourceHalo ? std::max(settings.outlineWidth * scale, item.sourceOutlineWidth * scale)
+                          : (settings.outlineWidth * scale);
+        D2D1_RECT_F clip = PositionedClipRect(item);
+        if (hasSourceHalo) {
+            const float clipExpand = std::ceil(effectiveStroke) + 2.f;
+            clip.left -= clipExpand;
+            clip.top -= clipExpand;
+            clip.right += clipExpand;
+            clip.bottom += clipExpand;
+        }
+        target->PushAxisAlignedClip(clip,
                                     rotated ? D2D1_ANTIALIAS_MODE_PER_PRIMITIVE : D2D1_ANTIALIAS_MODE_ALIASED);
         // The rim renderer strokes the glyph outline before filling it. This path used to call
         // DrawTextLayout, whose fill-only painting left the configured outline unused.
-        const float scale = dpi / 96.f;
-        auto renderer = [&] {
+        const int rimStyle = hasSourceHalo ? 0 : settings.outlineStyle;
+        auto renderer = [&](RimPass pass = RimPass::Combined) {
             return CreateRimRenderer(target, factory.Get(), brush.Get(), rimBrush.Get(),
-                                     settings.outlineWidth * scale, settings.outlineStyle, scale);
+                                     effectiveStroke, rimStyle, scale, pass);
         };
+        const bool twoPassHalo = hasSourceHalo && effectiveStroke >= 1.5f;
         if (!item.columnTexts.empty()) {
             // One strip per column: each layout owns the source strip it replaces, so a spoken line
             // reads down the balloon exactly where the original columns stood.
-            for (const auto& column : item.columnTexts) {
-                if (!column.layout)
-                    continue;
-                const auto strip = rect(column.rect);
-                auto rim = renderer();
-                CheckHR(column.layout->Draw(nullptr, rim.Get(), strip.left, strip.top - item.scroll),
-                        "layout");
+            if (twoPassHalo) {
+                for (RimPass pass : {RimPass::StrokeOnly, RimPass::FillOnly}) {
+                    for (const auto& column : item.columnTexts) {
+                        if (!column.layout)
+                            continue;
+                        const auto strip = rect(column.rect);
+                        auto rim = renderer(pass);
+                        CheckHR(column.layout->Draw(nullptr, rim.Get(), strip.left, strip.top - item.scroll),
+                                "layout");
+                    }
+                }
+            } else {
+                for (const auto& column : item.columnTexts) {
+                    if (!column.layout)
+                        continue;
+                    const auto strip = rect(column.rect);
+                    auto rim = renderer();
+                    CheckHR(column.layout->Draw(nullptr, rim.Get(), strip.left, strip.top - item.scroll),
+                            "layout");
+                }
             }
         } else {
             const D2D1_POINT_2F origin = PositionedDrawOrigin(item);
-            auto rim = renderer();
-            CheckHR(item.layout->Draw(nullptr, rim.Get(), origin.x, origin.y), "layout");
+            if (twoPassHalo) {
+                for (RimPass pass : {RimPass::StrokeOnly, RimPass::FillOnly}) {
+                    auto rim = renderer(pass);
+                    CheckHR(item.layout->Draw(nullptr, rim.Get(), origin.x, origin.y), "layout");
+                }
+            } else {
+                auto rim = renderer();
+                CheckHR(item.layout->Draw(nullptr, rim.Get(), origin.x, origin.y), "layout");
+            }
         }
         target->PopAxisAlignedClip();
         if (item.overflow) {

@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [ValidateSet('Release', 'Debug')][string]$Configuration = 'Release',
-    [ValidateSet('Visual Studio 18 2026', 'Visual Studio 17 2022')][string]$Generator = 'Visual Studio 18 2026',
+    [ValidateSet('', 'Visual Studio 18 2026', 'Visual Studio 17 2022')][string]$Generator = '',
     [switch]$Package,
     [switch]$Preview,
     [switch]$BootstrapInno,
@@ -16,6 +16,20 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 $buildRoot = Join-Path $projectRoot 'build'
 $appName = '你给我翻译翻译什么叫翻译'
 $appExeName = "$appName.exe"
+function Resolve-VsGenerator {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        $versions = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion 2>$null
+        foreach ($v in @($versions)) {
+            if ($v -match '^18\.') { return 'Visual Studio 18 2026' }
+        }
+        foreach ($v in @($versions)) {
+            if ($v -match '^17\.') { return 'Visual Studio 17 2022' }
+        }
+    }
+    return 'Visual Studio 17 2022'
+}
+if (!$Generator) { $Generator = Resolve-VsGenerator }
 function Invoke-Checked {
     param([string]$Program, [string[]]$ToolArguments)
     & $Program @ToolArguments
@@ -27,7 +41,9 @@ if (!$SkipBuild) {
     Invoke-Checked 'cmake' @('-S', $projectRoot, '-B', $buildRoot, '-G', $Generator, '-A', 'x64')
     Invoke-Checked 'cmake' @('--build', $buildRoot, '--config', $Configuration, '--parallel', '1')
 }
-if (!$SkipTests) { Invoke-Checked 'ctest' @('--test-dir', $buildRoot, '-C', $Configuration, '--output-on-failure') }
+if (!$SkipTests -and (Test-Path -LiteralPath (Join-Path $projectRoot 'tests/CoreTests.cpp')) -and (Test-Path -LiteralPath (Join-Path $buildRoot 'CTestTestfile.cmake'))) {
+    Invoke-Checked 'ctest' @('--test-dir', $buildRoot, '-C', $Configuration, '--output-on-failure')
+}
 $appBinary = Join-Path $buildRoot "$Configuration/$appExeName"
 if (!(Test-Path -LiteralPath $appBinary)) { throw "Application binary missing: $appBinary" }
 $appVersion = (Get-Item -LiteralPath $appBinary).VersionInfo.ProductVersion
@@ -81,6 +97,10 @@ Copy-Item -LiteralPath $appBinary -Destination (Join-Path $stageRoot $appExeName
 Copy-Item -LiteralPath $builtIcon -Destination (Join-Path $stageRoot $iconName)
 Get-ChildItem -LiteralPath (Join-Path $buildRoot 'winui-runtime') | Copy-Item -Destination $stageRoot -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'third_party/nlohmann/LICENSE.MIT') -Destination (Join-Path $stageRoot 'licenses/nlohmann-json-LICENSE.txt')
+$projectLicense = Join-Path $projectRoot 'LICENSE'
+if (Test-Path -LiteralPath $projectLicense) {
+    Copy-Item -LiteralPath $projectLicense -Destination (Join-Path $stageRoot 'licenses/ScreenAITranslator-LICENSE.txt')
+}
 foreach ($name in @('Foundation.1.8.260803002', 'InteractiveExperiences.1.8.260708001', 'WinUI.1.8.260803003')) {
     Copy-Item -LiteralPath (Join-Path $buildRoot "_deps/packages/Microsoft.WindowsAppSDK.$name/license.txt") -Destination (Join-Path $stageRoot "licenses/WindowsAppSDK-$name.txt")
 }

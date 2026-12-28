@@ -461,6 +461,253 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
         const double avgScore = score / double(pending.size());
         if (!(avgScore >= params.minAverage) || !std::isfinite(avgScore))
             continue;
+        // Tightly spaced vertical manga columns with touching white outlines can fuse into a single
+        // wide low-threshold DB blob. Re-threshold the blob's interior probability map to recover the
+        // individual vertical columns before recognition.
+        if (params.threshold <= .20f && pending.size() >= 36) {
+            const double rawImgW = double(r - l + 1) * sx;
+            const double rawImgH = double(b - t + 1) * sy;
+            if (rawImgW >= rawImgH * 0.72 && rawImgW >= 28.0 && rawImgH >= 28.0) {
+                const int bwMap = r - l + 1;
+                const int bhMap = b - t + 1;
+                std::vector<unsigned char> inParent(size_t(bwMap) * size_t(bhMap), 0);
+                for (int idx : pending)
+                    inParent[size_t(idx / w - t) * size_t(bwMap) + size_t(idx % w - l)] = 1;
+                struct SubComp {
+                    int sl{}, sr{}, st{}, sb{};
+                    size_t count{};
+                    double scoreSum{};
+                };
+                std::vector<SubComp> bestSubs;
+                for (float subT : {0.42f, 0.52f, 0.62f, 0.72f, 0.80f}) {
+                    std::vector<unsigned char> subSeen(size_t(bwMap) * size_t(bhMap), 0);
+                    std::vector<SubComp> subs;
+                    std::vector<int> q;
+                    for (int ly = 0; ly < bhMap; ++ly) {
+                        for (int lx = 0; lx < bwMap; ++lx) {
+                            const size_t li = size_t(ly) * size_t(bwMap) + size_t(lx);
+                            if (!inParent[li] || subSeen[li])
+                                continue;
+                            const int gi = (t + ly) * w + (l + lx);
+                            if (!(map[gi] >= subT))
+                                continue;
+                            q.clear();
+                            q.push_back(int(li));
+                            subSeen[li] = 1;
+                            SubComp sc{lx, lx, ly, ly, 0, 0.0};
+                            for (size_t qi = 0; qi < q.size(); ++qi) {
+                                const int cur = q[qi];
+                                const int cx = cur % bwMap, cy = cur / bwMap;
+                                sc.sl = std::min(sc.sl, cx);
+                                sc.sr = std::max(sc.sr, cx);
+                                sc.st = std::min(sc.st, cy);
+                                sc.sb = std::max(sc.sb, cy);
+                                sc.scoreSum += map[(t + cy) * w + (l + cx)];
+                                ++sc.count;
+                                for (int dy = -1; dy <= 1; ++dy) {
+                                    for (int dx = -1; dx <= 1; ++dx) {
+                                        const int nx = cx + dx, ny = cy + dy;
+                                        if (nx < 0 || nx >= bwMap || ny < 0 || ny >= bhMap)
+                                            continue;
+                                        const size_t ni = size_t(ny) * size_t(bwMap) + size_t(nx);
+                                        if (!inParent[ni] || subSeen[ni])
+                                            continue;
+                                        if (map[(t + ny) * w + (l + nx)] >= subT) {
+                                            subSeen[ni] = 1;
+                                            q.push_back(int(ni));
+                                        }
+                                    }
+                                }
+                            }
+                            if (sc.count >= 4 && sc.sb - sc.st >= 1 && sc.sr - sc.sl >= 1)
+                                subs.push_back(sc);
+                        }
+                    }
+                    if (subs.size() < 2)
+                        continue;
+                    // Coalesce vertically stacked fragments belonging to the same X column so a
+                    // character gap inside one vertical column never aborts column separation.
+                    for (bool merged = true; merged;) {
+                        merged = false;
+                        for (size_t ai = 0; ai < subs.size() && !merged; ++ai) {
+                            for (size_t bi = ai + 1; bi < subs.size(); ++bi) {
+                                const int ovX =
+                                    std::min(subs[ai].sr, subs[bi].sr) - std::max(subs[ai].sl, subs[bi].sl) + 1;
+                                const int minW =
+                                    std::min(subs[ai].sr - subs[ai].sl + 1, subs[bi].sr - subs[bi].sl + 1);
+                                const int ovY =
+                                    std::min(subs[ai].sb, subs[bi].sb) - std::max(subs[ai].st, subs[bi].st) + 1;
+                                const int minH =
+                                    std::min(subs[ai].sb - subs[ai].st + 1, subs[bi].sb - subs[bi].st + 1);
+                                if (minW > 0 && ovX * 10 >= minW * 5 && ovY * 10 < minH * 5) {
+                                    subs[ai].sl = std::min(subs[ai].sl, subs[bi].sl);
+                                    subs[ai].sr = std::max(subs[ai].sr, subs[bi].sr);
+                                    subs[ai].st = std::min(subs[ai].st, subs[bi].st);
+                                    subs[ai].sb = std::max(subs[ai].sb, subs[bi].sb);
+                                    subs[ai].count += subs[bi].count;
+                                    subs[ai].scoreSum += subs[bi].scoreSum;
+                                    subs.erase(subs.begin() + bi);
+                                    merged = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    size_t maxCnt = 0;
+                    for (const auto& sc : subs)
+                        maxCnt = std::max(maxCnt, sc.count);
+                    std::erase_if(subs, [&](const SubComp& sc) {
+                        return sc.count * 20 < maxCnt || sc.sb - sc.st + 1 < std::max(3, bhMap / 4);
+                    });
+                    if (subs.size() < 2)
+                        continue;
+                    std::sort(subs.begin(), subs.end(),
+                              [](const SubComp& a, const SubComp& b) { return (a.sl + a.sr) < (b.sl + b.sr); });
+                    size_t tallCnt = 0;
+                    bool separated = true;
+                    bool anyStillWide = false;
+                    int covMinX = bwMap, covMaxX = 0, covMinY = bhMap, covMaxY = 0;
+                    for (size_t si = 0; si < subs.size(); ++si) {
+                        const auto& sc = subs[si];
+                        const double sw = double(sc.sr - sc.sl + 1) * sx;
+                        const double sh = double(sc.sb - sc.st + 1) * sy;
+                        if (sh > sw * 1.15)
+                            ++tallCnt;
+                        if (sw > sh * 0.72)
+                            anyStillWide = true;
+                        covMinX = std::min(covMinX, sc.sl);
+                        covMaxX = std::max(covMaxX, sc.sr);
+                        covMinY = std::min(covMinY, sc.st);
+                        covMaxY = std::max(covMaxY, sc.sb);
+                        if (si > 0) {
+                            const auto& prev = subs[si - 1];
+                            const int ovX = std::min(prev.sr, sc.sr) - std::max(prev.sl, sc.sl) + 1;
+                            const int minW = std::min(prev.sr - prev.sl + 1, sc.sr - sc.sl + 1);
+                            if (ovX > 0 && ovX * 10 > minW * 4)
+                                separated = false;
+                        }
+                    }
+                    if (separated && tallCnt >= 2 && tallCnt * 2 >= subs.size() &&
+                        (covMaxX - covMinX + 1) * 10 >= bwMap * 5 &&
+                        (covMaxY - covMinY + 1) * 10 >= bhMap * 5) {
+                        if (subs.size() > bestSubs.size())
+                            bestSubs = std::move(subs);
+                        if (!anyStillWide)
+                            break;
+                    }
+                }
+                // Fallback for tightly packed vertical columns whose DB map stays high across
+                // inter-column bridges: locate clear valleys in the smoothed column-mean profile.
+                if (bestSubs.size() < 2 && bwMap >= 18 && bhMap >= 16) {
+                    std::vector<float> colProf(size_t(bwMap), 0.f);
+                    for (int lx = 0; lx < bwMap; ++lx) {
+                        float sum = 0.f;
+                        int cnt = 0;
+                        for (int ly = 0; ly < bhMap; ++ly) {
+                            if (inParent[size_t(ly) * size_t(bwMap) + size_t(lx)]) {
+                                sum += map[(t + ly) * w + (l + lx)];
+                                ++cnt;
+                            }
+                        }
+                        colProf[size_t(lx)] = cnt > 0 ? sum / float(bhMap) : 0.f;
+                    }
+                    std::vector<float> sm(size_t(bwMap), 0.f);
+                    for (int lx = 0; lx < bwMap; ++lx) {
+                        const float pL = colProf[size_t(std::max(0, lx - 1))];
+                        const float pM = colProf[size_t(lx)];
+                        const float pR = colProf[size_t(std::min(bwMap - 1, lx + 1))];
+                        sm[size_t(lx)] = (pL + 2.f * pM + pR) * .25f;
+                    }
+                    const int minColSpan = std::max(4, int(std::lround(10.0 / std::max(0.5, sx))));
+                    std::vector<int> cuts;
+                    cuts.push_back(0);
+                    for (int lx = minColSpan; lx + minColSpan < bwMap; ++lx) {
+                        if (sm[size_t(lx)] > sm[size_t(lx - 1)] || sm[size_t(lx)] > sm[size_t(lx + 1)])
+                            continue;
+                        float lPeak = 0.f, rPeak = 0.f;
+                        for (int k = std::max(cuts.back(), lx - minColSpan * 2); k < lx; ++k)
+                            lPeak = std::max(lPeak, sm[size_t(k)]);
+                        for (int k = lx + 1; k <= std::min(bwMap - 1, lx + minColSpan * 2); ++k)
+                            rPeak = std::max(rPeak, sm[size_t(k)]);
+                        const float minPeak = std::min(lPeak, rPeak);
+                        if (minPeak >= 0.25f && sm[size_t(lx)] <= minPeak * 0.78f &&
+                            lx - cuts.back() >= minColSpan) {
+                            cuts.push_back(lx);
+                        }
+                    }
+                    cuts.push_back(bwMap);
+                    if (cuts.size() >= 3) {
+                        std::vector<SubComp> profSubs;
+                        size_t tallCnt = 0;
+                        for (size_t ci = 0; ci + 1 < cuts.size(); ++ci) {
+                            const int x0 = cuts[ci], x1 = cuts[ci + 1];
+                            SubComp sc{x1, x0, bhMap, 0, 0, 0.0};
+                            for (int ly = 0; ly < bhMap; ++ly) {
+                                for (int lx = x0; lx < x1; ++lx) {
+                                    const size_t li = size_t(ly) * size_t(bwMap) + size_t(lx);
+                                    if (!inParent[li])
+                                        continue;
+                                    const float v = map[(t + ly) * w + (l + lx)];
+                                    if (v < 0.22f)
+                                        continue;
+                                    sc.sl = std::min(sc.sl, lx);
+                                    sc.sr = std::max(sc.sr, lx);
+                                    sc.st = std::min(sc.st, ly);
+                                    sc.sb = std::max(sc.sb, ly);
+                                    sc.scoreSum += v;
+                                    ++sc.count;
+                                }
+                            }
+                            if (sc.count >= 6 && sc.sr > sc.sl && sc.sb > sc.st) {
+                                const double sw = double(sc.sr - sc.sl + 1) * sx;
+                                const double sh = double(sc.sb - sc.st + 1) * sy;
+                                if (sh > sw * 1.15)
+                                    ++tallCnt;
+                                profSubs.push_back(sc);
+                            }
+                        }
+                        if (profSubs.size() >= 2 && tallCnt * 2 >= profSubs.size())
+                            bestSubs = std::move(profSubs);
+                    }
+                }
+                if (bestSubs.size() >= 2) {
+                    const float subUnclip = std::max(params.unclip, 1.65f);
+                    std::vector<RECT> subRaw(bestSubs.size());
+                    std::vector<RECT> subRect(bestSubs.size());
+                    for (size_t si = 0; si < bestSubs.size(); ++si) {
+                        const auto& sc = bestSubs[si];
+                        const int gl = l + sc.sl, gr = l + sc.sr, gt = t + sc.st, gb = t + sc.sb;
+                        const float sp =
+                            float(sc.count) * subUnclip / float(2 * ((gr - gl + 1) + (gb - gt + 1)));
+                        RECT rr{std::max(0L, LONG(std::floor((gl - sp) * image.width / w))),
+                                std::max(0L, LONG(std::floor((gt - sp) * image.height / h))),
+                                std::min<LONG>(image.width, LONG(std::ceil((gr + 1 + sp) * image.width / w))),
+                                std::min<LONG>(image.height, LONG(std::ceil((gb + 1 + sp) * image.height / h)))};
+                        RECT rawR{std::clamp<LONG>(LONG(std::floor(double(gl) * image.width / w)), rr.left, rr.right),
+                                  std::clamp<LONG>(LONG(std::floor(double(gt) * image.height / h)), rr.top, rr.bottom),
+                                  std::clamp<LONG>(LONG(std::ceil(double(gr + 1) * image.width / w)), rr.left, rr.right),
+                                  std::clamp<LONG>(LONG(std::ceil(double(gb + 1) * image.height / h)), rr.top, rr.bottom)};
+                        subRect[si] = rr;
+                        subRaw[si] = rawR;
+                    }
+                    for (size_t si = 0; si + 1 < bestSubs.size(); ++si) {
+                        const LONG midX = (subRaw[si].right + subRaw[si + 1].left) / 2;
+                        if (subRect[si].right > midX && midX > subRect[si].left + 3)
+                            subRect[si].right = midX;
+                        if (subRect[si + 1].left < midX && midX < subRect[si + 1].right - 3)
+                            subRect[si + 1].left = midX;
+                    }
+                    for (size_t si = 0; si < bestSubs.size(); ++si) {
+                        if (Width(subRect[si]) >= 3 && Height(subRect[si]) >= 5) {
+                            const int64_t subArea = int64_t(Width(subRect[si])) * int64_t(Height(subRect[si]));
+                            candidates.push_back({subRect[si], subRaw[si], {},
+                                                  bestSubs[si].scoreSum / double(bestSubs[si].count), subArea});
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         // DB's shrunken text mask is expanded along both axes for horizontal text.
         float pad = float(pending.size()) * params.unclip / (2 * ((r - l + 1) + (b - t + 1)));
         RECT rect{LONG(std::floor((l - pad) * image.width / w)),
@@ -3022,6 +3269,118 @@ std::vector<TextLine> RecognizeMangaBundled(const Image& image, std::stop_token 
                                        false, false, 0, vertical);
             auto output = recognizer->Run(pixels, contentWidth, inputHeight, run);
             auto [text, score] = Decode(output, recognizer->alphabet);
+            // If manga_det fused tightly packed vertical columns (e.g. white-outlined text on a
+            // black panel) into a wide box that fails horizontal recognition, split it along
+            // pixel-level foreground projection valleys and recognize each vertical column.
+            if (!obb.valid() && (text.empty() || score < .65f) &&
+                Width(box) >= 32 && Height(box) >= 36 && Width(box) * 10 >= Height(box) * 8) {
+                const int bx0 = std::clamp<int>(box.left, 0, image.width - 1);
+                const int by0 = std::clamp<int>(box.top, 0, image.height - 1);
+                const int bx1 = std::clamp<int>(box.right, bx0 + 1, image.width);
+                const int by1 = std::clamp<int>(box.bottom, by0 + 1, image.height);
+                const int bw = bx1 - bx0, bh = by1 - by0;
+                std::vector<int> ringLums;
+                ringLums.reserve(size_t(bw + bh) * 4);
+                auto lumAt = [&](int sx, int sy) {
+                    sx = std::clamp(sx, 0, image.width - 1);
+                    sy = std::clamp(sy, 0, image.height - 1);
+                    const auto* p = &image.bgra[(size_t(sy) * size_t(image.width) + size_t(sx)) * 4];
+                    return (int(p[2]) * 30 + int(p[1]) * 59 + int(p[0]) * 11) / 100;
+                };
+                for (int x = bx0; x < bx1; ++x) {
+                    ringLums.push_back(lumAt(x, by0 - 2));
+                    ringLums.push_back(lumAt(x, by1 + 1));
+                }
+                for (int y = by0; y < by1; ++y) {
+                    ringLums.push_back(lumAt(bx0 - 2, y));
+                    ringLums.push_back(lumAt(bx1 + 1, y));
+                }
+                std::sort(ringLums.begin(), ringLums.end());
+                const int bgLum = ringLums.empty() ? 0 : ringLums[ringLums.size() / 2];
+                std::vector<float> colInk(size_t(bw), 0.f);
+                for (int x = 0; x < bw; ++x) {
+                    int cnt = 0;
+                    for (int y = 0; y < bh; ++y)
+                        if (std::abs(lumAt(bx0 + x, by0 + y) - bgLum) >= 55)
+                            ++cnt;
+                    colInk[size_t(x)] = float(cnt);
+                }
+                std::vector<float> sm(size_t(bw), 0.f);
+                for (int x = 0; x < bw; ++x) {
+                    const float pL = colInk[size_t(std::max(0, x - 1))];
+                    const float pM = colInk[size_t(x)];
+                    const float pR = colInk[size_t(std::min(bw - 1, x + 1))];
+                    sm[size_t(x)] = (pL + 2.f * pM + pR) * .25f;
+                }
+                const int minStripW = std::max(10, std::min(14, bh / 5));
+                std::vector<int> cuts;
+                cuts.push_back(0);
+                for (int x = minStripW; x + minStripW < bw; ++x) {
+                    if (sm[size_t(x)] > sm[size_t(x - 1)] || sm[size_t(x)] > sm[size_t(x + 1)])
+                        continue;
+                    float lPeak = 0.f, rPeak = 0.f;
+                    for (int k = std::max(cuts.back(), x - 20); k < x; ++k)
+                        lPeak = std::max(lPeak, sm[size_t(k)]);
+                    for (int k = x + 1; k <= std::min(bw - 1, x + 20); ++k)
+                        rPeak = std::max(rPeak, sm[size_t(k)]);
+                    const float minPeak = std::min(lPeak, rPeak);
+                    if (minPeak >= float(bh) * .18f && sm[size_t(x)] <= minPeak * .75f &&
+                        x - cuts.back() >= minStripW) {
+                        cuts.push_back(x);
+                    }
+                }
+                cuts.push_back(bw);
+                if (cuts.size() >= 3) {
+                    std::vector<TextLine> splitLines;
+                    double splitScoreSum = 0.0;
+                    size_t splitGood = 0;
+                    for (size_t ci = 0; ci + 1 < cuts.size(); ++ci) {
+                        const int cx0 = bx0 + cuts[ci];
+                        const int cx1 = bx0 + cuts[ci + 1];
+                        if (cx1 - cx0 < 8)
+                            continue;
+                        int topY = by1, botY = by0;
+                        for (int y = by0; y < by1; ++y) {
+                            int rowHits = 0;
+                            for (int x = cx0; x < cx1; ++x)
+                                if (std::abs(lumAt(x, y) - bgLum) >= 55)
+                                    ++rowHits;
+                            if (rowHits >= 2) {
+                                topY = std::min(topY, y);
+                                botY = std::max(botY, y + 1);
+                            }
+                        }
+                        if (botY - topY < 14)
+                            continue;
+                        RECT stripRect{std::max<LONG>(0, cx0 - 1), std::max<LONG>(0, topY - 2),
+                                       std::min<LONG>(image.width, cx1 + 1),
+                                       std::min<LONG>(image.height, botY + 2)};
+                        if (Height(stripRect) <= Width(stripRect))
+                            continue;
+                        int sContentW = fixedWidth;
+                        if (sContentW <= 0)
+                            sContentW = std::max(
+                                16, int(std::round(48.0 * double(Height(stripRect)) /
+                                                   double(std::max(1, Width(stripRect))))));
+                        if (sContentW > 4096)
+                            continue;
+                        auto sPixels = Tensor(image, stripRect, sContentW, inputHeight, sContentW, false,
+                                              false, false, false, 0, true);
+                        auto sOut = recognizer->Run(sPixels, sContentW, inputHeight, run);
+                        auto [sText, sScore] = Decode(sOut, recognizer->alphabet);
+                        if (!sText.empty() && sScore >= .55f) {
+                            splitScoreSum += sScore;
+                            ++splitGood;
+                            splitLines.push_back({stripRect, std::move(sText), sScore, {}});
+                        }
+                    }
+                    if (splitGood >= 2 && splitScoreSum / double(splitGood) >= .70) {
+                        for (auto& sl : splitLines)
+                            lines.push_back(std::move(sl));
+                        continue;
+                    }
+                }
+            }
             // Discard dashed vertical border lines hallucinated as long runs of prolonged-sound bars ("ーー...").
             if (vertical && Width(box) <= 22 && Height(box) > Width(box) * 10) {
                 size_t totalCp = 0, dashCp = 0;

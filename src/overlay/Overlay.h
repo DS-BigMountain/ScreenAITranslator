@@ -56,6 +56,8 @@ struct PositionedText {
     bool suppressed{};
     bool keepOriginal{};
     std::optional<COLORREF> sourceColor;
+    std::optional<COLORREF> sourceOutlineColor;
+    float sourceOutlineWidth{};
     std::vector<RECT> detectedLines;
     std::vector<EraseRow> eraseLines{};
 };

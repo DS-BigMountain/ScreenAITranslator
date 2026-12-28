@@ -1,8 +1,9 @@
-# Source archive allowlist: everything else stays local.
 /*
 !/.gitignore
 !/.clang-format
+!/.github/
 !/CMakeLists.txt
+!/LICENSE
 !/README.md
 !/README.en.md
 !/src/
@@ -22,11 +23,12 @@
 !/installer/setup.iss
 !/installer/languages/
 
-# Keep source and build files; exclude local notes, tests, and generated artifacts.
 *.md
 !/README.md
 !/README.en.md
 /docs/
+/test/
+/tests/
 *.log
 *.user
 *.pdb
@@ -40,7 +42,5 @@
 .vs/
 Thumbs.db
 Desktop.ini
-
-# Release sidecar checksums are not distributed.
 *.sha256
 *.sha265

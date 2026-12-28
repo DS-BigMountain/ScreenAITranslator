@@ -16,6 +16,12 @@ RECT TightGlyphBounds(RECT rect, const Image& image) {
     // backgrounds before grouping; expanded recognition crops must not be mistaken for line spacing.
     if (!Valid(rect) || image.bgra.size() != size_t(image.width) * image.height * 4)
         return rect;
+    const bool verticalColumn = Height(rect) * 5 > Width(rect) * 6;
+    if (verticalColumn) {
+        const TextHaloInfo halo = AnalyzeLineHalo(image, rect);
+        if (halo.kind != TextHaloKind::None)
+            return rect;
+    }
     auto key = [](const unsigned char* p) {
         return (int(p[0] >> 4) << 8) | (int(p[1] >> 4) << 4) | (p[2] >> 4);
     };
@@ -94,9 +100,10 @@ RECT TightGlyphBounds(RECT rect, const Image& image) {
             }
         }
         // Exclude solid horizontal rules, underlines and pill-corner shoulder pixels from glyph bounds.
-        const bool isRule = boxW >= 32 && maxRun > std::max(24, int(boxW * .55));
+        const bool isRule = !verticalColumn && boxW >= 32 && maxRun > std::max(24, int(boxW * .55));
         const bool cornerOnlyNoise = cornerInset > 0 && centerPixels == 0 && pixels <= 6;
-        if (!isRule && !cornerOnlyNoise && pixels >= std::max(2, boxW / 500) && pixels < boxW * .88) {
+        const int minRowPixels = (verticalColumn && centerPixels >= 1) ? 1 : std::max(2, boxW / 500);
+        if (!isRule && !cornerOnlyNoise && pixels >= minRowPixels && pixels < boxW * .88) {
             ink.left = std::min<LONG>(ink.left, l);
             ink.right = std::max<LONG>(ink.right, rr);
             ink.top = std::min<LONG>(ink.top, y);
@@ -790,7 +797,11 @@ bool HasBubbleBoundaryBetween(const Image& image, RECT leftRect, RECT rightRect,
             }
         return total > 0 ? double(nonBg) / double(total) : 0.0;
     };
-    if (cornerNonBgShare(minTop, maxTop) >= 0.24 || cornerNonBgShare(minBot, maxBot) >= 0.24)
+    const bool flushTopTight =
+        spacing <= LONG(stripW * .45f) &&
+        std::abs(leftRect.top - rightRect.top) <= std::max<LONG>(6, LONG(stripW * .25f));
+    if (cornerNonBgShare(minTop, maxTop) >= 0.24 ||
+        (!flushTopTight && cornerNonBgShare(minBot, maxBot) >= 0.24))
         return true;
     // Detect top/bottom bubble wall pinches (even when an open white throat remains in the middle).
     if (x1 - x0 >= 4 && overlapSpan >= 12) {
@@ -977,6 +988,554 @@ bool IsCompactTableCell(const CellTextProfile& profile, RECT rect, float refH) {
     return profile.words <= 3 && profile.cjk <= 7 && profile.nonSpace <= 20;
 }
 } // namespace
+struct BubbleCheck {
+    bool enclosed{};
+    bool strict{};
+};
+BubbleCheck CheckBubbleEnclosure(const Image& image, RECT rect);
+
+TextHaloInfo AnalyzeLineHalo(const Image& image, RECT rect) {
+    TextHaloInfo result;
+    if (!Valid(rect) || image.width <= 0 || image.height <= 0 ||
+        image.bgra.size() != size_t(image.width) * size_t(image.height) * 4)
+        return result;
+    RECT clipped{};
+    const RECT imgBounds{0, 0, image.width, image.height};
+    if (!IntersectRect(&clipped, &rect, &imgBounds) || !Valid(clipped))
+        return result;
+    const int rw = Width(clipped), rh = Height(clipped);
+    if (rw < 6 || rh < 6)
+        return result;
+    // Cap patch size for pathological giant boxes so analysis stays sub-millisecond.
+    const int pad = std::clamp(std::min(rw, rh) / 2, 6, 16);
+    const int x0 = std::max(0, int(clipped.left) - pad);
+    const int y0 = std::max(0, int(clipped.top) - pad);
+    const int x1 = std::min(image.width, int(clipped.right) + pad);
+    const int y1 = std::min(image.height, int(clipped.bottom) + pad);
+    const int pw = x1 - x0, ph = y1 - y0;
+    if (pw <= 0 || ph <= 0 || int64_t(pw) * int64_t(ph) > 900000)
+        return result;
+
+    const size_t nPx = size_t(pw) * size_t(ph);
+    std::vector<unsigned char> lum(nPx);
+    for (int y = 0; y < ph; ++y) {
+        const auto* row = &image.bgra[(size_t(y0 + y) * size_t(image.width) + size_t(x0)) * 4];
+        auto* dst = &lum[size_t(y) * size_t(pw)];
+        for (int x = 0; x < pw; ++x) {
+            const auto* p = row + size_t(x) * 4;
+            dst[x] = static_cast<unsigned char>((int(p[2]) * 30 + int(p[1]) * 59 + int(p[0]) * 11) / 100);
+        }
+    }
+
+    std::vector<int> ring;
+    ring.reserve(size_t(pw) * 2 + size_t(ph) * 2);
+    size_t ringNonW = 0, ringNonB = 0;
+    for (int x = 0; x < pw; ++x) {
+        const int lt = lum[size_t(x)];
+        const int lb = lum[size_t(ph - 1) * size_t(pw) + size_t(x)];
+        ring.push_back(lt);
+        ring.push_back(lb);
+        ringNonW += (lt < 210) + (lb < 210);
+        ringNonB += (lt > 50) + (lb > 50);
+    }
+    for (int y = 0; y < ph; ++y) {
+        const int ll = lum[size_t(y) * size_t(pw)];
+        const int lr = lum[size_t(y) * size_t(pw) + size_t(pw - 1)];
+        ring.push_back(ll);
+        ring.push_back(lr);
+        ringNonW += (ll < 210) + (lr < 210);
+        ringNonB += (ll > 50) + (lr > 50);
+    }
+    const float nonWFrac = ring.empty() ? 0.f : float(ringNonW) / float(ring.size());
+    const float nonBFrac = ring.empty() ? 0.f : float(ringNonB) / float(ring.size());
+    if (!ring.empty()) {
+        std::sort(ring.begin(), ring.end());
+        const int p10 = ring[ring.size() / 10];
+        const int p90 = ring[ring.size() * 9 / 10];
+        result.complexBackground = (p90 - p10) >= 45;
+    }
+
+    const int il0 = int(clipped.left) - x0;
+    const int it0 = int(clipped.top) - y0;
+    const int il1 = int(clipped.right) - x0;
+    const int it1 = int(clipped.bottom) - y0;
+
+    // Detect halftone dot screentone strictly from high-density tiny dots in the exterior ring.
+    std::vector<unsigned char> dotMask(nPx, 0);
+    std::vector<unsigned char> halftoneBg(nPx, 0);
+    size_t extDots = 0;
+    {
+        std::vector<unsigned char> seen(nPx, 0);
+        std::vector<int> stack;
+        std::vector<int> comp;
+        stack.reserve(32);
+        comp.reserve(32);
+        for (int y = 0; y < ph; ++y) {
+            for (int x = 0; x < pw; ++x) {
+                const int idx = y * pw + x;
+                if (lum[size_t(idx)] >= 185 || seen[size_t(idx)])
+                    continue;
+                seen[size_t(idx)] = 1;
+                stack.clear();
+                comp.clear();
+                stack.push_back(idx);
+                int mnx = x, mxx = x, mny = y, mxy = y;
+                while (!stack.empty()) {
+                    const int cur = stack.back();
+                    stack.pop_back();
+                    comp.push_back(cur);
+                    const int cx = cur % pw, cy = cur / pw;
+                    mnx = std::min(mnx, cx);
+                    mxx = std::max(mxx, cx);
+                    mny = std::min(mny, cy);
+                    mxy = std::max(mxy, cy);
+                    static constexpr int kDx[4]{-1, 1, 0, 0};
+                    static constexpr int kDy[4]{0, 0, -1, 1};
+                    for (int d = 0; d < 4; ++d) {
+                        const int nx = cx + kDx[d], ny = cy + kDy[d];
+                        if (nx < 0 || nx >= pw || ny < 0 || ny >= ph)
+                            continue;
+                        const int ni = ny * pw + nx;
+                        if (!seen[size_t(ni)] && lum[size_t(ni)] < 185) {
+                            seen[size_t(ni)] = 1;
+                            stack.push_back(ni);
+                        }
+                    }
+                }
+                if (comp.size() <= 20 && (mxx - mnx) <= 5 && (mxy - mny) <= 5) {
+                    const int mx = (mnx + mxx) / 2, my = (mny + mxy) / 2;
+                    if (!(mx >= il0 && mx < il1 && my >= it0 && my < it1))
+                        ++extDots;
+                    for (int ci : comp)
+                        dotMask[size_t(ci)] = 1;
+                }
+            }
+        }
+        const size_t extArea = std::max<size_t>(1, nPx - size_t(rw) * size_t(rh));
+        if (extDots >= 20 && float(extDots) / float(extArea) >= 0.004f) {
+            result.halftoneBackground = true;
+            result.complexBackground = true;
+            std::vector<unsigned char> dil(nPx, 0);
+            for (int y = 0; y < ph; ++y) {
+                for (int x = 0; x < pw; ++x) {
+                    if (!dotMask[size_t(y) * size_t(pw) + size_t(x)])
+                        continue;
+                    for (int dy = -2; dy <= 2; ++dy) {
+                        const int ny = y + dy;
+                        if (ny < 0 || ny >= ph)
+                            continue;
+                        for (int dx = -2; dx <= 2; ++dx) {
+                            if (dx * dx + dy * dy > 5)
+                                continue;
+                            const int nx = x + dx;
+                            if (nx >= 0 && nx < pw)
+                                dil[size_t(ny) * size_t(pw) + size_t(nx)] = 1;
+                        }
+                    }
+                }
+            }
+            for (int y = 0; y < ph; ++y) {
+                for (int x = 0; x < pw; ++x) {
+                    const size_t idx = size_t(y) * size_t(pw) + size_t(x);
+                    if (dotMask[idx]) {
+                        halftoneBg[idx] = 1;
+                        continue;
+                    }
+                    if (!dil[idx])
+                        continue;
+                    bool allDil = true;
+                    for (int dy = -1; dy <= 1 && allDil; ++dy) {
+                        const int ny = y + dy;
+                        if (ny < 0 || ny >= ph) {
+                            allDil = false;
+                            break;
+                        }
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int nx = x + dx;
+                            if (nx < 0 || nx >= pw || !dil[size_t(ny) * size_t(pw) + size_t(nx)]) {
+                                allDil = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (allDil)
+                        halftoneBg[idx] = 1;
+                }
+            }
+        }
+    }
+
+    struct PolarityEval {
+        bool valid{};
+        float outFrac{};
+        float cellFrac{};
+        float areaRatio{};
+        float nearFrac{};
+        float barNearEnc{1.f};
+        float radius{};
+        float haloContrast{};
+        COLORREF coreColor{};
+        COLORREF haloColor{};
+        float coreWidth{};
+    };
+
+    auto evalPolarity = [&](bool darkCore) -> PolarityEval {
+        PolarityEval ev;
+        std::vector<unsigned char> barrier(nPx, 0);
+        std::vector<unsigned char> core(nPx, 0);
+        const int barThresh = darkCore ? (result.halftoneBackground ? 220 : 190) : 75;
+        for (size_t i = 0; i < nPx; ++i) {
+            if (darkCore) {
+                barrier[i] = (lum[i] >= barThresh && !halftoneBg[i]) ? 1 : 0;
+                core[i] = (lum[i] <= 115) ? 1 : 0;
+            } else {
+                barrier[i] = (lum[i] <= barThresh) ? 1 : 0;
+                core[i] = (lum[i] >= 165) ? 1 : 0;
+            }
+        }
+        std::vector<unsigned char> outside(nPx, 0);
+        std::vector<int> q;
+        q.reserve(nPx / 2);
+        auto seedOut = [&](int x, int y) {
+            const int idx = y * pw + x;
+            if (!outside[size_t(idx)] && !barrier[size_t(idx)]) {
+                outside[size_t(idx)] = 1;
+                q.push_back(idx);
+            }
+        };
+        for (int x = 0; x < pw; ++x) {
+            seedOut(x, 0);
+            seedOut(x, ph - 1);
+        }
+        for (int y = 0; y < ph; ++y) {
+            seedOut(0, y);
+            seedOut(pw - 1, y);
+        }
+        static constexpr int kDx[4]{-1, 1, 0, 0};
+        static constexpr int kDy[4]{0, 0, -1, 1};
+        for (size_t head = 0; head < q.size(); ++head) {
+            const int cur = q[head];
+            const int cx = cur % pw, cy = cur / pw;
+            for (int d = 0; d < 4; ++d) {
+                const int nx = cx + kDx[d], ny = cy + kDy[d];
+                if (nx < 0 || nx >= pw || ny < 0 || ny >= ph)
+                    continue;
+                const int ni = ny * pw + nx;
+                if (!outside[size_t(ni)] && !barrier[size_t(ni)]) {
+                    outside[size_t(ni)] = 1;
+                    q.push_back(ni);
+                }
+            }
+        }
+        ev.outFrac = float(q.size()) / float(nPx);
+        if (ev.outFrac < 0.08f)
+            return ev;
+
+        std::vector<short> dist(nPx, 99);
+        q.clear();
+        std::vector<int> outBorderLums, barBorderLums;
+        outBorderLums.reserve(512);
+        barBorderLums.reserve(512);
+        for (int y = 0; y < ph; ++y) {
+            for (int x = 0; x < pw; ++x) {
+                const int idx = y * pw + x;
+                if (!barrier[size_t(idx)])
+                    continue;
+                bool touches = false;
+                for (int d = 0; d < 4; ++d) {
+                    const int nx = x + kDx[d], ny = y + kDy[d];
+                    if (nx >= 0 && nx < pw && ny >= 0 && ny < ph &&
+                        outside[size_t(ny * pw + nx)]) {
+                        touches = true;
+                        outBorderLums.push_back(lum[size_t(ny * pw + nx)]);
+                    }
+                }
+                if (touches) {
+                    dist[size_t(idx)] = 1;
+                    q.push_back(idx);
+                    barBorderLums.push_back(lum[size_t(idx)]);
+                }
+            }
+        }
+        if (q.empty() || outBorderLums.empty() || barBorderLums.empty())
+            return ev;
+        for (size_t head = 0; head < q.size(); ++head) {
+            const int cur = q[head];
+            const short nd = short(dist[size_t(cur)] + 1);
+            if (nd > 12)
+                continue;
+            const int cx = cur % pw, cy = cur / pw;
+            for (int d = 0; d < 4; ++d) {
+                const int nx = cx + kDx[d], ny = cy + kDy[d];
+                if (nx < 0 || nx >= pw || ny < 0 || ny >= ph)
+                    continue;
+                const int ni = ny * pw + nx;
+                if (barrier[size_t(ni)] && dist[size_t(ni)] > nd) {
+                    dist[size_t(ni)] = nd;
+                    q.push_back(ni);
+                }
+            }
+        }
+        std::sort(barBorderLums.begin(), barBorderLums.end());
+        std::sort(outBorderLums.begin(), outBorderLums.end());
+        const float barMed = float(barBorderLums[barBorderLums.size() / 2]);
+        if (darkCore) {
+            double outMean = 0.0;
+            for (int v : outBorderLums)
+                outMean += v;
+            outMean /= double(outBorderLums.size());
+            ev.haloContrast = barMed - float(outMean);
+        } else {
+            ev.haloContrast = float(outBorderLums[outBorderLums.size() / 2]) - barMed;
+        }
+
+        size_t encCnt = 0, barCnt = 0;
+        std::vector<int> encDists;
+        encDists.reserve(size_t(rw) * size_t(rh) / 4);
+        std::vector<int> coreR, coreG, coreB;
+        std::vector<int> rowSpans;
+        const bool vert = rh > rw;
+        if (vert)
+            rowSpans.reserve(size_t(rh));
+        for (int y = it0; y < it1; ++y) {
+            int rowMinX = il1, rowMaxX = il0 - 1, rowEnc = 0;
+            for (int x = il0; x < il1; ++x) {
+                const size_t idx = size_t(y) * size_t(pw) + size_t(x);
+                if (barrier[idx])
+                    ++barCnt;
+                if (!outside[idx] && core[idx]) {
+                    ++encCnt;
+                    ++rowEnc;
+                    rowMinX = std::min(rowMinX, x);
+                    rowMaxX = std::max(rowMaxX, x);
+                    const auto* p =
+                        &image.bgra[(size_t(y0 + y) * size_t(image.width) + size_t(x0 + x)) * 4];
+                    coreR.push_back(p[2]);
+                    coreG.push_back(p[1]);
+                    coreB.push_back(p[0]);
+                    short bestD = 99;
+                    for (int d = 0; d < 4; ++d) {
+                        const int nx = x + kDx[d], ny = y + kDy[d];
+                        if (nx >= 0 && nx < pw && ny >= 0 && ny < ph) {
+                            const size_t ni = size_t(ny) * size_t(pw) + size_t(nx);
+                            if (barrier[ni] && dist[ni] < bestD)
+                                bestD = dist[ni];
+                        }
+                    }
+                    if (bestD < 99)
+                        encDists.push_back(bestD);
+                }
+            }
+            if (vert && rowEnc >= 2 && rowMaxX >= rowMinX)
+                rowSpans.push_back(rowMaxX - rowMinX + 1);
+        }
+        if (encCnt < 12 || barCnt < 20 || encDists.size() < 8)
+            return ev;
+        size_t nearCnt = 0;
+        for (int d : encDists)
+            if (d <= 10)
+                ++nearCnt;
+        std::sort(encDists.begin(), encDists.end());
+        ev.nearFrac = float(nearCnt) / float(encDists.size());
+        ev.radius = float(encDists[encDists.size() / 2]);
+        ev.areaRatio = float(encCnt) / float(barCnt);
+        {
+            // Distinguish genuine halos wrapping glyphs from plain light/dark letters whose closed
+            // counters (e.g. o, e, a, 口, 目) enclose small background holes: on a real halo, nearly
+            // all halo barrier pixels near the exterior lie immediately around an enclosed core.
+            const short maxReach = short(std::clamp(int(std::ceil(ev.radius)) + 3, 5, 12));
+            std::vector<short> encDist(nPx, 99);
+            q.clear();
+            for (int y = it0; y < it1; ++y)
+                for (int x = il0; x < il1; ++x) {
+                    const int idx = y * pw + x;
+                    if (!outside[size_t(idx)] && core[size_t(idx)]) {
+                        encDist[size_t(idx)] = 0;
+                        q.push_back(idx);
+                    }
+                }
+            for (size_t head = 0; head < q.size(); ++head) {
+                const int cur = q[head];
+                const short nd = short(encDist[size_t(cur)] + 1);
+                if (nd > maxReach)
+                    continue;
+                const int cx = cur % pw, cy = cur / pw;
+                for (int d = 0; d < 4; ++d) {
+                    const int nx = cx + kDx[d], ny = cy + kDy[d];
+                    if (nx < 0 || nx >= pw || ny < 0 || ny >= ph)
+                        continue;
+                    const int ni = ny * pw + nx;
+                    if (barrier[size_t(ni)] && encDist[size_t(ni)] > nd) {
+                        encDist[size_t(ni)] = nd;
+                        q.push_back(ni);
+                    }
+                }
+            }
+            size_t nearBar = 0, localBar = 0;
+            for (int y = it0; y < it1; ++y)
+                for (int x = il0; x < il1; ++x) {
+                    const size_t idx = size_t(y) * size_t(pw) + size_t(x);
+                    if (barrier[idx] && (!darkCore || dist[idx] <= maxReach)) {
+                        ++localBar;
+                        if (encDist[idx] <= maxReach)
+                            ++nearBar;
+                    }
+                }
+            ev.barNearEnc = localBar > 0 ? float(nearBar) / float(localBar) : 0.f;
+        }
+
+        const int span = vert ? rh : rw;
+        const int step = std::max(8, vert ? rw : rh);
+        const int nCells = std::max(1, span / step);
+        int occ = 0, hit = 0;
+        for (int c = 0; c < nCells; ++c) {
+            const int s0 = c * span / nCells;
+            const int s1 = (c + 1) * span / nCells;
+            size_t cb = 0, ce = 0;
+            if (vert) {
+                for (int y = it0 + s0; y < it0 + s1; ++y)
+                    for (int x = il0; x < il1; ++x) {
+                        const size_t idx = size_t(y) * size_t(pw) + size_t(x);
+                        cb += barrier[idx];
+                        ce += (!outside[idx] && core[idx]) ? 1 : 0;
+                    }
+            } else {
+                for (int y = it0; y < it1; ++y)
+                    for (int x = il0 + s0; x < il0 + s1; ++x) {
+                        const size_t idx = size_t(y) * size_t(pw) + size_t(x);
+                        cb += barrier[idx];
+                        ce += (!outside[idx] && core[idx]) ? 1 : 0;
+                    }
+            }
+            if (cb >= 10) {
+                ++occ;
+                if (ce >= std::max<size_t>(5, cb * 6 / 100))
+                    ++hit;
+            }
+        }
+        ev.cellFrac = float(hit) / float(std::max(1, occ));
+
+        std::sort(coreR.begin(), coreR.end());
+        std::sort(coreG.begin(), coreG.end());
+        std::sort(coreB.begin(), coreB.end());
+        const size_t cPick = darkCore ? coreR.size() / 4 : (coreR.size() * 3) / 4;
+        ev.coreColor = RGB(coreR[cPick], coreG[cPick], coreB[cPick]);
+
+        std::vector<int> haloR, haloG, haloB;
+        const int maxHaloD = int(std::ceil(ev.radius)) + 2;
+        for (int y = it0; y < it1; ++y)
+            for (int x = il0; x < il1; ++x) {
+                const size_t idx = size_t(y) * size_t(pw) + size_t(x);
+                if (barrier[idx] && dist[idx] <= maxHaloD) {
+                    const auto* p =
+                        &image.bgra[(size_t(y0 + y) * size_t(image.width) + size_t(x0 + x)) * 4];
+                    haloR.push_back(p[2]);
+                    haloG.push_back(p[1]);
+                    haloB.push_back(p[0]);
+                }
+            }
+        if (!haloR.empty()) {
+            std::sort(haloR.begin(), haloR.end());
+            std::sort(haloG.begin(), haloG.end());
+            std::sort(haloB.begin(), haloB.end());
+            const size_t hPick = darkCore ? (haloR.size() * 3) / 4 : haloR.size() / 4;
+            ev.haloColor = RGB(haloR[hPick], haloG[hPick], haloB[hPick]);
+        } else {
+            ev.haloColor = darkCore ? RGB(255, 255, 255) : RGB(10, 10, 10);
+        }
+        if (!rowSpans.empty()) {
+            std::sort(rowSpans.begin(), rowSpans.end());
+            ev.coreWidth = float(rowSpans[(rowSpans.size() * 82) / 100]);
+        }
+        ev.valid = true;
+        return ev;
+    };
+
+    const PolarityEval w = (nonWFrac >= 0.25f || result.halftoneBackground) ? evalPolarity(true) : PolarityEval{};
+    const PolarityEval b = (nonBFrac >= 0.25f) ? evalPolarity(false) : PolarityEval{};
+    const bool wOk = w.valid && w.cellFrac >= 0.65f && w.areaRatio >= 0.14f && w.areaRatio <= 1.25f &&
+                     w.nearFrac >= 0.45f && w.barNearEnc >= 0.55f &&
+                     (w.haloContrast >= 35.f || (result.halftoneBackground && w.haloContrast >= 15.f));
+    const bool bOk = b.valid && b.cellFrac >= 0.72f && b.areaRatio >= 0.22f && b.areaRatio <= 0.95f &&
+                     b.nearFrac >= 0.50f && b.barNearEnc >= 0.62f && b.radius >= 2.0f &&
+                     (b.haloContrast >= 35.f ||
+                      (b.haloContrast >= 22.f && b.areaRatio >= 0.30f && b.cellFrac >= 0.85f));
+    if (wOk && (!bOk || w.outFrac * w.haloContrast >= b.outFrac * b.haloContrast)) {
+        result.kind = TextHaloKind::DarkCoreLightHalo;
+        result.coreColor = w.coreColor;
+        result.haloColor = w.haloColor;
+        result.haloRadius = std::clamp(w.radius, 2.f, 7.f);
+        result.coreWidthEstimate = w.coreWidth;
+    } else if (bOk) {
+        result.kind = TextHaloKind::LightCoreDarkHalo;
+        result.coreColor = b.coreColor;
+        result.haloColor = b.haloColor;
+        result.haloRadius = std::clamp(b.radius, 2.f, 7.f);
+        result.coreWidthEstimate = b.coreWidth;
+    }
+    return result;
+}
+TextHaloInfo AnalyzeRegionHalo(const Image& image, const std::vector<RECT>& lines, RECT rect) {
+    if (lines.empty())
+        return AnalyzeLineHalo(image, rect);
+    size_t darkCoreVotes = 0, lightCoreVotes = 0;
+    std::vector<TextHaloInfo> darkInfos, lightInfos;
+    bool complexBg = false, halftoneBg = false;
+    for (const RECT& ln : lines) {
+        if (!Valid(ln))
+            continue;
+        auto h = AnalyzeLineHalo(image, ln);
+        complexBg = complexBg || h.complexBackground;
+        halftoneBg = halftoneBg || h.halftoneBackground;
+        if (h.kind == TextHaloKind::DarkCoreLightHalo) {
+            ++darkCoreVotes;
+            darkInfos.push_back(h);
+        } else if (h.kind == TextHaloKind::LightCoreDarkHalo) {
+            ++lightCoreVotes;
+            lightInfos.push_back(h);
+        }
+    }
+    TextHaloInfo out;
+    out.complexBackground = complexBg;
+    out.halftoneBackground = halftoneBg;
+    const auto aggregate = [&](const std::vector<TextHaloInfo>& items, TextHaloKind kind) {
+        out.kind = kind;
+        std::vector<float> radii, coreWidths;
+        std::vector<int> cr, cg, cb, hr, hg, hb;
+        for (const auto& it : items) {
+            radii.push_back(it.haloRadius);
+            if (it.coreWidthEstimate > 0.f)
+                coreWidths.push_back(it.coreWidthEstimate);
+            cr.push_back(GetRValue(it.coreColor));
+            cg.push_back(GetGValue(it.coreColor));
+            cb.push_back(GetBValue(it.coreColor));
+            hr.push_back(GetRValue(it.haloColor));
+            hg.push_back(GetGValue(it.haloColor));
+            hb.push_back(GetBValue(it.haloColor));
+        }
+        std::sort(radii.begin(), radii.end());
+        std::sort(cr.begin(), cr.end());
+        std::sort(cg.begin(), cg.end());
+        std::sort(cb.begin(), cb.end());
+        std::sort(hr.begin(), hr.end());
+        std::sort(hg.begin(), hg.end());
+        std::sort(hb.begin(), hb.end());
+        out.haloRadius = radii[radii.size() / 2];
+        out.coreColor = RGB(cr[cr.size() / 2], cg[cg.size() / 2], cb[cb.size() / 2]);
+        out.haloColor = RGB(hr[hr.size() / 2], hg[hg.size() / 2], hb[hb.size() / 2]);
+        if (!coreWidths.empty()) {
+            std::sort(coreWidths.begin(), coreWidths.end());
+            out.coreWidthEstimate = coreWidths[coreWidths.size() / 2];
+        }
+    };
+    const bool enoughLightVotes =
+        lightCoreVotes > 0 && (lines.size() < 3 || lightCoreVotes >= 2 || lightCoreVotes * 3 >= lines.size());
+    if (darkCoreVotes > 0 && darkCoreVotes >= lightCoreVotes)
+        aggregate(darkInfos, TextHaloKind::DarkCoreLightHalo);
+    else if (enoughLightVotes)
+        aggregate(lightInfos, TextHaloKind::LightCoreDarkHalo);
+    return out;
+}
 std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image& image) {
     if (image.width <= 0 || image.height <= 0 || image.bgra.size() != size_t(image.width) * image.height * 4)
         return {};
@@ -1305,8 +1864,11 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
             return a.rect.top == b.rect.top ? a.rect.left < b.rect.left : a.rect.top < b.rect.top;
         });
     std::vector<LineAppearance> appearances(lines.size());
-    for (size_t i = 0; i < lines.size(); ++i)
+    std::vector<TextHaloInfo> lineHalos(lines.size());
+    for (size_t i = 0; i < lines.size(); ++i) {
         appearances[i] = MeasureLineAppearance(image, lines[i].rect);
+        lineHalos[i] = AnalyzeLineHalo(image, lines[i].rect);
+    }
     std::vector<CellTextProfile> lineProfiles;
     std::vector<LONG> maxBottomPrefix;
     std::vector<std::vector<size_t>> rowSiblingsCache;
@@ -1360,6 +1922,7 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
     };
     std::vector<TextRegion> regions;
     std::vector<LineAppearance> regionAppearances;
+    std::vector<TextHaloInfo> regionHalos;
     std::vector<std::vector<size_t>> regionLineIndices;
     auto areSeparateTableRows = [&](size_t rIdx, size_t lIdx, float refH) -> bool {
         if (allUnread)
@@ -1664,7 +2227,10 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
                     overlap < (centerAligned ? .50f : .65f) * std::min(Width(last), Width(line.rect)))
                     continue;
                 if (!columnPage) {
-                    bool appOk = AppearanceMatches(regionAppearances[regionIndex], lineApp);
+                    const bool matchingHalo =
+                        regionHalos[regionIndex].kind != TextHaloKind::None &&
+                        regionHalos[regionIndex].kind == lineHalos[lineIndex].kind;
+                    bool appOk = matchingHalo || AppearanceMatches(regionAppearances[regionIndex], lineApp);
                     if (!appOk && trailingLowercaseWrap) {
                         // On horizontal gradients, a wide full line's average backdrop differs from a
                         // short left-aligned trailing word's backdrop; compare the shared left slice.
@@ -1759,6 +2325,7 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
             regions.push_back({0, line.rect, line.text, {line.rect}, float(Height(line.rect)), {},
                                line.confidence, line.obb});
             regionAppearances.push_back(lineApp);
+            regionHalos.push_back(lineHalos[lineIndex]);
             regionLineIndices.push_back({lineIndex});
             continue;
         }
@@ -1766,6 +2333,8 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
         best->obb = {};
         if (lineApp.hasInk)
             regionAppearances[bestIndex] = lineApp;
+        if (regionHalos[bestIndex].kind == TextHaloKind::None && lineHalos[lineIndex].kind != TextHaloKind::None)
+            regionHalos[bestIndex] = lineHalos[lineIndex];
         best->confidence = std::min(best->confidence, line.confidence);
         best->text += '\n';
         best->text += line.text;
@@ -1805,24 +2374,195 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
             return Width(line) >= stripW * .55f && Width(line) <= stripW * 1.45f &&
                    Height(line) * 2 >= Width(line) && Height(line) <= stripW * 2.5f;
         };
+        const auto hasPanelBorderBetween = [&](RECT leftRect, RECT rightRect) -> bool {
+            const LONG startX = std::max<LONG>(1, leftRect.right);
+            const LONG endX = std::min<LONG>(image.width - 2, rightRect.left - 1);
+            if (endX < startX)
+                return false;
+            const LONG topY = std::max<LONG>(0, std::min(leftRect.top, rightRect.top));
+            const LONG botY = std::min<LONG>(image.height, std::max(leftRect.bottom, rightRect.bottom));
+            const LONG extTop0 = std::max<LONG>(0, topY - 22);
+            const LONG extBot1 = std::min<LONG>(image.height, botY + 22);
+            if (topY - extTop0 < 12 && extBot1 - botY < 12)
+                return false;
+            auto isEdge = [&](LONG x, LONG y) {
+                const auto p = (size_t(y) * image.width + x) * 4;
+                int dL = 0, dR = 0;
+                for (int c = 0; c < 3; ++c) {
+                    dL += std::abs(int(image.bgra[p + c]) - int(image.bgra[p - 4 + c]));
+                    dR += std::abs(int(image.bgra[p + c]) - int(image.bgra[p + 4 + c]));
+                }
+                return std::max(dL, dR) >= 48;
+            };
+            const LONG ovTop = std::max<LONG>(0, std::max(leftRect.top, rightRect.top));
+            const LONG ovBot = std::min<LONG>(image.height, std::min(leftRect.bottom, rightRect.bottom));
+            const LONG ovSpan = ovBot - ovTop;
+            if (ovSpan < 16)
+                return false;
+            for (LONG x = startX; x <= endX; ++x) {
+                int inHits = 0, extTopHits = 0, extBotHits = 0;
+                int minL = 255, maxL = 0;
+                for (LONG y = ovTop; y < ovBot; ++y) {
+                    if (isEdge(x, y))
+                        ++inHits;
+                    const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                    const int l = (int(p[2]) * 30 + int(p[1]) * 59 + int(p[0]) * 11) / 100;
+                    minL = std::min(minL, l);
+                    maxL = std::max(maxL, l);
+                }
+                if (inHits * 10 < ovSpan * 8 || maxL - minL > 38)
+                    continue;
+                for (LONG y = extTop0; y < topY; ++y)
+                    if (isEdge(x, y))
+                        ++extTopHits;
+                for (LONG y = botY; y < extBot1; ++y)
+                    if (isEdge(x, y))
+                        ++extBotHits;
+                const bool farAbove = (topY - extTop0 >= 12) && (extTopHits * 10 >= (topY - extTop0) * 7);
+                const bool farBelow = (extBot1 - botY >= 12) && (extBotHits * 10 >= (extBot1 - botY) * 7);
+                if (farAbove && farBelow)
+                    return true;
+            }
+            return false;
+        };
+        const auto lumOf = [](int r, int g, int b) { return (r * 30 + g * 59 + b * 11) / 100; };
+        std::vector<BubbleCheck> regionBubbles(regions.size());
         for (size_t i = 0; i < regions.size(); ++i)
+            regionBubbles[i] = CheckBubbleEnclosure(image, regions[i].rect);
+        for (size_t i = 0; i < regions.size(); ++i) {
             for (size_t j = i + 1; j < regions.size();) {
                 auto& keep = regions[i];
                 const auto& join = regions[j];
-                const float strip = float(std::max(1, Width(keep.lines.back())));
+                RECT keepLeftCol = keep.lines.front();
+                for (const RECT& ln : keep.lines)
+                    if (ln.left < keepLeftCol.left)
+                        keepLeftCol = ln;
+                RECT joinRightCol = join.lines.front();
+                for (const RECT& ln : join.lines)
+                    if (ln.right > joinRightCol.right)
+                        joinRightCol = ln;
+                const float strip = float(std::max(1, Width(keepLeftCol)));
+                const float joinStrip = float(std::max(1, Width(joinRightCol)));
                 const LONG overlap =
                     std::min(keep.rect.bottom, join.rect.bottom) - std::max(keep.rect.top, join.rect.top);
-                const LONG spacing = keep.rect.left - join.rect.right;
-                // Neighbouring strips of one balloon share most of their glyph run and sit close
-                // together on the same bubble surface. Separate or connected bubbles keep a bubble
-                // outline, a pinch, a wider gutter, or exterior corner artwork between them.
+                const LONG minH = std::min(Height(keep.rect), Height(join.rect));
+                const LONG spacing = keepLeftCol.left - joinRightCol.right;
+                const LONG topDiff = std::abs(keepLeftCol.top - joinRightCol.top);
+                const LONG midDiff = std::abs(((keepLeftCol.top + keepLeftCol.bottom) -
+                                               (joinRightCol.top + joinRightCol.bottom)) /
+                                              2);
+                const bool topAligned = topDiff <= std::max<LONG>(8, LONG(strip * .75f));
+                const bool centerAligned = midDiff <= std::max<LONG>(10, LONG(strip * .90f));
+                const int minOverlapPct = topAligned ? 35 : 45;
                 if (!strips(keep) || !isColumnTail(join, strip) ||
-                    Width(join.lines.front()) < strip * .55f || Width(join.lines.front()) > strip * 1.45f ||
+                    joinStrip < strip * .55f || joinStrip > strip * 1.45f ||
                     spacing < -LONG(strip * .45f) || spacing > LONG(strip * .95f) ||
-                    overlap * 100 <= std::min(Height(keep.rect), Height(join.rect)) * 45 ||
-                    !AppearanceMatches(regionAppearances[i], regionAppearances[j]) ||
-                    HasVerticalSeparator(image, join.rect, keep.rect) ||
-                    HasBubbleBoundaryBetween(image, join.rect, keep.rect, regionAppearances[i], strip)) {
+                    overlap * 100 <= minH * minOverlapPct ||
+                    hasPanelBorderBetween(joinRightCol, keepLeftCol)) {
+                    ++j;
+                    continue;
+                }
+                const auto& hKeep = regionHalos[i];
+                const auto& hJoin = regionHalos[j];
+                const auto& bKeep = regionBubbles[i];
+                const auto& bJoin = regionBubbles[j];
+                const auto& aKeep = regionAppearances[i];
+                const auto& aJoin = regionAppearances[j];
+                bool canMerge = false;
+                const bool bothStrictBubble = bKeep.strict && bJoin.strict;
+                const bool anyHalo =
+                    hKeep.kind != TextHaloKind::None || hJoin.kind != TextHaloKind::None;
+                if (!bothStrictBubble && anyHalo) {
+                    bool haloCompatible = false;
+                    if (hKeep.kind != TextHaloKind::None && hJoin.kind != TextHaloKind::None) {
+                        haloCompatible = (hKeep.kind == hJoin.kind);
+                    } else {
+                        const TextHaloKind activeHalo =
+                            hKeep.kind != TextHaloKind::None ? hKeep.kind : hJoin.kind;
+                        const auto& otherApp = hKeep.kind != TextHaloKind::None ? aJoin : aKeep;
+                        const auto& otherBubble = hKeep.kind != TextHaloKind::None ? bJoin : bKeep;
+                        // Allow a haloed column to merge with an immediately adjacent column sitting
+                        // on a bright/dark part of the same split/gradient panel, never crossing into
+                        // an unrelated strictly-enclosed speech bubble.
+                        if (!otherBubble.strict && spacing <= LONG(strip * .72f) &&
+                            (topAligned || centerAligned)) {
+                            if (!otherApp.hasInk) {
+                                haloCompatible = true;
+                            } else {
+                                const int bgL = lumOf(otherApp.bgR, otherApp.bgG, otherApp.bgB);
+                                const int inkL = lumOf(otherApp.inkR, otherApp.inkG, otherApp.inkB);
+                                haloCompatible =
+                                    (activeHalo == TextHaloKind::DarkCoreLightHalo && inkL < bgL && bgL >= 145) ||
+                                    (activeHalo == TextHaloKind::LightCoreDarkHalo && inkL > bgL && bgL <= 110);
+                            }
+                        }
+                    }
+                    const bool tightFloatingGeometry =
+                        (topAligned && spacing <= LONG(strip * .85f)) ||
+                        (centerAligned && spacing <= LONG(strip * .65f) && overlap * 100 >= minH * 55);
+                    if (haloCompatible && tightFloatingGeometry)
+                        canMerge = true;
+                } else if (!bothStrictBubble && !bKeep.strict && !bJoin.strict &&
+                           (!bKeep.enclosed && !bJoin.enclosed || hKeep.complexBackground ||
+                            hJoin.complexBackground || !AppearanceMatches(aKeep, aJoin) ||
+                            HasVerticalSeparator(image, join.rect, keep.rect))) {
+                    // Bubble-less plain floating columns over dark/rainy/textured/gradient artwork
+                    // (e.g. white text on dark rainy night or black text crossing a background line).
+                    bool samePolarity = false;
+                    if (aKeep.hasInk && aJoin.hasInk) {
+                        const int polA = lumOf(aKeep.bgR, aKeep.bgG, aKeep.bgB) -
+                                         lumOf(aKeep.inkR, aKeep.inkG, aKeep.inkB);
+                        const int polB = lumOf(aJoin.bgR, aJoin.bgG, aJoin.bgB) -
+                                         lumOf(aJoin.inkR, aJoin.inkG, aJoin.inkB);
+                        const int inkDiff = std::abs(aKeep.inkR - aJoin.inkR) +
+                                            std::abs(aKeep.inkG - aJoin.inkG) +
+                                            std::abs(aKeep.inkB - aJoin.inkB);
+                        samePolarity = ((polA >= 40 && polB >= 40) || (polA <= -40 && polB <= -40)) &&
+                                       inkDiff <= 96;
+                    }
+                    const bool freeFloating = !bKeep.enclosed && !bJoin.enclosed;
+                    if (samePolarity && topAligned && spacing <= LONG(strip * .65f) &&
+                        joinStrip >= strip * .72f && joinStrip <= strip * 1.38f &&
+                        (freeFloating ||
+                         !HasBubbleBoundaryBetween(image, joinRightCol, keepLeftCol, aKeep, strip)))
+                        canMerge = true;
+                }
+                if (!canMerge) {
+                    if (AppearanceMatches(aKeep, aJoin) &&
+                        !HasVerticalSeparator(image, joinRightCol, keepLeftCol) &&
+                        !HasBubbleBoundaryBetween(image, joinRightCol, keepLeftCol, aKeep, strip))
+                        canMerge = true;
+                }
+                if (!canMerge) {
+                    ++j;
+                    continue;
+                }
+                // Never jump over another intervening region sitting between join and keep, ignoring
+                // narrow unabsorbed furigana strips or boxes already overlapping keep/join.
+                RECT joined{};
+                UnionRect(&joined, &keep.rect, &join.rect);
+                bool crossesOther = false;
+                for (size_t k = 0; k < regions.size(); ++k) {
+                    if (k == i || k == j)
+                        continue;
+                    const RECT& kr = regions[k].rect;
+                    if (regions[k].lines.size() == 1 && Height(kr) > Width(kr) &&
+                        float(Width(kr)) <= strip * .55f)
+                        continue;
+                    RECT ovKeep{}, ovJoin{};
+                    if (IntersectRect(&ovKeep, &keep.rect, &kr) || IntersectRect(&ovJoin, &join.rect, &kr))
+                        continue;
+                    RECT inter{};
+                    if (IntersectRect(&inter, &joined, &kr)) {
+                        const long long ia = 1LL * Width(inter) * Height(inter);
+                        const long long ka = 1LL * Width(kr) * Height(kr);
+                        if (ka > 0 && ia * 10 >= ka * 4) {
+                            crossesOther = true;
+                            break;
+                        }
+                    }
+                }
+                if (crossesOther) {
                     ++j;
                     continue;
                 }
@@ -1830,13 +2570,25 @@ std::vector<TextRegion> GroupTextLines(std::vector<TextLine> lines, const Image&
                 keep.text += ' ';
                 keep.text += join.text;
                 keep.lines.insert(keep.lines.end(), join.lines.begin(), join.lines.end());
-                RECT merged{};
-                UnionRect(&merged, &keep.rect, &join.rect);
-                keep.rect = merged;
+                keep.rect = joined;
                 keep.confidence = std::min(keep.confidence, join.confidence);
+                if (regionHalos[i].kind == TextHaloKind::None && regionHalos[j].kind != TextHaloKind::None)
+                    regionHalos[i] = regionHalos[j];
+                regionHalos[i].complexBackground =
+                    regionHalos[i].complexBackground || regionHalos[j].complexBackground;
+                regionHalos[i].halftoneBackground =
+                    regionHalos[i].halftoneBackground || regionHalos[j].halftoneBackground;
+                if (regionAppearances[j].hasInk && !regionAppearances[i].hasInk)
+                    regionAppearances[i] = regionAppearances[j];
+                regionBubbles[i].enclosed = regionBubbles[i].enclosed && regionBubbles[j].enclosed;
+                regionBubbles[i].strict = regionBubbles[i].strict && regionBubbles[j].strict;
                 regions.erase(regions.begin() + j);
                 regionAppearances.erase(regionAppearances.begin() + j);
+                regionHalos.erase(regionHalos.begin() + j);
+                regionBubbles.erase(regionBubbles.begin() + j);
+                j = i + 1;
             }
+        }
         // A strip is one glyph wide, so the column width is the glyph size the layout must follow. The
         // column height measures the whole run instead and would inflate the face far past the balloon.
         for (auto& region : regions) {
@@ -2071,10 +2823,6 @@ std::vector<std::string> DetectScriptLanguages(const std::vector<TextRegion>& re
     }
     return detected;
 }
-struct BubbleCheck {
-    bool enclosed{};
-    bool strict{};
-};
 BubbleCheck CheckBubbleEnclosure(const Image& image, RECT rect) {
     if (!Valid(rect) || image.bgra.size() != size_t(image.width) * image.height * 4)
         return {};
@@ -2302,8 +3050,70 @@ void FilterMangaRegions(std::vector<TextRegion>& regions, const Image& image,
         }
         kept.push_back(r);
     }
-    for (size_t i = 0; i < kept.size(); ++i)
+    for (size_t i = 0; i < kept.size(); ++i) {
         kept[i].id = int(i + 1);
+        // Extend short vertical haloed columns over an immediately attached vertical em-dash ("——")
+        // whose thin 1-3 px dark stem surrounded by bright halo was omitted by the detector.
+        auto& r = kept[i];
+        if (r.lines.size() >= 2) {
+            const auto regHalo = AnalyzeRegionHalo(image, r.lines, r.rect);
+            if (regHalo.kind == TextHaloKind::DarkCoreLightHalo) {
+                for (RECT& ln : r.lines) {
+                    if (Height(ln) <= Width(ln) || ln.bottom >= r.rect.bottom - 16)
+                        continue;
+                    const LONG cx = (ln.left + ln.right) / 2;
+                    const LONG halfBand = std::clamp<LONG>(Width(ln) / 3, 6, 14);
+                    const LONG x0 = std::max<LONG>(0, cx - halfBand);
+                    const LONG x1 = std::min<LONG>(image.width, cx + halfBand + 1);
+                    const LONG yLimit = std::min<LONG>(image.height, r.rect.bottom);
+                    int gapRows = 0, dashRows = 0;
+                    LONG lastDashY = ln.bottom;
+                    for (LONG y = ln.bottom; y < yLimit; ++y) {
+                        int darkCount = 0, darkMinX = int(x1), darkMaxX = int(x0) - 1;
+                        int brightLeft = 0, brightRight = 0;
+                        for (LONG x = x0; x < x1; ++x) {
+                            const auto* p = &image.bgra[(size_t(y) * size_t(image.width) + size_t(x)) * 4];
+                            const int l = (int(p[2]) * 30 + int(p[1]) * 59 + int(p[0]) * 11) / 100;
+                            if (l <= 95) {
+                                ++darkCount;
+                                darkMinX = std::min(darkMinX, int(x));
+                                darkMaxX = std::max(darkMaxX, int(x));
+                            }
+                        }
+                        bool isDashRow = false;
+                        if (darkCount >= 1 && darkCount <= 5 && (darkMaxX - darkMinX) <= 5 &&
+                            std::abs(((darkMinX + darkMaxX) / 2) - int(cx)) <= 6) {
+                            for (int x = std::max(int(x0), darkMinX - 6); x < darkMinX; ++x) {
+                                const auto* p = &image.bgra[(size_t(y) * size_t(image.width) + size_t(x)) * 4];
+                                if ((int(p[2]) * 30 + int(p[1]) * 59 + int(p[0]) * 11) / 100 >= 205)
+                                    ++brightLeft;
+                            }
+                            for (int x = darkMaxX + 1; x <= std::min(int(x1) - 1, darkMaxX + 6); ++x) {
+                                const auto* p = &image.bgra[(size_t(y) * size_t(image.width) + size_t(x)) * 4];
+                                if ((int(p[2]) * 30 + int(p[1]) * 59 + int(p[0]) * 11) / 100 >= 205)
+                                    ++brightRight;
+                            }
+                            if (brightLeft >= 2 && brightRight >= 2)
+                                isDashRow = true;
+                        }
+                        if (isDashRow) {
+                            ++dashRows;
+                            gapRows = 0;
+                            lastDashY = y + 1;
+                        } else if (dashRows == 0 && gapRows < 10) {
+                            ++gapRows;
+                        } else if (dashRows > 0 && gapRows < 4) {
+                            ++gapRows;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (dashRows >= 16)
+                        ln.bottom = std::min<LONG>(image.height, lastDashY + 4);
+                }
+            }
+        }
+    }
     regions = std::move(kept);
 }
 static TextDetection DetectLocal(const Image& image, std::stop_token stop, int mode, bool geometryOnly,
