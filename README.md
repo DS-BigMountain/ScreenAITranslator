@@ -1,77 +1,137 @@
-简体中文 | [English](README.en.md)
+<p align="center">
+  <img src="resources/app-icon.png" width="88" alt="你给我翻译翻译什么叫翻译" />
+</p>
 
-# 你给我翻译翻译什么叫翻译
-
-Windows 屏幕与文本翻译工具，提供截图翻译、连续翻页翻译与文本会话翻译。适用于文章网页阅读、表格文档、游戏定帧界面与漫画等场景。
-
-## 效果示例
-
-### 示例
+<h1 align="center">你给我翻译翻译什么叫翻译</h1>
 
 <p align="center">
-  <img src="resources/examples/demo-zh-document.gif" width="640" alt="示例 1">
+  Windows 屏幕原位翻译与漫画连续翻译工具，内置离线多语种 OCR，自备 API Key 即可使用。
 </p>
 
 <p align="center">
-  <img src="resources/examples/demo-zh-multilingual.gif" width="780" alt="示例 2">
+  <a href="https://github.com/DS-BigMountain/DefineTranslate/releases/latest">
+    <img src="https://img.shields.io/github/v/release/DS-BigMountain/DefineTranslate?style=flat-square" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=flat-square" alt="Windows 10/11 x64" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/DS-BigMountain/DefineTranslate?style=flat-square" alt="MIT License" />
+  </a>
 </p>
 
-### 软件界面原位翻译
+<p align="center">
+  <b>简体中文</b> · <a href="README.en.md">English</a>
+</p>
 
-![软件界面原位翻译示例](resources/examples/test1.png)
+<p align="center">
+  <img src="resources/examples/hero-compare-work-zh.gif" width="820" alt="文档与软件界面原位翻译前后对比" />
+  <br />
+  <sub>文档与软件界面 · 原图与原位译文对比</sub>
+</p>
 
-### 漫画竖排原位翻译
+<p align="center">
+  <img src="resources/examples/hero-compare-manga-zh.gif" width="820" alt="漫画原位翻译前后对比" />
+  <br />
+  <sub>漫画页面（气泡与无气泡漂浮字） · 原图与原位译文对比</sub>
+</p>
 
-![漫画竖排原位翻译示例](resources/examples/test2.png)
+## 主要功能
 
-## 功能
+- **原位截图翻译**：框选屏幕任意区域（支持多显示器与独立 DPI），在原文位置直接覆盖译文，保留排版、字号、配色、横竖排及倾斜角度，适配软件界面、网页文档、表格及漫画气泡与无气泡漂浮字。
+- **连续翻译**：持续监测框选区域变化，翻页后自动重译；译文层支持点击穿透，便于连续阅读漫画与电子书。
+- **翻译上次区域**：单次按键复用本次会话的上一次选区，快速刷新当前画面译文。
+- **悬浮工具条与划词复制**：支持「译文 / 原图 / AI 识图」切换、直接切换源/目标语言重译、拖动选区边框移动重译，以及译文与原图划词复制（双击选词、三击选行、`Ctrl+A`、`Ctrl+C`）。
+- **翻译工作台**：支持多轮文本翻译与图片附件翻译（选择、粘贴或拖入，单次最多 4 张、单张上限 20 MB，需视觉模型），内置 86 种目标语言并支持一键互换。
+- **内置离线多语种 OCR**：默认在本地完成文字识别后仅提交文本，支持自动识别、中/英/日（含漫画竖排）/韩、欧洲拉丁语系、俄语/西里尔语系、泰语、阿拉伯语、希腊语与印地语/天城文。
+- **外观与系统集成**：支持字体、字号（自动匹配或 12–48 号）、颜色（自动配色或预设）、描边预设与背景遮盖度（10%–100%）实时预览；支持 4 组自定义全局快捷键、开机自启、系统托盘、中英文界面与系统明暗主题自适应。
 
-### 截图翻译
+## 动态演示
 
-框选屏幕区域后，由本地引擎识别原文文字与排版形态，按段落或对话分组送入所选模型翻译，并在原位覆盖显示译文。
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="resources/examples/hero-continuous-zh.gif" alt="连续翻译演示" />
+      <br />
+      <sub>连续翻译 · 翻页自动刷新原位译文</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="resources/examples/demo-overlay-zh.gif" alt="截图翻译与悬浮工具条交互演示" />
+      <br />
+      <sub>截图翻译 · 视图切换与划词复制</sub>
+    </td>
+  </tr>
+</table>
 
-- **排版自适应**：横排页面与竖排漫画自动分组并统一同段或同气泡字号，竖排内容沿原列位置逐列排布；原位覆盖时自动避让并保留表格边框、分隔线与下划线等结构线。
-- **原文语言**：支持自动识别（本地）、英语、日语、韩语、中文、欧洲拉丁语系、俄语 / 西里尔语系、泰语、阿拉伯语、希腊语及印地语 / 天城文；本地识别未取到文字时，具备视觉能力的模型直接读取整张截图翻译。
-- **单次与复用**：支持 **截图翻译** 与 **翻译上次区域**，并在原位译文工具条中切换 **译文**、**原图**、**阅读** 与 **AI识图**，以及重新框选；各视图中的可识别文字均支持自由划选（含 `Shift` 连续扩展、`Ctrl` 多段选区、双击选词、三击选行与 `Ctrl+A` 全选），选中后可通过浮动 **复制** 按钮或 `Ctrl+C` / `Ctrl+X` 复制至剪贴板。
+<p align="center">
+  <sub>演示漫画素材：《向黑杰克问好》（『ブラックジャックによろしく』），作者：佐藤秀峰，依据作者公开的免费二次利用授权使用。</sub>
+</p>
 
-### 连续翻译
+## 支持的服务
 
-适合阅读漫画、电子书、文档或翻页类画面。框选一次区域并进入连续模式后：
+| 类别 | 内置预设 |
+| --- | --- |
+| OpenAI 兼容模型 | DeepSeek、OpenAI、阿里云百炼 / 通义千问（含 `qwen-mt`）、火山方舟 / 豆包、Moonshot / Kimi、智谱 / GLM、硅基流动、自定义 OpenAI Compatible |
+| 原生模型接口 | Google Gemini、Anthropic Claude |
+| 专用翻译服务 | DeepL、Microsoft Azure Translator |
 
-- **鼠标穿透**：译文叠层不拦截鼠标事件，可直接点击下层窗口进行翻页或交互。
-- **自动重译**：在下层画面点击或监测到选区画面变化时自动隐藏旧译文，待画面恢复稳定后重新捕获并翻译。
-- **状态浮条**：翻页等待与重译期间在区域附近显示当前状态（等待翻页、检测到画面变化等），按 `Esc`、点击译文工具条 **关闭** 或状态浮条关闭按钮退出连续翻译。
+各服务提供方配置独立保存，支持获取模型列表、连接自检、自定义请求参数 JSON、超时设置（1–300 秒）与网络代理（系统代理 / 直连 / 自定义 HTTP 代理）。
 
-### 文本翻译
+默认流程通过本地离线 OCR 提取文本后仅发送纯文字（不上传截图），**Token 消耗极低**。为兼顾屏幕翻译与漫画连续翻页的响应速度，建议优先选用首字延迟（TTFT）低、输出速度快的轻量级 **Flash 模型**（如各类 `flash` / 极速版非推理模型）。
 
-支持输入文字、粘贴图片或拖入图片文件后发送，按所选目标语言返回译文。每次最多附加 4 张图片，单张图片上限 20 MB（多帧图片读取第一帧）。会话支持复制、停止、重试与清空。
+## 界面一览
 
-### 模型连接
+<p align="center">
+  <img src="resources/examples/ui-workbench-zh.png" width="780" alt="翻译工作台界面" />
+  <br />
+  <sub>翻译工作台</sub>
+</p>
 
-支持 OpenAI Compatible、DeepSeek、OpenAI、通义千问、豆包、Kimi、GLM、硅基流动、Gemini 与 Claude 等通用模型服务，以及 DeepL、Azure Translator 与 Qwen-MT 专用翻译接口。文本翻译与截图翻译共用当前连接配置，各服务参数分别保存。
+<p align="center">
+  <img src="resources/examples/ui-capture-zh.png" width="780" alt="屏幕捕获与外观设置界面" />
+  <br />
+  <sub>屏幕捕获与外观设置</sub>
+</p>
+
+<p align="center">
+  <img src="resources/examples/ui-connection-zh.png" width="780" alt="模型连接配置界面" />
+  <br />
+  <sub>模型连接</sub>
+</p>
 
 ## 运行条件
 
-- Windows 10 1809 及以上 x64 系统
-- 网络连接与用户自备的 API 密钥
-- 本地识别组件随程序附带，无需额外安装 Python、CUDA 或 GPU 运行环境
-
-通用模型服务中涉及图片输入（文本贴图或「AI识图翻译」）时，要求所选模型具备视觉识别能力；选择 DeepL、Azure Translator 或 Qwen-MT 等纯文本协议时，截图翻译以本地识别出的文字请求调用。
-
-从 [GitHub Releases](https://github.com/DS-BigMountain/ScreenAITranslator/releases/latest) 下载安装包或便携包。便携版完整解压后运行 `你给我翻译翻译什么叫翻译.exe`，程序需与附带的运行时、图标、`models` 目录及许可证文件共同使用。
+- Windows 10（1809 / 17763 及以上）或 Windows 11，64 位（x64）
+- 任意受支持模型或翻译服务的 API Key
 
 ## 使用方法
 
-1. **配置连接**：进入 **模型连接** 页，选择服务提供方并填写 API 地址、密钥与模型名称（Azure 另需填写服务区域）。可点击 **获取模型列表** 或 **测试 API** 验证连通性。
-2. **常规与快捷键**：在 **设置** 页可配置开机自动启动、系统托盘图标显示、界面语言以及 **截图翻译**、**连续翻译**、**翻译上次区域** 与 **打开主窗口** 四项全局快捷键；捕获相关快捷键亦可在 **屏幕捕获** 页的各方式卡片中直接点击修改。
-3. **文本翻译**：在 **翻译工作台** 选择识别语种与目标语言，输入文本或添加图片后发送（`Enter` 发送、`Shift+Enter` 换行）。
-4. **截图翻译**：点击 **截图翻译** 或触发对应快捷键截取区域（按 `Esc` 或右键取消）；**翻译上次区域** 复用上一次截图位置。完成后可通过底部悬浮工具条切换 **译文**、**原图**、**阅读** 或发起单次 **AI识图**，按 `Esc` 或点击关闭退出视图。
-5. **连续翻译**：点击 **连续翻译** 或触发连续翻译快捷键选定目标阅读区域，即可直接点击页面翻页并等待自动刷新译文；按 `Esc` 或点击工具条关闭按钮结束连续模式。
-6. **识别语种与外观**：在 **屏幕捕获** 页配置截图识别语种（OCR 引擎），并调整译文字体、自动/固定字号、文字颜色匹配、描边样式及背景遮盖程度。
-7. **诊断与日志**：在 **设置** 页开启 **记录翻译日志** 后最多保留最近 30 次记录，可通过 **导出日志** 或托盘菜单导出日志压缩包。
+1. 前往 [Releases](https://github.com/DS-BigMountain/DefineTranslate/releases/latest) 下载安装程序（`Setup.exe`）或便携包（`portable.zip`），安装包与便携包均已包含运行库与离线 OCR 模型。
+2. 启动后进入**模型连接**，选择服务提供方，填写 API 密钥与模型名称（可点击**获取模型列表**），点击**测试 API** 验证通过后**保存设置**。
+3. 在**屏幕捕获**卡片或**设置 → 全局快捷键**中绑定快捷键（截图翻译、连续翻译、翻译上次区域、打开主窗口），保存后即可全局触发；也可在主窗口直接启动。
 
-## 数据与隐私
+如需使用录屏软件录制连续翻译浮层与工具条，可附带 `--allow-capture` 参数启动。
 
-配置保存在 `%LOCALAPPDATA%\ScreenAITranslator`，API 密钥由 Windows 用户凭据保护。网络支持系统代理、直连与自定义 HTTP 代理，高级选项提供请求时限与自定义 JSON 请求参数。
+## 隐私与本地数据
 
-文本会话与截图上下文仅在内存中保存，程序退出后清除；上一次截图坐标仅在本次运行会话内保留。基础诊断仅记录阶段耗时且不写入密钥；仅当开启 **记录翻译日志** 时，单次截图与请求正文会写入对应追踪目录。
+- 配置文件保存于 `%LOCALAPPDATA%\DefineTranslate\`，API 密钥通过 Windows DPAPI 绑定当前用户加密存储。
+- 屏幕翻译默认在本地执行 OCR 并仅发送提取后的文字；仅在使用**AI 识图**或在工作台附加图片时上传图像。
+- 翻译日志默认关闭；开启后最多保留最近 30 次记录，可在设置或托盘菜单导出为 ZIP。
+
+## 从源码构建
+
+构建环境：Windows x64、Visual Studio 2022 或 2026（C++ 桌面开发组件）、CMake 3.24+、PowerShell。
+
+构建便携包：
+
+```powershell
+./scripts/build.ps1 -Configuration Release
+```
+
+构建便携包与安装程序：
+
+```powershell
+./scripts/build.ps1 -Configuration Release -Package -BootstrapInno
+```
+
+## 许可证
+
+[MIT License](LICENSE)
