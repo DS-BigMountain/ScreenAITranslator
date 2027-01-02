@@ -143,6 +143,7 @@ class App {
     std::optional<Image> baselineFrame_;
     std::optional<Image> lastSample_;
     int stableCount_{};
+    int changeStreak_{};
     Monitor currentMonitor_;
     RECT anchor_{};
     bool trayAdded_{};
@@ -368,9 +369,16 @@ class App {
             return;
         const bool onControl = overlay_.IsControlPoint(pt) || progress_.IsControlPoint(pt) ||
                                IsPointInWindow(settingsWindow_.Window(), pt);
-        if (down) {
+        if (!AllowScreenCapture() && overlay_.CaptureExcluded()) {
+            // Live polling monitors the underlying screen directly through the capture-excluded overlay,
+            // so unrelated clicks must not tear down or re-trigger translation.
             ignoreNextButtonUp_ = onControl;
-            if (!onControl)
+            return;
+        }
+        const bool inRegion = Valid(anchor_) && PtInRect(&anchor_, pt) != FALSE;
+        if (down) {
+            ignoreNextButtonUp_ = onControl || !inRegion;
+            if (!onControl && inRegion)
                 PostMessageW(window_, ContinuousClickMessage, 1, 0);
         } else {
             const bool ignored = ignoreNextButtonUp_;
@@ -419,12 +427,22 @@ class App {
         baselineFrame_.reset();
         lastSample_.reset();
         stableCount_ = 0;
+        changeStreak_ = 0;
         SetTimer(window_, PollTimer, 100, nullptr);
     }
     void EnterContinuousWaiting(const wchar_t* badgeText = nullptr) {
         continuous_ = ContinuousState::Waiting;
         SetStage(Stage::Idle);
-        ShowContinuousBadge(badgeText ? badgeText : Tr(L"连续翻译中 · 等待翻页", L"Continuous · Waiting for page turn"));
+        const std::wstring status =
+            badgeText ? std::wstring(badgeText) : std::wstring(Tr(L"连续翻译中 · 等待画面稳定", L"Continuous · Waiting"));
+        if (overlay_.Count()) {
+            overlay_.SetContinuousWaiting(status, true);
+        } else if (Valid(anchor_) && !currentMonitor_.id.empty()) {
+            overlay_.BeginContinuousSession(
+                anchor_, currentMonitor_, status, true, false,
+                [this] { Post([this] { ExitContinuous(); }); }, settings_,
+                [this] { Post([this] { Begin(false, true, true); }); });
+        }
         ResetContinuousStability();
     }
     void ExitContinuous() {
@@ -436,6 +454,7 @@ class App {
         baselineFrame_.reset();
         lastSample_.reset();
         stableCount_ = 0;
+        changeStreak_ = 0;
         continuousCache_.Clear();
         RemoveContinuousHooks();
         overlay_.CloseContinuousBadge();
@@ -451,7 +470,12 @@ class App {
             progress_.Close();
             SetStage(Stage::Idle);
             continuous_ = ContinuousState::Displaying;
-            ShowContinuousBadge(std::wstring(Tr(L"连续翻译异常 · ", L"Continuous error · ")) + message);
+            const std::wstring status =
+                std::wstring(Tr(L"连续翻译异常 · ", L"Continuous error · ")) + message;
+            if (overlay_.Count())
+                overlay_.SetContinuousWaiting(status, false);
+            else
+                ShowContinuousBadge(status);
             return;
         }
         Notice(message);
@@ -477,27 +501,47 @@ class App {
     void StartProgress(unsigned long long id, const Image& screenshot) {
         if (id != generation_)
             return;
+        if (continuous_ != ContinuousState::Inactive) {
+            progress_.Close();
+            const std::wstring status = Tr(L"连续翻译中 · 识别中", L"Continuous · Recognizing");
+            if (overlay_.Count()) {
+                overlay_.SetContinuousStatus(status, true, true);
+            } else {
+                overlay_.BeginContinuousSession(
+                    anchor_, currentMonitor_, status, true, true,
+                    [this, id] {
+                        Post([this, id] {
+                            if (id == generation_)
+                                ExitContinuous();
+                        });
+                    },
+                    settings_,
+                    [this, id] {
+                        Post([this, id] {
+                            if (id == generation_)
+                                Begin(false, true, true);
+                        });
+                    });
+            }
+            SetStage(Stage::Preprocessing);
+            return;
+        }
         if (!progress_.Count()) {
             RECT local = anchor_;
             OffsetRect(&local, -currentMonitor_.rect.left, -currentMonitor_.rect.top);
-            const bool continuous = continuous_ != ContinuousState::Inactive;
             progress_.Progress(
                 anchor_, currentMonitor_, Crop(screenshot, local),
                 [this, id] {
                     Post([this, id] {
-                        if (id == generation_) {
-                            if (continuous_ != ContinuousState::Inactive)
-                                ExitContinuous();
-                            else
-                                Cancel();
-                        }
+                        if (id == generation_)
+                            Cancel();
                     });
                 },
-                settings_, continuous,
-                [this, id, continuous] {
-                    Post([this, id, continuous] {
+                settings_, false,
+                [this, id] {
+                    Post([this, id] {
                         if (id == generation_)
-                            Begin(false, true, continuous);
+                            Begin(false, true, false);
                     });
                 });
             overlay_.CloseContinuousBadge();
@@ -606,7 +650,7 @@ class App {
             if (continuous_ == ContinuousState::Displaying || continuous_ == ContinuousState::Translating) {
                 ++generation_;
                 worker_.Cancel();
-                CloseOverlay();
+                progress_.Close();
                 EnterContinuousWaiting();
             } else if (continuous_ == ContinuousState::Waiting) {
                 ResetContinuousStability();
@@ -619,19 +663,31 @@ class App {
         if (continuous_ == ContinuousState::Translating || continuous_ == ContinuousState::Displaying) {
             if (!baselineFrame_)
                 return;
-            if (FramesMatch(*baselineFrame_, sample))
+            if (FramesMatch(*baselineFrame_, sample)) {
+                changeStreak_ = 0;
                 return;
-            // Any region pixel change during translation or display exits display/translating and waits
-            // for the new page to settle across 3 consecutive 0.1 s checks.
+            }
+            // Require 2 consecutive differing samples (200 ms) so transient single-frame flicker
+            // or cursor blinks never abort an in-flight translation or flicker the overlay.
+            if (++changeStreak_ < 2)
+                return;
             ++generation_;
             worker_.Cancel();
-            CloseOverlay();
+            progress_.Close();
             baselineFrame_.reset();
             lastSample_ = std::move(sample);
             stableCount_ = 0;
+            changeStreak_ = 0;
             continuous_ = ContinuousState::Waiting;
             SetStage(Stage::Idle);
-            ShowContinuousBadge(Tr(L"连续翻译中 · 检测到画面变化", L"Continuous · Screen change detected"));
+            if (overlay_.Count()) {
+                overlay_.SetContinuousWaiting(Tr(L"连续翻译中 · 等待画面稳定", L"Continuous · Waiting"), true);
+            } else {
+                overlay_.BeginContinuousSession(
+                    anchor_, currentMonitor_, Tr(L"连续翻译中 · 等待画面稳定", L"Continuous · Waiting"),
+                    true, false, [this] { Post([this] { ExitContinuous(); }); }, settings_,
+                    [this] { Post([this] { Begin(false, true, true); }); });
+            }
             return;
         }
         if (continuous_ != ContinuousState::Waiting)
@@ -648,8 +704,17 @@ class App {
                 baselineFrame_ = std::move(lastSample_);
                 lastSample_.reset();
                 stableCount_ = 0;
+                changeStreak_ = 0;
                 continuous_ = ContinuousState::Translating;
-                ShowContinuousBadge(Tr(L"连续翻译中 · 正在识别文字...", L"Continuous · Recognizing text..."));
+                if (overlay_.Count()) {
+                    overlay_.SetContinuousStatus(Tr(L"连续翻译中 · 识别中", L"Continuous · Recognizing"),
+                                                 true, true);
+                } else {
+                    overlay_.BeginContinuousSession(
+                        anchor_, currentMonitor_, Tr(L"连续翻译中 · 识别中", L"Continuous · Recognizing"),
+                        true, true, [this] { Post([this] { ExitContinuous(); }); }, settings_,
+                        [this] { Post([this] { Begin(false, true, true); }); });
+                }
                 SetStage(Stage::Capture);
                 RunTranslationTask(++generation_, currentMonitor_, anchor_);
             }
@@ -662,10 +727,7 @@ class App {
         if (continuous_ == ContinuousState::Inactive || continuous_ == ContinuousState::Selecting ||
             monitorInFlight_ || !Valid(anchor_))
             return;
-        if (continuous_ == ContinuousState::Translating &&
-            (!baselineFrame_ || AllowScreenCapture() || !progress_.CaptureExcluded()))
-            return;
-        if (continuous_ == ContinuousState::Displaying &&
+        if ((continuous_ == ContinuousState::Translating || continuous_ == ContinuousState::Displaying) &&
             (!baselineFrame_ || AllowScreenCapture() || !overlay_.CaptureExcluded()))
             return;
         monitorInFlight_ = true;
@@ -730,6 +792,10 @@ class App {
             if (continuous) {
                 sessionContinuous_ = true;
                 continuous_ = ContinuousState::Translating;
+                overlay_.BeginContinuousSession(
+                    *region, monitor, Tr(L"连续翻译中 · 识别中", L"Continuous · Recognizing"), true, true,
+                    [this] { Post([this] { ExitContinuous(); }); }, settings_,
+                    [this] { Post([this] { Begin(false, true, true); }); });
                 InstallContinuousHooks();
                 SetTimer(window_, PollTimer, 100, nullptr);
             }
@@ -818,12 +884,22 @@ class App {
                     // One fixed line per stage: the recognition pass names itself, and the request that
                     // follows reports translation. Placement finishes so quickly that it keeps the last line.
                     if (phase == TranslationPhase::Recognizing) {
-                        progress_.SetProgressText(
-                            Tr(L"文字识别中 · 点击 × 取消", L"Recognizing text · Click × to cancel"));
+                        if (continuous_ != ContinuousState::Inactive) {
+                            overlay_.SetContinuousStatus(
+                                Tr(L"连续翻译中 · 识别中", L"Continuous · Recognizing"), true, true);
+                        } else {
+                            progress_.SetProgressText(
+                                Tr(L"文字识别中 · 点击 × 取消", L"Recognizing text · Click × to cancel"));
+                        }
                         SetStage(Stage::Preprocessing);
                     } else if (phase == TranslationPhase::Requesting) {
-                        progress_.SetProgressText(Tr(L"正在翻译内容 · 可点击「关闭」或按 Esc 取消",
-                                                     L"Translating · Click Close or press Esc to cancel"));
+                        if (continuous_ != ContinuousState::Inactive) {
+                            overlay_.SetContinuousStatus(
+                                Tr(L"连续翻译中 · 翻译中", L"Continuous · Translating"), true, true);
+                        } else {
+                            progress_.SetProgressText(Tr(L"正在翻译内容 · 可点击「关闭」或按 Esc 取消",
+                                                         L"Translating · Click Close or press Esc to cancel"));
+                        }
                         SetStage(Stage::Requesting);
                     } else {
                         SetStage(Stage::Layout);
@@ -894,33 +970,39 @@ class App {
         settingsWindow_.SyncScreenLanguages(settings_.ocrMode, settings_.screenTargetLanguage);
         const auto region = anchor_;
         const auto monitor = currentMonitor_;
-        Cancel();
+        const bool passthrough = continuous_ != ContinuousState::Inactive;
+        if (passthrough) {
+            ++generation_;
+            worker_.Cancel();
+            progress_.Close();
+        } else {
+            Cancel();
+        }
         anchor_ = region;
         currentMonitor_ = monitor;
         const auto id = generation_;
         const auto options = settings_;
         const auto history = context_.Get(options.contextEnabled, options.contextSize, options.screenTargetLanguage);
         auto secret = std::make_shared<Secret>(key_);
-        const bool passthrough = continuous_ != ContinuousState::Inactive;
-        progress_.Progress(
-            region, monitor, *sourceImage,
-            [this, id] {
-                Post([this, id] {
-                    if (id == generation_) {
-                        if (continuous_ != ContinuousState::Inactive)
-                            ExitContinuous();
-                        else
+        if (passthrough) {
+            overlay_.SetContinuousStatus(Tr(L"连续翻译中 · 翻译中", L"Continuous · Translating"), true, true);
+        } else {
+            progress_.Progress(
+                region, monitor, *sourceImage,
+                [this, id] {
+                    Post([this, id] {
+                        if (id == generation_)
                             Cancel();
-                    }
+                    });
+                },
+                options, false,
+                [this, id] {
+                    Post([this, id] {
+                        if (id == generation_)
+                            Begin(false, true, false);
+                    });
                 });
-            },
-            options, passthrough,
-            [this, id, passthrough] {
-                Post([this, id, passthrough] {
-                    if (id == generation_)
-                        Begin(false, true, passthrough);
-                });
-            });
+        }
         SetStage(Stage::Preprocessing);
         worker_.Submit([this, id, monitor, sourceImage, region, options, history, secret,
                         reusedDetection = std::move(reusedDetection)](std::stop_token stop) mutable {
@@ -969,8 +1051,11 @@ class App {
                 progress_.Close();
                 SetStage(Stage::Idle);
                 continuous_ = ContinuousState::Displaying;
-                ShowContinuousBadge(
-                    Tr(L"连续翻译中 · 当前区域未识别到文字", L"Continuous · No text detected in region"));
+                const std::wstring status = Tr(L"连续翻译中 · 未识别到文字", L"Continuous · No text");
+                if (overlay_.Count())
+                    overlay_.SetContinuousWaiting(status, true);
+                else
+                    ShowContinuousBadge(status);
                 return;
             }
             Notice(Tr(L"未识别到文字", L"No text detected"));
@@ -982,36 +1067,48 @@ class App {
         const bool textOnly = prepared.textOnly;
         DiagnosticContext context(id);
         DiagnosticSpan display("display");
-        overlay_.Show(
-            blocks, options, monitor.dpi,
-            [this, id] {
-                Post([this, id] {
-                    if (id == generation_) {
-                        if (continuous_ != ContinuousState::Inactive)
+        if (passthrough) {
+            overlay_.ShowContinuousResult(
+                blocks, options, monitor.dpi,
+                [this, id] {
+                    Post([this, id] {
+                        if (id == generation_)
                             ExitContinuous();
-                        else
+                    });
+                },
+                [this, id] {
+                    Post([this, id] {
+                        if (id == generation_ && stage_ == Stage::Displaying)
+                            Begin(false, true, true);
+                    });
+                });
+        } else {
+            overlay_.Show(
+                blocks, options, monitor.dpi,
+                [this, id] {
+                    Post([this, id] {
+                        if (id == generation_)
                             CloseOverlay();
-                    }
-                });
-            },
-            [this, id] {
-                Post([this, id] {
-                    if (id == generation_ && stage_ == Stage::Displaying)
-                        Begin(false, true, continuous_ != ContinuousState::Inactive);
-                });
-            },
-            passthrough ? std::function<void(RECT)>{}
-                        : [this, id, monitor](RECT region) {
-                              Post([this, id, monitor, region] {
-                                  if (id != generation_ || stage_ != Stage::Displaying)
-                                      return;
-                                  // The fixed path closes the old overlay before capturing fresh screen pixels.
-                                  sessionRegion_ = NormalizeRegion(monitor, region);
-                                  sessionContinuous_ = false;
-                                  Begin(true);
-                              });
-                          },
-            passthrough);
+                    });
+                },
+                [this, id] {
+                    Post([this, id] {
+                        if (id == generation_ && stage_ == Stage::Displaying)
+                            Begin(false, true, false);
+                    });
+                },
+                [this, id, monitor](RECT region) {
+                    Post([this, id, monitor, region] {
+                        if (id != generation_ || stage_ != Stage::Displaying)
+                            return;
+                        // The fixed path closes the old overlay before capturing fresh screen pixels.
+                        sessionRegion_ = NormalizeRegion(monitor, region);
+                        sessionContinuous_ = false;
+                        Begin(true);
+                    });
+                },
+                false);
+        }
         progress_.Close();
         lastDetection_ = prepared.detection;
         lastOcrMode_ = prepared.ocrModeUsed;
@@ -1026,7 +1123,6 @@ class App {
             });
         });
         if (passthrough) {
-            overlay_.CloseContinuousBadge();
             continuous_ = ContinuousState::Displaying;
         } else {
             // The result takes over the screen: everything outside the selection dims and keeps its input, and

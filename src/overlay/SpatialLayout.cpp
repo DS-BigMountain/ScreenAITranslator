@@ -205,16 +205,60 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
             size_t tRingSampled = 0;
             const int ryTop0 = std::max(0, int(box.top) - 2);
             const int ryBot1 = std::min(image.height, int(box.bottom) + 2);
+            std::vector<int> trR, trG, trB;
+            std::vector<int> topR, topG, topB, botR, botG, botB;
             for (int y = ryTop0; y < box.top; ++y)
                 for (int x = tx0; x < tx1; x += step) {
-                    ++tileRingHist[key(&image.bgra[(size_t(y) * image.width + x) * 4])];
+                    const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                    ++tileRingHist[key(p)];
+                    trR.push_back(p[2]);
+                    trG.push_back(p[1]);
+                    trB.push_back(p[0]);
+                    topR.push_back(p[2]);
+                    topG.push_back(p[1]);
+                    topB.push_back(p[0]);
                     ++tRingSampled;
                 }
             for (int y = box.bottom; y < ryBot1; ++y)
                 for (int x = tx0; x < tx1; x += step) {
-                    ++tileRingHist[key(&image.bgra[(size_t(y) * image.width + x) * 4])];
+                    const auto* p = &image.bgra[(size_t(y) * image.width + x) * 4];
+                    ++tileRingHist[key(p)];
+                    trR.push_back(p[2]);
+                    trG.push_back(p[1]);
+                    trB.push_back(p[0]);
+                    botR.push_back(p[2]);
+                    botG.push_back(p[1]);
+                    botB.push_back(p[0]);
                     ++tRingSampled;
                 }
+            int extMedR = tbr, extMedG = tbg, extMedB = tbb;
+            bool hasExtMed = false;
+            if (boxHeight >= 22 && trR.size() >= 8) {
+                bool extTopBotAgree = true;
+                if (topR.size() >= 4 && botR.size() >= 4) {
+                    const size_t tMid = topR.size() / 2, bMid = botR.size() / 2;
+                    std::nth_element(topR.begin(), topR.begin() + tMid, topR.end());
+                    std::nth_element(topG.begin(), topG.begin() + tMid, topG.end());
+                    std::nth_element(topB.begin(), topB.begin() + tMid, topB.end());
+                    std::nth_element(botR.begin(), botR.begin() + bMid, botR.end());
+                    std::nth_element(botG.begin(), botG.begin() + bMid, botG.end());
+                    std::nth_element(botB.begin(), botB.begin() + bMid, botB.end());
+                    if (std::abs(topR[tMid] - botR[bMid]) + std::abs(topG[tMid] - botG[bMid]) +
+                            std::abs(topB[tMid] - botB[bMid]) >
+                        84)
+                        extTopBotAgree = false;
+                }
+                if (extTopBotAgree) {
+                    const size_t mid = trR.size() / 2;
+                    std::nth_element(trR.begin(), trR.begin() + mid, trR.end());
+                    std::nth_element(trG.begin(), trG.begin() + mid, trG.end());
+                    std::nth_element(trB.begin(), trB.begin() + mid, trB.end());
+                    extMedR = trR[mid];
+                    extMedG = trG[mid];
+                    extMedB = trB[mid];
+                    hasExtMed = true;
+                }
+            }
             if (tRingSampled >= 8) {
                 const auto trMode = std::max_element(tileRingHist.begin(), tileRingHist.end());
                 if (*trMode >= tRingSampled * .45) {
@@ -229,6 +273,13 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
                         tbg = trbg;
                         tbb = trbb;
                     }
+                } else if (hasExtMed && *tMode < tSampled * .55 &&
+                           std::abs(tbr - extMedR) + std::abs(tbg - extMedG) + std::abs(tbb - extMedB) > 72) {
+                    // On bokeh / gradients, the 2 px top/bottom exterior ring also spreads across bins;
+                    // its per-channel median rescues the true tile backdrop from bold white glyphs.
+                    tbr = extMedR;
+                    tbg = extMedG;
+                    tbb = extMedB;
                 }
             }
             std::array<std::array<size_t, 256>, 3> tCh{};
@@ -285,6 +336,8 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
                         }
                     }
                     tiles[size_t(t)] = {rMed[2], rMed[1], rMed[0], true};
+                } else if (hasExtMed) {
+                    tiles[size_t(t)] = {extMedR, extMedG, extMedB, true};
                 }
             }
         }
@@ -354,12 +407,26 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
                 rowBlue = sample[2][middle];
             }
         }
+        const bool hasExtVertPair = box.top >= 1 && box.bottom < image.height;
         for (int x = box.left; x < box.right; ++x) {
             auto p = &image.bgra[(size_t(y) * image.width + x) * 4];
             const auto& ref = numTiles > 1 ? tiles[size_t((x - box.left) / kTileWidth)]
                                            : TileBackdrop{rowRed, rowGreen, rowBlue, true};
             int distance =
                 std::abs(int(p[2]) - ref.r) + std::abs(int(p[1]) - ref.g) + std::abs(int(p[0]) - ref.b);
+            // When a tile straddles a vertical surface transition (e.g. a blue text-selection
+            // highlight next to a dark backdrop or a curtain stripe), pixels matching the exact
+            // exterior pixels directly above AND below column x are background, never glyph ink.
+            if (distance >= 65 && numTiles > 1 && hasExtVertPair) {
+                const auto* pTop = &image.bgra[(size_t(box.top - 1) * image.width + x) * 4];
+                const auto* pBot = &image.bgra[(size_t(box.bottom) * image.width + x) * 4];
+                const int dTop = std::abs(int(p[2]) - int(pTop[2])) + std::abs(int(p[1]) - int(pTop[1])) +
+                                 std::abs(int(p[0]) - int(pTop[0]));
+                const int dBot = std::abs(int(p[2]) - int(pBot[2])) + std::abs(int(p[1]) - int(pBot[1])) +
+                                 std::abs(int(p[0]) - int(pBot[0]));
+                if (dTop < 28 && dBot < 28)
+                    distance = std::max(dTop, dBot);
+            }
             if (distance < 65) {
                 currentRun = 0;
                 continue;
@@ -373,8 +440,10 @@ PixelText InspectTextPixels(const Image& image, RECT box) {
                 inkMark[size_t(y - box.top) * size_t(boxWidth) + size_t(x - box.left)] = 1;
         }
         // Exclude solid horizontal rules and underlines from ink colour sampling and row bounds.
+        // Dense bold headings can fill 85-93% of a row across their x-height band while still
+        // having broken runs (`!isHorizontalRule`), so keep rows up to 96% coverage.
         const bool isHorizontalRule = boxWidth >= 32 && maxRun > std::max(28, int(boxWidth * .55));
-        if (!isHorizontalRule && rowCount >= 2 && rowCount < Width(box) * .85) {
+        if (!isHorizontalRule && rowCount >= 2 && rowCount < Width(box) * .96) {
             for (int x = rowLeft; x < rowRight; ++x) {
                 if (boxWidth > 0 && boxHeight > 0 &&
                     !inkMark[size_t(y - box.top) * size_t(boxWidth) + size_t(x - box.left)])
@@ -1120,6 +1189,45 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
     const int coverHeight = int(region.bottom - region.top);
     if (coverWidth <= 0 || coverHeight <= 0 || !Valid(region))
         return cover;
+    const COLORREF glyphColor = textColor.value_or(RGB(0, 0, 0));
+    const bool hasGlyphColor = textColor.has_value();
+    // Guard against inverted surfaceRef (e.g. dense bold white heading hijacking tile mode):
+    // if surfaceRef landed on the glyph color itself, rescue it from the exterior top/bottom strip.
+    if (hasGlyphColor &&
+        std::abs(int(GetRValue(surfaceRef)) - int(GetRValue(glyphColor))) +
+                std::abs(int(GetGValue(surfaceRef)) - int(GetGValue(glyphColor))) +
+                std::abs(int(GetBValue(surfaceRef)) - int(GetBValue(glyphColor))) <
+            55) {
+        std::vector<int> eR, eG, eB;
+        const int ex0 = std::max(0, int(region.left) - 4);
+        const int ex1 = std::min(image.width, int(region.right) + 4);
+        const int eyTop0 = std::max(0, int(region.top) - 5);
+        const int eyBot1 = std::min(image.height, int(region.bottom) + 5);
+        auto pushExt = [&](int sx, int sy) {
+            const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
+            if (std::abs(int(p[2]) - GetRValue(glyphColor)) +
+                    std::abs(int(p[1]) - GetGValue(glyphColor)) +
+                    std::abs(int(p[0]) - GetBValue(glyphColor)) >=
+                55) {
+                eR.push_back(p[2]);
+                eG.push_back(p[1]);
+                eB.push_back(p[0]);
+            }
+        };
+        for (int y = eyTop0; y < int(region.top); ++y)
+            for (int x = ex0; x < ex1; ++x)
+                pushExt(x, y);
+        for (int y = int(region.bottom); y < eyBot1; ++y)
+            for (int x = ex0; x < ex1; ++x)
+                pushExt(x, y);
+        if (eR.size() >= 8) {
+            const size_t mid = eR.size() / 2;
+            std::nth_element(eR.begin(), eR.begin() + mid, eR.end());
+            std::nth_element(eG.begin(), eG.begin() + mid, eG.end());
+            std::nth_element(eB.begin(), eB.begin() + mid, eB.end());
+            surfaceRef = RGB(eR[mid], eG[mid], eB[mid]);
+        }
+    }
     const int reach = std::max(6, grow * 3);
     const auto cornerColor = [&](int x0, int x1, int y0, int y1, COLORREF fallback) {
         auto sampled = band(x0, x1, y0, y1, true);
@@ -1156,8 +1264,6 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
     std::vector<int> blockGreen(size_t(blocksX) * size_t(blocksY), 0);
     std::vector<int> blockBlue(size_t(blocksX) * size_t(blocksY), 0);
     std::vector<int> blockSpread(size_t(blocksX) * size_t(blocksY), 4);
-    const COLORREF glyphColor = textColor.value_or(RGB(0, 0, 0));
-    const bool hasGlyphColor = textColor.has_value();
     {
         std::vector<int> histogram(256);
         std::vector<int> reds, greens, blues;
@@ -1244,10 +1350,47 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
                     reds.swap(localSmoothReds);
                     greens.swap(localSmoothGreens);
                     blues.swap(localSmoothBlues);
-                } else if (closeReds.size() < 4) {
-                    reds.assign(1, GetRValue(surfaceRef));
-                    greens.assign(1, GetGValue(surfaceRef));
-                    blues.assign(1, GetBValue(surfaceRef));
+                } else {
+                    // Dense bold glyphs filled this 24x24 block: recover the local backdrop from
+                    // the clean exterior strips directly above and below this column slice rather
+                    // than letting thick flat glyph interiors win the median.
+                    std::vector<int> extR, extG, extB;
+                    const int sx0 = std::clamp(int(region.left) + x0, 0, image.width - 1);
+                    const int sx1 = std::clamp(int(region.left) + x1, sx0 + 1, image.width);
+                    const int syTop0 = std::max(0, int(region.top) - 5);
+                    const int syBot1 = std::min(image.height, int(region.bottom) + 5);
+                    auto collectExt = [&](int sx, int sy) {
+                        const auto* p = &image.bgra[(size_t(sy) * image.width + sx) * 4];
+                        const int dg =
+                            hasGlyphColor ? (std::abs(int(p[2]) - GetRValue(glyphColor)) +
+                                             std::abs(int(p[1]) - GetGValue(glyphColor)) +
+                                             std::abs(int(p[0]) - GetBValue(glyphColor)))
+                                          : 999;
+                        if (dg >= 54) {
+                            extR.push_back(p[2]);
+                            extG.push_back(p[1]);
+                            extB.push_back(p[0]);
+                        }
+                    };
+                    for (int sy = syTop0; sy < int(region.top); ++sy)
+                        for (int sx = sx0; sx < sx1; ++sx)
+                            collectExt(sx, sy);
+                    for (int sy = int(region.bottom); sy < syBot1; ++sy)
+                        for (int sx = sx0; sx < sx1; ++sx)
+                            collectExt(sx, sy);
+                    if (extR.size() >= 6) {
+                        reds.swap(extR);
+                        greens.swap(extG);
+                        blues.swap(extB);
+                    } else if (closeReds.size() >= 4) {
+                        reds.swap(closeReds);
+                        greens.swap(closeGreens);
+                        blues.swap(closeBlues);
+                    } else {
+                        reds.assign(1, GetRValue(surfaceRef));
+                        greens.assign(1, GetGValue(surfaceRef));
+                        blues.assign(1, GetBValue(surfaceRef));
+                    }
                 }
                 const auto medianOf = [&histogram](std::vector<int>& values) -> int {
                     std::fill(histogram.begin(), histogram.end(), 0);
@@ -1758,8 +1901,33 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
                     const bool exteriorSpill = borderExits >= 3 && outTight * 10 >= (inTight + outTight) * 6;
                     for (int idx : comp) {
                         const int cx = idx % coverWidth, cy = idx / coverWidth;
-                        if (exteriorSpill || !insideTightText(int(region.left) + cx, int(region.top) + cy))
+                        const int gx = int(region.left) + cx, gy = int(region.top) + cy;
+                        if (exteriorSpill) {
                             structMask[size_t(idx)] = 1;
+                        } else if (!insideTightText(gx, gy)) {
+                            // Never protect glyph tips poking 1-2 px past a tight DBNet box when
+                            // the pixel matches the measured glyph color (e.g. tall bold capitals).
+                            bool nearGlyphTip = false;
+                            if (hasGlyphColor &&
+                                (insideTightText(gx, gy + 1) || insideTightText(gx, gy + 2) ||
+                                 insideTightText(gx, gy - 1) || insideTightText(gx, gy - 2))) {
+                                const int sxC = std::clamp(gx, 0, image.width - 1);
+                                const int syC = std::clamp(gy, 0, image.height - 1);
+                                const auto* gp = &image.bgra[(size_t(syC) * image.width + sxC) * 4];
+                                const int dg = std::abs(int(gp[2]) - GetRValue(glyphColor)) +
+                                               std::abs(int(gp[1]) - GetGValue(glyphColor)) +
+                                               std::abs(int(gp[0]) - GetBValue(glyphColor));
+                                const size_t blk =
+                                    size_t(cy / blockSize) * size_t(blocksX) + size_t(cx / blockSize);
+                                const int ds = std::abs(int(gp[2]) - blockRed[blk]) +
+                                               std::abs(int(gp[1]) - blockGreen[blk]) +
+                                               std::abs(int(gp[0]) - blockBlue[blk]);
+                                if (dg <= 76 && dg < ds)
+                                    nearGlyphTip = true;
+                            }
+                            if (!nearGlyphTip)
+                                structMask[size_t(idx)] = 1;
+                        }
                     }
                 }
             }
@@ -1768,14 +1936,58 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
     for (size_t idx = 0; idx < glyphMask.size(); ++idx)
         if (structMask[idx])
             glyphMask[idx] = 0;
+    // Measure backdrop variation strictly across blocks inside `source` so flat UI tabs or
+    // buttons whose padded border touches a different window color never trigger photo relaxation.
+    int maxBlockJump = 0;
+    int interiorBlocks = 0;
+    int flatInteriorBlocks = 0;
+    const auto blockInsideSource = [&](int bx, int by) -> bool {
+        const int x0 = int(region.left) + bx * blockSize;
+        const int x1 = std::min(int(region.right), x0 + blockSize);
+        const int y0 = int(region.top) + by * blockSize;
+        const int y1 = std::min(int(region.bottom), y0 + blockSize);
+        const int cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+        return cx >= source.left && cx < source.right && cy >= source.top && cy < source.bottom;
+    };
+    for (int by = 0; by < blocksY; ++by) {
+        for (int bx = 0; bx < blocksX; ++bx) {
+            if (!blockInsideSource(bx, by))
+                continue;
+            const size_t idx0 = size_t(by) * size_t(blocksX) + size_t(bx);
+            ++interiorBlocks;
+            const int dSurf = std::abs(blockRed[idx0] - GetRValue(surfaceRef)) +
+                              std::abs(blockGreen[idx0] - GetGValue(surfaceRef)) +
+                              std::abs(blockBlue[idx0] - GetBValue(surfaceRef));
+            if (blockSpread[idx0] <= 5 && dSurf <= 24)
+                ++flatInteriorBlocks;
+            if (bx + 1 < blocksX && blockInsideSource(bx + 1, by)) {
+                const size_t idxR = idx0 + 1;
+                maxBlockJump = std::max(maxBlockJump,
+                                        std::abs(blockRed[idx0] - blockRed[idxR]) +
+                                            std::abs(blockGreen[idx0] - blockGreen[idxR]) +
+                                            std::abs(blockBlue[idx0] - blockBlue[idxR]));
+            }
+            if (by + 1 < blocksY && blockInsideSource(bx, by + 1)) {
+                const size_t idxD = idx0 + size_t(blocksX);
+                maxBlockJump = std::max(maxBlockJump,
+                                        std::abs(blockRed[idx0] - blockRed[idxD]) +
+                                            std::abs(blockGreen[idx0] - blockGreen[idxD]) +
+                                            std::abs(blockBlue[idx0] - blockBlue[idxD]));
+            }
+        }
+    }
+    const bool varyingPhotoSurface =
+        interiorBlocks >= 4 && maxBlockJump > 28 && flatInteriorBlocks * 10 < interiorBlocks * 7;
+    const int growRadSq = (!isColumn && varyingPhotoSurface && detectedHeight >= 22.f) ? 13 : 10;
+    const int growRad = growRadSq > 10 ? 4 : 3;
     std::vector<unsigned char> grown = glyphMask;
     for (int y = 0; y < coverHeight; ++y)
         for (int x = 0; x < coverWidth; ++x) {
             if (!glyphMask[size_t(y) * coverWidth + x])
                 continue;
-            for (int dy = -3; dy <= 3; ++dy)
-                for (int dx = -3; dx <= 3; ++dx) {
-                    if (dx * dx + dy * dy > 10)
+            for (int dy = -growRad; dy <= growRad; ++dy)
+                for (int dx = -growRad; dx <= growRad; ++dx) {
+                    if (dx * dx + dy * dy > growRadSq)
                         continue;
                     const int nx = x + dx, ny = y + dy;
                     const int gsx = int(region.left) + nx, gsy = int(region.top) + ny;
@@ -1976,45 +2188,104 @@ std::vector<unsigned char> BuildRegionCover(const Image& image, const RECT& regi
             return float(blockBlue[index]);
         }
     };
-    for (int y = 0; y < coverHeight; ++y) {
-        const float gy = (float(y) + .5f) / float(blockSize) - .5f;
-        const int y0 = int(std::floor(gy));
-        const float ty = gy - float(y0);
-        for (int x = 0; x < coverWidth; ++x) {
-            const float gx = (float(x) + .5f) / float(blockSize) - .5f;
-            const int x0 = int(std::floor(gx));
-            const float tx = gx - float(x0);
-            const size_t idx = size_t(y) * coverWidth + x;
-            const size_t blockIdx =
-                size_t(std::clamp(y / blockSize, 0, blocksY - 1)) * size_t(blocksX) +
-                size_t(std::clamp(x / blockSize, 0, blocksX - 1));
-            const bool smoothSurface = blockSpread[blockIdx] <= 8;
-            const float weight = structMask[idx] ? 0.f
-                                 : grown[idx]    ? (smoothSurface ? .86f : .58f)
-                                 : haloMask[idx] ? (smoothSurface ? .45f : .22f)
-                                                 : 0.f;
-            if (weight <= 0.f)
-                continue;
-            auto* p = &cover[idx * 4];
-            float target[3]{};
-            for (int ch = 0; ch < 3; ++ch) {
-                const float top =
-                    blockValue(ch, x0, y0) * (1 - tx) + blockValue(ch, x0 + 1, y0) * tx;
-                const float bottom =
-                    blockValue(ch, x0, y0 + 1) * (1 - tx) + blockValue(ch, x0 + 1, y0 + 1) * tx;
-                target[ch] = top * (1 - ty) + bottom * ty;
+    if (varyingPhotoSurface) {
+        // On bokeh, photos, and rich multi-stop gradients, blending toward coarse 24x24 block
+        // medians stamps visible mosaic squares. Use alternating SOR harmonic relaxation strictly
+        // inside `grown` to reconstruct a seamless, C2-smooth continuation from surrounding pixels.
+        const size_t nCov = size_t(coverWidth) * size_t(coverHeight);
+        std::vector<float> fR(nCov), fG(nCov), fB(nCov);
+        std::vector<int> activePts;
+        activePts.reserve(nCov / 2);
+        for (size_t idx = 0; idx < nCov; ++idx) {
+            const auto* p = &cover[idx * 4];
+            fB[idx] = float(p[0]);
+            fG[idx] = float(p[1]);
+            fR[idx] = float(p[2]);
+            if (grown[idx] && !structMask[idx])
+                activePts.push_back(int(idx));
+        }
+        constexpr float kOmega = 1.55f;
+        for (int iter = 0; iter < 20; ++iter) {
+            const bool rev = (iter & 1) != 0;
+            const size_t count = activePts.size();
+            for (size_t k = 0; k < count; ++k) {
+                const int idx = activePts[rev ? (count - 1 - k) : k];
+                const int cx = idx % coverWidth, cy = idx / coverWidth;
+                float sr = 0.f, sg = 0.f, sb = 0.f;
+                int cnt = 0;
+                auto addNb = [&](int nx, int ny) {
+                    const size_t ni = size_t(ny) * size_t(coverWidth) + size_t(nx);
+                    if (structMask[ni] || (rawInk[ni] && !grown[ni]))
+                        return;
+                    sr += fR[ni];
+                    sg += fG[ni];
+                    sb += fB[ni];
+                    ++cnt;
+                };
+                if (cx > 0)
+                    addNb(cx - 1, cy);
+                if (cx + 1 < coverWidth)
+                    addNb(cx + 1, cy);
+                if (cy > 0)
+                    addNb(cx, cy - 1);
+                if (cy + 1 < coverHeight)
+                    addNb(cx, cy + 1);
+                if (cnt > 0) {
+                    const float inv = 1.f / float(cnt);
+                    fR[size_t(idx)] = std::clamp(fR[size_t(idx)] + kOmega * (sr * inv - fR[size_t(idx)]), 0.f, 255.f);
+                    fG[size_t(idx)] = std::clamp(fG[size_t(idx)] + kOmega * (sg * inv - fG[size_t(idx)]), 0.f, 255.f);
+                    fB[size_t(idx)] = std::clamp(fB[size_t(idx)] + kOmega * (sb * inv - fB[size_t(idx)]), 0.f, 255.f);
+                }
             }
-            const float deviation = (std::abs(target[0] - float(p[2])) +
-                                     std::abs(target[1] - float(p[1])) +
-                                     std::abs(target[2] - float(p[0]))) /
-                                    3.f;
-            const float falloff = smoothSurface ? 36.f : 24.f;
-            const float adaptive = weight / (1.f + deviation / falloff);
-            for (int ch = 0; ch < 3; ++ch) {
-                const float current = float(p[2 - ch]);
-                p[2 - ch] = static_cast<unsigned char>(
-                    std::clamp(int(current + (target[ch] - current) * adaptive + .5f), 0, 255));
-                p[3] = 255;
+        }
+        for (int idx : activePts) {
+            auto* p = &cover[size_t(idx) * 4];
+            p[0] = static_cast<unsigned char>(std::clamp(int(fB[size_t(idx)] + .5f), 0, 255));
+            p[1] = static_cast<unsigned char>(std::clamp(int(fG[size_t(idx)] + .5f), 0, 255));
+            p[2] = static_cast<unsigned char>(std::clamp(int(fR[size_t(idx)] + .5f), 0, 255));
+            p[3] = 255;
+        }
+    } else {
+        for (int y = 0; y < coverHeight; ++y) {
+            const float gy = (float(y) + .5f) / float(blockSize) - .5f;
+            const int y0 = int(std::floor(gy));
+            const float ty = gy - float(y0);
+            for (int x = 0; x < coverWidth; ++x) {
+                const float gx = (float(x) + .5f) / float(blockSize) - .5f;
+                const int x0 = int(std::floor(gx));
+                const float tx = gx - float(x0);
+                const size_t idx = size_t(y) * coverWidth + x;
+                const size_t blockIdx =
+                    size_t(std::clamp(y / blockSize, 0, blocksY - 1)) * size_t(blocksX) +
+                    size_t(std::clamp(x / blockSize, 0, blocksX - 1));
+                const bool smoothSurface = blockSpread[blockIdx] <= 8;
+                const float weight = structMask[idx] ? 0.f
+                                     : grown[idx]    ? (smoothSurface ? .86f : .58f)
+                                     : haloMask[idx] ? (smoothSurface ? .45f : .22f)
+                                                     : 0.f;
+                if (weight <= 0.f)
+                    continue;
+                auto* p = &cover[idx * 4];
+                float target[3]{};
+                for (int ch = 0; ch < 3; ++ch) {
+                    const float top =
+                        blockValue(ch, x0, y0) * (1 - tx) + blockValue(ch, x0 + 1, y0) * tx;
+                    const float bottom =
+                        blockValue(ch, x0, y0 + 1) * (1 - tx) + blockValue(ch, x0 + 1, y0 + 1) * tx;
+                    target[ch] = top * (1 - ty) + bottom * ty;
+                }
+                const float deviation = (std::abs(target[0] - float(p[2])) +
+                                         std::abs(target[1] - float(p[1])) +
+                                         std::abs(target[2] - float(p[0]))) /
+                                        3.f;
+                const float falloff = smoothSurface ? 36.f : 24.f;
+                const float adaptive = weight / (1.f + deviation / falloff);
+                for (int ch = 0; ch < 3; ++ch) {
+                    const float current = float(p[2 - ch]);
+                    p[2 - ch] = static_cast<unsigned char>(
+                        std::clamp(int(current + (target[ch] - current) * adaptive + .5f), 0, 255));
+                    p[3] = 255;
+                }
             }
         }
     }
@@ -2239,6 +2510,9 @@ std::vector<unsigned char> BuildFloatingHaloCover(const Image& image, const RECT
     q.reserve(nPx / 2);
     auto seedOut = [&](int x, int y) {
         const int idx = y * coverWidth + x;
+        // Do not let outside flood-fill enter through a glyph stroke clipped by the image/cover edge.
+        if (core[size_t(idx)] && insideLines(int(region.left) + x, int(region.top) + y, 2))
+            return;
         if (!outside[size_t(idx)] && !barrierClosed[size_t(idx)]) {
             outside[size_t(idx)] = 1;
             q.push_back(idx);
@@ -2316,7 +2590,11 @@ std::vector<unsigned char> BuildFloatingHaloCover(const Image& image, const RECT
                 }
                 const bool smallRubyIsland =
                     hitsRuby && comp.size() <= 450 && (mxx - mnx) <= 22 && (mxy - mny) <= 26;
-                if (!touchesBorder && (hitsLine || smallRubyIsland)) {
+                const bool clippedEdgeGlyph =
+                    touchesBorder && hitsLine && comp.size() <= 2400 &&
+                    (mxx - mnx) <= std::max(44, coverWidth / 2) &&
+                    (mxy - mny) <= std::max(44, coverHeight / 2);
+                if ((!touchesBorder && (hitsLine || smallRubyIsland)) || clippedEdgeGlyph) {
                     for (int ci : comp) {
                         const int cx = ci % coverWidth, cy = ci / coverWidth;
                         if (!insideOtherRegion(int(region.left) + cx, int(region.top) + cy))
@@ -2423,7 +2701,9 @@ std::vector<unsigned char> BuildFloatingHaloCover(const Image& image, const RECT
                         }
                     }
                 }
-                const bool okLineCore = touchesLine && !touchesBorder && comp.size() >= 1;
+                const bool okLineCore =
+                    touchesLine && comp.size() >= 1 &&
+                    (!touchesBorder || (comp.size() <= 1200 && (mxx - mnx) <= 44 && (mxy - mny) <= 44));
                 const bool okRubyCore =
                     !touchesLine && !touchesBorder && comp.size() >= 1 && comp.size() <= 160 &&
                     (mxx - mnx) <= 16 && (mxy - mny) <= 18;
@@ -2670,109 +2950,788 @@ std::vector<unsigned char> BuildFloatingHaloCover(const Image& image, const RECT
     if (maskedIndices.empty())
         return std::vector<unsigned char>(nPx * 4, 0);
 
-    // 4. Boundary-inward onion-peel BFS initialization from known clean background pixels.
-    {
-        std::vector<unsigned char> queued(nPx, 0);
-        std::vector<int> wave, nextWave;
-        wave.reserve(maskedIndices.size());
-        nextWave.reserve(maskedIndices.size());
-        for (int idx : maskedIndices) {
-            const int cx = idx % coverWidth, cy = idx / coverWidth;
-            bool touchesKnown = false;
-            for (int d = 0; d < 4; ++d) {
-                const int nx = cx + kDx[d], ny = cy + kDy[d];
-                if (nx >= 0 && nx < coverWidth && ny >= 0 && ny < coverHeight &&
-                    known[size_t(ny) * size_t(coverWidth) + size_t(nx)]) {
-                    touchesKnown = true;
+    // Decide between smooth harmonic fill (solid panels / smooth continuous gradients) and
+    // structure-guided exemplar patch inpainting (screentones, checkerboards, crosshatching,
+    // scanlines, sharp splits, lineart, silhouettes) based on local clean-ring gradient statistics.
+    bool needsExemplar = halo.halftoneBackground;
+    if (!needsExemplar) {
+        auto nearFrameProtect = [&](int cx, int cy) -> bool {
+            const int y0 = std::max(0, cy - 4), y1 = std::min(coverHeight - 1, cy + 4);
+            const int x0 = std::max(0, cx - 4), x1 = std::min(coverWidth - 1, cx + 4);
+            for (int yy = y0; yy <= y1; ++yy)
+                for (int xx = x0; xx <= x1; ++xx)
+                    if (frameProtectMask[size_t(yy) * size_t(coverWidth) + size_t(xx)])
+                        return true;
+            return false;
+        };
+        double gradSum = 0.0, gradXSum = 0.0, gradYSum = 0.0;
+        size_t gradCnt = 0, highGradCnt = 0;
+        std::array<size_t, 256> ringLumHist{};
+        size_t ringLumCnt = 0;
+        for (int y = 1; y + 1 < coverHeight; ++y) {
+            for (int x = 1; x + 1 < coverWidth; ++x) {
+                const size_t idx = size_t(y) * size_t(coverWidth) + size_t(x);
+                if (!known[idx] || frameProtectMask[idx] || frameRestoreMask[idx] ||
+                    nearFrameProtect(x, y))
+                    continue;
+                if (!known[idx - 1] || !known[idx + 1] || !known[idx - size_t(coverWidth)] ||
+                    !known[idx + size_t(coverWidth)])
+                    continue;
+                const int l0 = int(lum[idx]);
+                const int gx = std::max(std::abs(l0 - int(lum[idx - 1])), std::abs(l0 - int(lum[idx + 1])));
+                const int gy = std::max(std::abs(l0 - int(lum[idx - size_t(coverWidth)])),
+                                        std::abs(l0 - int(lum[idx + size_t(coverWidth)])));
+                const int g = std::max(gx, gy);
+                gradSum += double(g);
+                gradXSum += double(gx);
+                gradYSum += double(gy);
+                ++gradCnt;
+                if (g >= 32)
+                    ++highGradCnt;
+                ++ringLumHist[size_t(l0)];
+                ++ringLumCnt;
+            }
+        }
+        if (gradCnt >= 16) {
+            const double avgGrad = gradSum / double(gradCnt);
+            const double avgGx = gradXSum / double(gradCnt);
+            const double avgGy = gradYSum / double(gradCnt);
+            const double highFrac = double(highGradCnt) / double(gradCnt);
+            int p05 = 0, p95 = 255;
+            size_t acc = 0;
+            for (int v = 0; v < 256; ++v) {
+                acc += ringLumHist[size_t(v)];
+                if (acc * 20 >= ringLumCnt) {
+                    p05 = v;
                     break;
                 }
             }
-            if (touchesKnown) {
-                wave.push_back(idx);
-                queued[size_t(idx)] = 1;
-            }
-        }
-        while (!wave.empty()) {
-            nextWave.clear();
-            for (int idx : wave) {
-                const int cx = idx % coverWidth, cy = idx / coverWidth;
-                float sr = 0.f, sg = 0.f, sb = 0.f, sw = 0.f;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    const int ny = cy + dy;
-                    if (ny < 0 || ny >= coverHeight)
-                        continue;
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        if (!dx && !dy)
-                            continue;
-                        const int nx = cx + dx;
-                        if (nx < 0 || nx >= coverWidth)
-                            continue;
-                        const size_t ni = size_t(ny) * size_t(coverWidth) + size_t(nx);
-                        if (!known[ni])
-                            continue;
-                        const float w = (dx == 0 || dy == 0) ? 2.f : 1.f;
-                        sr += bufR[ni] * w;
-                        sg += bufG[ni] * w;
-                        sb += bufB[ni] * w;
-                        sw += w;
-                    }
-                }
-                if (sw > 0.f) {
-                    bufR[size_t(idx)] = sr / sw;
-                    bufG[size_t(idx)] = sg / sw;
-                    bufB[size_t(idx)] = sb / sw;
+            acc = 0;
+            for (int v = 255; v >= 0; --v) {
+                acc += ringLumHist[size_t(v)];
+                if (acc * 20 >= ringLumCnt) {
+                    p95 = v;
+                    break;
                 }
             }
-            for (int idx : wave)
-                known[size_t(idx)] = 1;
-            for (int idx : wave) {
-                const int cx = idx % coverWidth, cy = idx / coverWidth;
-                for (int d = 0; d < 4; ++d) {
-                    const int nx = cx + kDx[d], ny = cy + kDy[d];
-                    if (nx < 0 || nx >= coverWidth || ny < 0 || ny >= coverHeight)
-                        continue;
-                    const int ni = ny * coverWidth + nx;
-                    if (eraseMask[size_t(ni)] && !known[size_t(ni)] && !queued[size_t(ni)]) {
-                        queued[size_t(ni)] = 1;
-                        nextWave.push_back(ni);
-                    }
-                }
-            }
-            wave.swap(nextWave);
+            // Also detect subtle low-contrast directional scanlines on dark panels (strong
+            // horizontal vs vertical gradient anisotropy even when luminance span is only 8-20).
+            const bool directionalStripes =
+                (p95 - p05) >= 6 && avgGrad >= 1.3 &&
+                std::abs(avgGy - avgGx) >= std::min(avgGx, avgGy) * 0.85 + 0.55;
+            if (avgGrad >= 5.5 || (highFrac >= 0.010 && (p95 - p05) >= 45) || directionalStripes)
+                needsExemplar = true;
         }
     }
 
-    // 5. Alternating SOR harmonic relaxation strictly inside eraseMask to remove any peel seams.
-    constexpr float kOmega = 1.60f;
-    for (int iter = 0; iter < 28; ++iter) {
-        const bool rev = (iter & 1) != 0;
-        const size_t count = maskedIndices.size();
-        for (size_t k = 0; k < count; ++k) {
-            const int idx = maskedIndices[rev ? (count - 1 - k) : k];
-            const int cx = idx % coverWidth, cy = idx / coverWidth;
-            float sr = 0.f, sg = 0.f, sb = 0.f;
-            int cnt = 0;
-            if (cx > 0) {
-                const size_t ni = size_t(idx - 1);
-                sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+    bool exemplarFilled = false;
+    if (needsExemplar) {
+        // Structure-guided Criminisi exemplar patch inpainting with 2D periodic lattice hints.
+        // Reads clean patches from an extended +-40 px margin around `region` (excluding erased
+        // pixels, panel borders/gutters, and neighboring text regions) so screentone dots,
+        // checkerboards, scanlines, crosshatch strokes, and sharp split edges continue cleanly.
+        constexpr int kMargin = 40;
+        const int extL = std::max(0, int(region.left) - kMargin);
+        const int extT = std::max(0, int(region.top) - kMargin);
+        const int extR = std::min(image.width, int(region.right) + kMargin);
+        const int extB = std::min(image.height, int(region.bottom) + kMargin);
+        const int ew = extR - extL;
+        const int eh = extB - extT;
+        const int offX = int(region.left) - extL;
+        const int offY = int(region.top) - extT;
+        const size_t ePx = size_t(ew) * size_t(eh);
+
+        std::vector<unsigned char> wR(ePx), wG(ePx), wB(ePx), wLum(ePx);
+        std::vector<unsigned char> filled(ePx, 1);
+        std::vector<unsigned char> origKnown(ePx, 1);
+        std::vector<unsigned char> srcForbidden(ePx, 0);
+        std::vector<float> conf(ePx, 1.f);
+
+        for (int y = 0; y < eh; ++y) {
+            const int sy = extT + y;
+            const auto* row = &image.bgra[size_t(sy) * size_t(image.width) * 4];
+            for (int x = 0; x < ew; ++x) {
+                const int sx = extL + x;
+                const size_t ei = size_t(y) * size_t(ew) + size_t(x);
+                const auto* p = row + size_t(sx) * 4;
+                wB[ei] = p[0];
+                wG[ei] = p[1];
+                wR[ei] = p[2];
+                wLum[ei] = static_cast<unsigned char>((int(p[2]) * 30 + int(p[1]) * 59 + int(p[0]) * 11) / 100);
+                if (insideOtherRegion(sx, sy))
+                    srcForbidden[ei] = 1;
             }
-            if (cx + 1 < coverWidth) {
-                const size_t ni = size_t(idx + 1);
-                sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+        }
+        size_t remaining = 0;
+        for (int y = 0; y < coverHeight; ++y) {
+            for (int x = 0; x < coverWidth; ++x) {
+                const size_t ci = size_t(y) * size_t(coverWidth) + size_t(x);
+                const size_t ei = size_t(offY + y) * size_t(ew) + size_t(offX + x);
+                if (frameProtectMask[ci])
+                    srcForbidden[ei] = 1;
+                if (frameRestoreMask[ci]) {
+                    wR[ei] = frameRestoreRgb[ci * 3 + 0];
+                    wG[ei] = frameRestoreRgb[ci * 3 + 1];
+                    wB[ei] = frameRestoreRgb[ci * 3 + 2];
+                    wLum[ei] = static_cast<unsigned char>(
+                        (int(wR[ei]) * 30 + int(wG[ei]) * 59 + int(wB[ei]) * 11) / 100);
+                    srcForbidden[ei] = 1;
+                } else if (eraseMask[ci]) {
+                    filled[ei] = 0;
+                    origKnown[ei] = 0;
+                    conf[ei] = 0.f;
+                    srcForbidden[ei] = 1;
+                    ++remaining;
+                }
             }
-            if (cy > 0) {
-                const size_t ni = size_t(idx - coverWidth);
-                sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+        }
+        // Prevent exemplar source patches from crossing manga panel borders into solid white page
+        // gutters or adjacent panels: detect continuous dark borders directly adjacent to a solid
+        // white gutter (lum >= 225 across consecutive outer pixels, never halftone screentones)
+        // and forbid everything on the far side.
+        if (!halo.halftoneBackground) {
+            const int midX = offX + coverWidth / 2;
+            const int midY = offY + coverHeight / 2;
+            auto isHBorderGutter = [&](int y, int dirOut) -> bool {
+                int dark = 0, gutterWhite = 0;
+                const int gx0 = std::max(0, offX - 8), gx1 = std::min(ew, offX + coverWidth + 8);
+                const int span = gx1 - gx0;
+                if (span < 12)
+                    return false;
+                for (int x = gx0; x < gx1; ++x) {
+                    if (wLum[size_t(y) * size_t(ew) + size_t(x)] <= 55)
+                        ++dark;
+                    int whiteRun = 0;
+                    for (int step = 2; step <= 4; ++step) {
+                        const int gy = y + dirOut * step;
+                        if (gy >= 0 && gy < eh && wLum[size_t(gy) * size_t(ew) + size_t(x)] >= 225)
+                            ++whiteRun;
+                    }
+                    if (whiteRun == 3)
+                        ++gutterWhite;
+                }
+                return dark * 10 >= span * 7 && gutterWhite * 100 >= span * 85;
+            };
+            auto isVBorderGutter = [&](int x, int dirOut) -> bool {
+                int dark = 0, gutterWhite = 0;
+                const int gy0 = std::max(0, offY - 8), gy1 = std::min(eh, offY + coverHeight + 8);
+                const int span = gy1 - gy0;
+                if (span < 12)
+                    return false;
+                for (int y = gy0; y < gy1; ++y) {
+                    if (wLum[size_t(y) * size_t(ew) + size_t(x)] <= 55)
+                        ++dark;
+                    int whiteRun = 0;
+                    for (int step = 2; step <= 4; ++step) {
+                        const int gx = x + dirOut * step;
+                        if (gx >= 0 && gx < ew && wLum[size_t(y) * size_t(ew) + size_t(gx)] >= 225)
+                            ++whiteRun;
+                    }
+                    if (whiteRun == 3)
+                        ++gutterWhite;
+                }
+                return dark * 10 >= span * 7 && gutterWhite * 100 >= span * 85;
+            };
+            int panelTop = 0, panelBot = eh, panelLeft = 0, panelRight = ew;
+            for (int y = midY; y >= 0; --y)
+                if (isHBorderGutter(y, -1)) {
+                    panelTop = y + 2;
+                    break;
+                }
+            for (int y = midY; y < eh; ++y)
+                if (isHBorderGutter(y, +1)) {
+                    panelBot = y - 1;
+                    break;
+                }
+            for (int x = midX; x >= 0; --x)
+                if (isVBorderGutter(x, -1)) {
+                    panelLeft = x + 2;
+                    break;
+                }
+            for (int x = midX; x < ew; ++x)
+                if (isVBorderGutter(x, +1)) {
+                    panelRight = x - 1;
+                    break;
+                }
+            if (panelBot - panelTop >= std::max(24, coverHeight / 2) &&
+                panelRight - panelLeft >= std::max(24, coverWidth / 2)) {
+                for (int y = 0; y < eh; ++y) {
+                    for (int x = 0; x < ew; ++x) {
+                        if (y < panelTop || y >= panelBot || x < panelLeft || x >= panelRight)
+                            srcForbidden[size_t(y) * size_t(ew) + size_t(x)] = 1;
+                    }
+                }
             }
-            if (cy + 1 < coverHeight) {
-                const size_t ni = size_t(idx + coverWidth);
-                sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+        }
+        // Keep a 1 px safety moat around erased pixels out of candidate source patches so
+        // residual anti-aliased fringe is never copied into the hole.
+        {
+            std::vector<unsigned char> forbDil = srcForbidden;
+            for (int y = 0; y < coverHeight; ++y) {
+                for (int x = 0; x < coverWidth; ++x) {
+                    if (!eraseMask[size_t(y) * size_t(coverWidth) + size_t(x)])
+                        continue;
+                    const int ey = offY + y, ex = offX + x;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const int ny = ey + dy;
+                        if (ny < 0 || ny >= eh)
+                            continue;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int nx = ex + dx;
+                            if (nx >= 0 && nx < ew)
+                                forbDil[size_t(ny) * size_t(ew) + size_t(nx)] = 1;
+                        }
+                    }
+                }
             }
-            if (cnt > 0) {
-                const float inv = 1.f / float(cnt);
-                bufR[size_t(idx)] = std::clamp(bufR[size_t(idx)] + kOmega * (sr * inv - bufR[size_t(idx)]), 0.f, 255.f);
-                bufG[size_t(idx)] = std::clamp(bufG[size_t(idx)] + kOmega * (sg * inv - bufG[size_t(idx)]), 0.f, 255.f);
-                bufB[size_t(idx)] = std::clamp(bufB[size_t(idx)] + kOmega * (sb * inv - bufB[size_t(idx)]), 0.f, 255.f);
+            srcForbidden.swap(forbDil);
+        }
+
+        // Prefix sum of srcForbidden for O(1) valid-patch queries.
+        std::vector<int> fPref(size_t(ew + 1) * size_t(eh + 1), 0);
+        for (int y = 0; y < eh; ++y) {
+            int rowSum = 0;
+            for (int x = 0; x < ew; ++x) {
+                rowSum += srcForbidden[size_t(y) * size_t(ew) + size_t(x)] ? 1 : 0;
+                fPref[size_t(y + 1) * size_t(ew + 1) + size_t(x + 1)] =
+                    fPref[size_t(y) * size_t(ew + 1) + size_t(x + 1)] + rowSum;
+            }
+        }
+        auto patchAllClean = [&](int cx, int cy, int rad) -> bool {
+            const int x0 = cx - rad, y0 = cy - rad;
+            const int x1 = cx + rad + 1, y1 = cy + rad + 1;
+            if (x0 < 0 || y0 < 0 || x1 > ew || y1 > eh)
+                return false;
+            const int s = fPref[size_t(y1) * size_t(ew + 1) + size_t(x1)] -
+                          fPref[size_t(y0) * size_t(ew + 1) + size_t(x1)] -
+                          fPref[size_t(y1) * size_t(ew + 1) + size_t(x0)] +
+                          fPref[size_t(y0) * size_t(ew + 1) + size_t(x0)];
+            return s == 0;
+        };
+
+        int patchR = 0;
+        for (int tryR : {5, 4, 3}) {
+            if (ew <= tryR * 2 + 1 || eh <= tryR * 2 + 1)
+                continue;
+            int validCnt = 0;
+            for (int y = tryR; y < eh - tryR && validCnt < 16; y += 2)
+                for (int x = tryR; x < ew - tryR && validCnt < 16; x += 2)
+                    if (patchAllClean(x, y, tryR))
+                        ++validCnt;
+            if (validCnt >= 8) {
+                patchR = tryR;
+                break;
+            }
+        }
+
+        if (patchR >= 3 && remaining > 0) {
+            // Auto-detect strong 2D periodic lattice vectors (e.g. screentone dot/diamond periods,
+            // scanline pitch, crosshatch repeat) over clean exterior anchor points.
+            struct ShiftVec {
+                int dx{}, dy{};
+                float err{};
+            };
+            std::vector<ShiftVec> latticeShifts;
+            {
+                std::vector<std::pair<int, int>> anchors;
+                anchors.reserve(96);
+                const int stepA = std::max(2, int(std::sqrt(double(ePx) / 240.0)));
+                for (int y = 2; y < eh - 2 && anchors.size() < 96; y += stepA) {
+                    for (int x = 2; x < ew - 2 && anchors.size() < 96; x += stepA) {
+                        if (srcForbidden[size_t(y) * size_t(ew) + size_t(x)])
+                            continue;
+                        if (x < offX - 24 || x >= offX + coverWidth + 24 ||
+                            y < offY - 24 || y >= offY + coverHeight + 24)
+                            continue;
+                        anchors.emplace_back(x, y);
+                    }
+                }
+                if (anchors.size() >= 16) {
+                    std::vector<ShiftVec> cand;
+                    cand.reserve(128);
+                    for (int dy = -20; dy <= 20; ++dy) {
+                        for (int dx = -20; dx <= 20; ++dx) {
+                            const int d2 = dx * dx + dy * dy;
+                            if (d2 < 9)
+                                continue;
+                            int pairs = 0;
+                            long long errSum = 0;
+                            for (const auto& [ax, ay] : anchors) {
+                                const int bx = ax + dx, by = ay + dy;
+                                if (bx < 0 || bx >= ew || by < 0 || by >= eh)
+                                    continue;
+                                const size_t bi = size_t(by) * size_t(ew) + size_t(bx);
+                                if (srcForbidden[bi])
+                                    continue;
+                                const size_t ai = size_t(ay) * size_t(ew) + size_t(ax);
+                                errSum += std::abs(int(wR[ai]) - int(wR[bi])) +
+                                          std::abs(int(wG[ai]) - int(wG[bi])) +
+                                          std::abs(int(wB[ai]) - int(wB[bi]));
+                                ++pairs;
+                            }
+                            if (pairs >= 12) {
+                                const float meanL1 = float(errSum) / float(pairs);
+                                if (meanL1 <= 18.f)
+                                    cand.push_back({dx, dy, meanL1});
+                            }
+                        }
+                    }
+                    std::sort(cand.begin(), cand.end(), [](const ShiftVec& a, const ShiftVec& b) {
+                        if (std::abs(a.err - b.err) > 1.5f)
+                            return a.err < b.err;
+                        return (a.dx * a.dx + a.dy * a.dy) < (b.dx * b.dx + b.dy * b.dy);
+                    });
+                    if (cand.size() > 16)
+                        cand.resize(16);
+                    latticeShifts = std::move(cand);
+                }
+            }
+            if (latticeShifts.empty() && patchR > 4)
+                patchR = 4;
+
+            struct KnownSample {
+                int ox{}, oy{};
+                int r{}, g{}, b{};
+                float w{};
+            };
+            std::vector<KnownSample> samples;
+            std::vector<KnownSample> coarseSamples;
+            samples.reserve(size_t((2 * patchR + 1) * (2 * patchR + 1)));
+            coarseSamples.reserve(size_t((2 * patchR + 1) * (2 * patchR + 1)));
+
+            // Maintain the active boundary frontier incrementally so we avoid rescanning the full
+            // cover rectangle on every iteration.
+            std::vector<unsigned char> inFrontier(ePx, 0);
+            std::vector<int> frontier;
+            frontier.reserve(size_t(coverWidth + coverHeight) * 4);
+            auto isBoundaryPt = [&](int x, int y) -> bool {
+                if (x < offX || x >= offX + coverWidth || y < offY || y >= offY + coverHeight)
+                    return false;
+                const size_t ei = size_t(y) * size_t(ew) + size_t(x);
+                if (filled[ei])
+                    return false;
+                return (x > 0 && filled[ei - 1]) || (x + 1 < ew && filled[ei + 1]) ||
+                       (y > 0 && filled[ei - size_t(ew)]) || (y + 1 < eh && filled[ei + size_t(ew)]);
+            };
+            for (int y = offY; y < offY + coverHeight; ++y) {
+                for (int x = offX; x < offX + coverWidth; ++x) {
+                    if (isBoundaryPt(x, y)) {
+                        const int ei = y * ew + x;
+                        inFrontier[size_t(ei)] = 1;
+                        frontier.push_back(ei);
+                    }
+                }
+            }
+
+            const int pSpan = 2 * patchR + 1;
+            const float invPatchArea = 1.f / float(pSpan * pSpan);
+            const float distPenalty = latticeShifts.empty() ? 0.08f : 0.02f;
+            constexpr int kMaxIters = 4800;
+            constexpr int kSearchRad = 32;
+
+            for (int iter = 0; iter < kMaxIters && remaining > 0; ++iter) {
+                // Compact stale (already filled) entries out of frontier in O(|frontier|).
+                size_t writePos = 0;
+                for (size_t k = 0; k < frontier.size(); ++k) {
+                    const int fi = frontier[k];
+                    if (!filled[size_t(fi)]) {
+                        frontier[writePos++] = fi;
+                    } else {
+                        inFrontier[size_t(fi)] = 0;
+                    }
+                }
+                frontier.resize(writePos);
+                if (frontier.empty())
+                    break;
+
+                int bestIdx = frontier.front();
+                float bestPrio = -1.f;
+                float bestConfVal = 0.5f;
+                for (int fi : frontier) {
+                    const int px = fi % ew, py = fi / ew;
+                    float cSum = 0.f;
+                    const int py0 = std::max(0, py - patchR), py1 = std::min(eh - 1, py + patchR);
+                    const int px0 = std::max(0, px - patchR), px1 = std::min(ew - 1, px + patchR);
+                    for (int yy = py0; yy <= py1; ++yy) {
+                        const float* cRow = &conf[size_t(yy) * size_t(ew)];
+                        for (int xx = px0; xx <= px1; ++xx)
+                            cSum += cRow[xx];
+                    }
+                    const float cVal = cSum * invPatchArea;
+                    float nx = 0.f, ny = 0.f;
+                    if (px > 0 && px + 1 < ew)
+                        nx = float(filled[size_t(fi + 1)]) - float(filled[size_t(fi - 1)]);
+                    if (py > 0 && py + 1 < eh)
+                        ny = float(filled[size_t(fi + ew)]) - float(filled[size_t(fi - ew)]);
+                    const float nLen = std::hypot(nx, ny);
+                    if (nLen > 1e-4f) {
+                        nx /= nLen;
+                        ny /= nLen;
+                    }
+                    float bestIsoMag = 0.f, isoX = 0.f, isoY = 0.f;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const int yy = py + dy;
+                        if (yy <= 0 || yy + 1 >= eh)
+                            continue;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int xx = px + dx;
+                            if (xx <= 0 || xx + 1 >= ew)
+                                continue;
+                            const size_t ni = size_t(yy) * size_t(ew) + size_t(xx);
+                            if (!filled[ni] || !filled[ni - 1] || !filled[ni + 1] ||
+                                !filled[ni - size_t(ew)] || !filled[ni + size_t(ew)])
+                                continue;
+                            const float gx = 0.5f * (float(wLum[ni + 1]) - float(wLum[ni - 1]));
+                            const float gy = 0.5f * (float(wLum[ni + size_t(ew)]) - float(wLum[ni - size_t(ew)]));
+                            const float mag = gx * gx + gy * gy;
+                            if (mag > bestIsoMag) {
+                                bestIsoMag = mag;
+                                isoX = -gy;
+                                isoY = gx;
+                            }
+                        }
+                    }
+                    const float dataTerm = std::abs(isoX * nx + isoY * ny) / 255.f;
+                    const float prio = cVal * (dataTerm + 0.04f);
+                    if (prio > bestPrio) {
+                        bestPrio = prio;
+                        bestIdx = fi;
+                        bestConfVal = cVal;
+                    }
+                }
+
+                const int px = bestIdx % ew;
+                const int py = bestIdx / ew;
+                samples.clear();
+                coarseSamples.clear();
+                float totalW = 0.f, coarseW = 0.f;
+                for (int oy = -patchR; oy <= patchR; ++oy) {
+                    const int ty = py + oy;
+                    if (ty < 0 || ty >= eh)
+                        continue;
+                    for (int ox = -patchR; ox <= patchR; ++ox) {
+                        const int tx = px + ox;
+                        if (tx < 0 || tx >= ew)
+                            continue;
+                        const size_t ti = size_t(ty) * size_t(ew) + size_t(tx);
+                        if (!filled[ti])
+                            continue;
+                        const float wt = origKnown[ti] ? 1.5f : 1.0f;
+                        const KnownSample ks{ox, oy, int(wR[ti]), int(wG[ti]), int(wB[ti]), wt};
+                        samples.push_back(ks);
+                        totalW += wt;
+                        if (((ox + oy) & 1) == 0) {
+                            coarseSamples.push_back(ks);
+                            coarseW += wt;
+                        }
+                    }
+                }
+                if (samples.empty() || totalW <= 0.f)
+                    break;
+                if (coarseSamples.size() < 8) {
+                    coarseSamples = samples;
+                    coarseW = totalW;
+                }
+
+                int bestSx = -1, bestSy = -1;
+                float bestScore = 1e30f;
+                const auto evalCandidate = [&](int sx, int sy) {
+                    if (!patchAllClean(sx, sy, patchR))
+                        return;
+                    const float d2 = float((sx - px) * (sx - px) + (sy - py) * (sy - py));
+                    float score = distPenalty * d2 * totalW;
+                    if (score >= bestScore)
+                        return;
+                    for (const auto& s : samples) {
+                        const size_t si = size_t(sy + s.oy) * size_t(ew) + size_t(sx + s.ox);
+                        const float dr = float(int(wR[si]) - s.r);
+                        const float dg = float(int(wG[si]) - s.g);
+                        const float db = float(int(wB[si]) - s.b);
+                        score += s.w * (dr * dr + dg * dg + db * db);
+                        if (score >= bestScore)
+                            return;
+                    }
+                    bestScore = score;
+                    bestSx = sx;
+                    bestSy = sy;
+                };
+
+                // 1. Test exact periodic lattice shifts (up to 8x) first so phase-locked
+                //    screentones stay razor-sharp even across wide multi-column holes.
+                for (const auto& sh : latticeShifts) {
+                    for (int mul : {1, 2, 3, 4, 5, 6, 8})
+                        evalCandidate(px + sh.dx * mul, py + sh.dy * mul);
+                }
+                // 2. Coarse-to-fine local search using checkerboard-subsampled SSD to screen top-8
+                //    candidates before exact full-patch scoring + 1 px refinement.
+                const float exactThresh = 36.f * totalW;
+                if (bestSx < 0 || bestScore > exactThresh) {
+                    struct CoarseHit {
+                        float score{};
+                        int sx{}, sy{};
+                    };
+                    std::array<CoarseHit, 8> topHits{};
+                    int nTop = 0;
+                    float worstTop = 1e30f;
+                    auto evalCoarse = [&](int sx, int sy) {
+                        if (!patchAllClean(sx, sy, patchR))
+                            return;
+                        const float d2 = float((sx - px) * (sx - px) + (sy - py) * (sy - py));
+                        float sc = distPenalty * d2 * coarseW;
+                        if (sc >= worstTop)
+                            return;
+                        for (const auto& s : coarseSamples) {
+                            const size_t si = size_t(sy + s.oy) * size_t(ew) + size_t(sx + s.ox);
+                            const float dr = float(int(wR[si]) - s.r);
+                            const float dg = float(int(wG[si]) - s.g);
+                            const float db = float(int(wB[si]) - s.b);
+                            sc += s.w * (dr * dr + dg * dg + db * db);
+                            if (sc >= worstTop)
+                                return;
+                        }
+                        if (nTop < 8) {
+                            topHits[size_t(nTop++)] = {sc, sx, sy};
+                            if (nTop == 8) {
+                                worstTop = 0.f;
+                                for (int k = 0; k < 8; ++k)
+                                    worstTop = std::max(worstTop, topHits[size_t(k)].score);
+                            }
+                        } else {
+                            int wi = 0;
+                            for (int k = 1; k < 8; ++k)
+                                if (topHits[size_t(k)].score > topHits[size_t(wi)].score)
+                                    wi = k;
+                            topHits[size_t(wi)] = {sc, sx, sy};
+                            worstTop = 0.f;
+                            for (int k = 0; k < 8; ++k)
+                                worstTop = std::max(worstTop, topHits[size_t(k)].score);
+                        }
+                    };
+                    const int sMinX = std::max(patchR, px - kSearchRad);
+                    const int sMaxX = std::min(ew - 1 - patchR, px + kSearchRad);
+                    const int sMinY = std::max(patchR, py - kSearchRad);
+                    const int sMaxY = std::min(eh - 1 - patchR, py + kSearchRad);
+                    for (int sy = sMinY; sy <= sMaxY; sy += 2)
+                        for (int sx = sMinX; sx <= sMaxX; sx += 2)
+                            evalCoarse(sx, sy);
+                    for (int k = 0; k < nTop; ++k)
+                        evalCandidate(topHits[size_t(k)].sx, topHits[size_t(k)].sy);
+                    if (bestSx >= 0) {
+                        const int rCx = bestSx, rCy = bestSy;
+                        for (int dy = -1; dy <= 1; ++dy)
+                            for (int dx = -1; dx <= 1; ++dx)
+                                if (dx || dy)
+                                    evalCandidate(rCx + dx, rCy + dy);
+                    }
+                    // Fallback: global stride-3 search if the local window had no clean patch.
+                    if (bestSx < 0) {
+                        for (int sy = patchR; sy <= eh - 1 - patchR; sy += 3)
+                            for (int sx = patchR; sx <= ew - 1 - patchR; sx += 3)
+                                evalCandidate(sx, sy);
+                        if (bestSx >= 0) {
+                            const int rCx = bestSx, rCy = bestSy;
+                            for (int dy = -2; dy <= 2; ++dy)
+                                for (int dx = -2; dx <= 2; ++dx)
+                                    if (dx || dy)
+                                        evalCandidate(rCx + dx, rCy + dy);
+                        }
+                    }
+                }
+                if (bestSx < 0)
+                    break;
+
+                for (int oy = -patchR; oy <= patchR; ++oy) {
+                    const int ty = py + oy;
+                    if (ty < 0 || ty >= eh)
+                        continue;
+                    for (int ox = -patchR; ox <= patchR; ++ox) {
+                        const int tx = px + ox;
+                        if (tx < 0 || tx >= ew)
+                            continue;
+                        const size_t ti = size_t(ty) * size_t(ew) + size_t(tx);
+                        if (filled[ti])
+                            continue;
+                        const size_t si = size_t(bestSy + oy) * size_t(ew) + size_t(bestSx + ox);
+                        wR[ti] = wR[si];
+                        wG[ti] = wG[si];
+                        wB[ti] = wB[si];
+                        wLum[ti] = wLum[si];
+                        filled[ti] = 1;
+                        conf[ti] = bestConfVal;
+                        if (remaining > 0)
+                            --remaining;
+                    }
+                }
+                const int fy0 = std::max(offY, py - patchR - 1);
+                const int fy1 = std::min(offY + coverHeight - 1, py + patchR + 1);
+                const int fx0 = std::max(offX, px - patchR - 1);
+                const int fx1 = std::min(offX + coverWidth - 1, px + patchR + 1);
+                for (int yy = fy0; yy <= fy1; ++yy) {
+                    for (int xx = fx0; xx <= fx1; ++xx) {
+                        const int ei = yy * ew + xx;
+                        if (!inFrontier[size_t(ei)] && isBoundaryPt(xx, yy)) {
+                            inFrontier[size_t(ei)] = 1;
+                            frontier.push_back(ei);
+                        }
+                    }
+                }
+            }
+
+            if (remaining * 5 <= maskedIndices.size()) {
+                // Fill any tiny handful of leftover boundary pixels by onion-peeling from filled
+                // exemplar neighbors so a near-complete exemplar reconstruction is never discarded.
+                if (remaining > 0) {
+                    for (int pass = 0; pass < 32 && remaining > 0; ++pass) {
+                        bool progress = false;
+                        for (int idx : maskedIndices) {
+                            const int cx = idx % coverWidth, cy = idx / coverWidth;
+                            const int ex = offX + cx, ey = offY + cy;
+                            const size_t ei = size_t(ey) * size_t(ew) + size_t(ex);
+                            if (filled[ei])
+                                continue;
+                            int sr = 0, sg = 0, sb = 0, cnt = 0;
+                            for (int d = 0; d < 4; ++d) {
+                                const int nx = ex + kDx[d], ny = ey + kDy[d];
+                                if (nx < 0 || nx >= ew || ny < 0 || ny >= eh)
+                                    continue;
+                                const size_t ni = size_t(ny) * size_t(ew) + size_t(nx);
+                                if (filled[ni]) {
+                                    sr += wR[ni];
+                                    sg += wG[ni];
+                                    sb += wB[ni];
+                                    ++cnt;
+                                }
+                            }
+                            if (cnt > 0) {
+                                wR[ei] = static_cast<unsigned char>(sr / cnt);
+                                wG[ei] = static_cast<unsigned char>(sg / cnt);
+                                wB[ei] = static_cast<unsigned char>(sb / cnt);
+                                filled[ei] = 1;
+                                --remaining;
+                                progress = true;
+                            }
+                        }
+                        if (!progress)
+                            break;
+                    }
+                }
+                for (int idx : maskedIndices) {
+                    const int cx = idx % coverWidth, cy = idx / coverWidth;
+                    const size_t ei = size_t(offY + cy) * size_t(ew) + size_t(offX + cx);
+                    bufR[size_t(idx)] = float(wR[ei]);
+                    bufG[size_t(idx)] = float(wG[ei]);
+                    bufB[size_t(idx)] = float(wB[ei]);
+                }
+                exemplarFilled = true;
+            }
+        }
+    }
+
+    if (!exemplarFilled) {
+        // 4. Boundary-inward onion-peel BFS initialization from known clean background pixels.
+        {
+            std::vector<unsigned char> queued(nPx, 0);
+            std::vector<int> wave, nextWave;
+            wave.reserve(maskedIndices.size());
+            nextWave.reserve(maskedIndices.size());
+            for (int idx : maskedIndices) {
+                const int cx = idx % coverWidth, cy = idx / coverWidth;
+                bool touchesKnown = false;
+                for (int d = 0; d < 4; ++d) {
+                    const int nx = cx + kDx[d], ny = cy + kDy[d];
+                    if (nx >= 0 && nx < coverWidth && ny >= 0 && ny < coverHeight &&
+                        known[size_t(ny) * size_t(coverWidth) + size_t(nx)]) {
+                        touchesKnown = true;
+                        break;
+                    }
+                }
+                if (touchesKnown) {
+                    wave.push_back(idx);
+                    queued[size_t(idx)] = 1;
+                }
+            }
+            while (!wave.empty()) {
+                nextWave.clear();
+                for (int idx : wave) {
+                    const int cx = idx % coverWidth, cy = idx / coverWidth;
+                    float sr = 0.f, sg = 0.f, sb = 0.f, sw = 0.f;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const int ny = cy + dy;
+                        if (ny < 0 || ny >= coverHeight)
+                            continue;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (!dx && !dy)
+                                continue;
+                            const int nx = cx + dx;
+                            if (nx < 0 || nx >= coverWidth)
+                                continue;
+                            const size_t ni = size_t(ny) * size_t(coverWidth) + size_t(nx);
+                            if (!known[ni])
+                                continue;
+                            const float w = (dx == 0 || dy == 0) ? 2.f : 1.f;
+                            sr += bufR[ni] * w;
+                            sg += bufG[ni] * w;
+                            sb += bufB[ni] * w;
+                            sw += w;
+                        }
+                    }
+                    if (sw > 0.f) {
+                        bufR[size_t(idx)] = sr / sw;
+                        bufG[size_t(idx)] = sg / sw;
+                        bufB[size_t(idx)] = sb / sw;
+                    }
+                }
+                for (int idx : wave)
+                    known[size_t(idx)] = 1;
+                for (int idx : wave) {
+                    const int cx = idx % coverWidth, cy = idx / coverWidth;
+                    for (int d = 0; d < 4; ++d) {
+                        const int nx = cx + kDx[d], ny = cy + kDy[d];
+                        if (nx < 0 || nx >= coverWidth || ny < 0 || ny >= coverHeight)
+                            continue;
+                        const int ni = ny * coverWidth + nx;
+                        if (eraseMask[size_t(ni)] && !known[size_t(ni)] && !queued[size_t(ni)]) {
+                            queued[size_t(ni)] = 1;
+                            nextWave.push_back(ni);
+                        }
+                    }
+                }
+                wave.swap(nextWave);
+            }
+        }
+
+        // 5. Alternating SOR harmonic relaxation strictly inside eraseMask to remove any peel seams.
+        constexpr float kOmega = 1.60f;
+        for (int iter = 0; iter < 28; ++iter) {
+            const bool rev = (iter & 1) != 0;
+            const size_t count = maskedIndices.size();
+            for (size_t k = 0; k < count; ++k) {
+                const int idx = maskedIndices[rev ? (count - 1 - k) : k];
+                const int cx = idx % coverWidth, cy = idx / coverWidth;
+                float sr = 0.f, sg = 0.f, sb = 0.f;
+                int cnt = 0;
+                if (cx > 0) {
+                    const size_t ni = size_t(idx - 1);
+                    sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+                }
+                if (cx + 1 < coverWidth) {
+                    const size_t ni = size_t(idx + 1);
+                    sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+                }
+                if (cy > 0) {
+                    const size_t ni = size_t(idx - coverWidth);
+                    sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+                }
+                if (cy + 1 < coverHeight) {
+                    const size_t ni = size_t(idx + coverWidth);
+                    sr += bufR[ni]; sg += bufG[ni]; sb += bufB[ni]; ++cnt;
+                }
+                if (cnt > 0) {
+                    const float inv = 1.f / float(cnt);
+                    bufR[size_t(idx)] = std::clamp(bufR[size_t(idx)] + kOmega * (sr * inv - bufR[size_t(idx)]), 0.f, 255.f);
+                    bufG[size_t(idx)] = std::clamp(bufG[size_t(idx)] + kOmega * (sg * inv - bufG[size_t(idx)]), 0.f, 255.f);
+                    bufB[size_t(idx)] = std::clamp(bufB[size_t(idx)] + kOmega * (sb * inv - bufB[size_t(idx)]), 0.f, 255.f);
+                }
             }
         }
     }
@@ -3277,7 +4236,9 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 if (haloL >= 215)
                     haloC = RGB(255, 255, 255);
             } else {
-                if (coreL > 200)
+                const int coreChroma = std::max({GetRValue(coreC), GetGValue(coreC), GetBValue(coreC)}) -
+                                       std::min({GetRValue(coreC), GetGValue(coreC), GetBValue(coreC)});
+                if (coreL > 200 && coreChroma <= 32)
                     coreC = RGB(252, 252, 252);
                 if (haloL <= 45)
                     haloC = RGB(12, 12, 12);
@@ -3695,7 +4656,10 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 if (other.right <= source.left || other.left >= source.right)
                     continue;
                 if (!output[j].suppressed && item.detectedLines.size() <= 2 && !hasProsePunct && !startsLowercaseAscii &&
-                    wOrig.size() <= 100 && detectedHeight >= 20.f &&
+                    wOrig.size() <= 100 &&
+                    (detectedHeight >= 20.f ||
+                     (detectedHeight >= 15.f &&
+                      (output[j].detectedLines.size() >= 2 || Width(other) >= Width(source) * 1.4f))) &&
                     other.top >= source.bottom - 2 && vGap <= std::max(44, int(detectedHeight * 2.0f)) &&
                     headingHeightJump) {
                     item.bold = true;
@@ -4144,10 +5108,24 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                                                            image, protectedRegions);
                 if (!Valid(padded))
                     return;
-                const COLORREF localSurface =
+                COLORREF localSurface =
                     (!columns[i] && item.detectedLines.size() >= 2)
                         ? InspectTextPixels(image, rawBox).background.value_or(AnalyzeBackground(image, padded).color)
                         : item.background;
+                // Guard against a dense bold row inverting its background sample onto the glyph color.
+                if (textColors[i].has_value()) {
+                    const COLORREF gc = *textColors[i];
+                    const int dGlyph = std::abs(int(GetRValue(localSurface)) - int(GetRValue(gc))) +
+                                       std::abs(int(GetGValue(localSurface)) - int(GetGValue(gc))) +
+                                       std::abs(int(GetBValue(localSurface)) - int(GetBValue(gc)));
+                    if (dGlyph < 55) {
+                        const COLORREF extBg = AnalyzeBackground(image, padded).color;
+                        const int dExt = std::abs(int(GetRValue(extBg)) - int(GetRValue(gc))) +
+                                         std::abs(int(GetGValue(extBg)) - int(GetGValue(gc))) +
+                                         std::abs(int(GetBValue(extBg)) - int(GetBValue(gc)));
+                        localSurface = dExt >= 55 ? extBg : item.background;
+                    }
+                }
                 EraseRow block{padded, localSurface, localSurface, localSurface, localSurface, false, padded};
                 if (!precomputedIndex.empty()) {
                     if (auto it = precomputedIndex.find(CoverRectHash(padded)); it != precomputedIndex.end()) {
@@ -4177,7 +5155,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 }
             };
             if (!tiltedObb && halos[i].kind != TextHaloKind::None) {
-                const int haloPad = std::clamp(int(std::ceil(halos[i].haloRadius)) + 4, 6, 14);
+                const int haloPad = std::clamp(int(std::ceil(halos[i].haloRadius)) + 6, 8, 16);
                 RECT haloSource = source;
                 if (columns[i])
                     haloSource.right = std::min<LONG>(
@@ -4854,7 +5832,7 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                     traits.cjk ? bandSize
                                : (validCore ? (bandSize + core / GlyphCoreRatio(traits)) * .5f : bandSize);
                 preferred = std::clamp(
-                    traits.cjk || !prep.isShortLabel ? emSize : emSize * .92f, 9.f, 144.f);
+                    traits.cjk || item.bold || !prep.isShortLabel ? emSize : emSize * .92f, 9.f, 144.f);
                 const float rowCap =
                     prep.allowedRows >= 2 ? float(Height(area)) / float(prep.allowedRows) * 1.15f
                                           : float(Height(area)) * 1.0f;
@@ -5314,6 +6292,14 @@ std::vector<PositionedText> LayoutPositioned(const TranslationResult& result, co
                 const bool samePolarity = (lumI >= 165 && lumJ >= 165) || (lumI <= 95 && lumJ <= 95);
                 if (colorDist(output[i].background, output[j].background) > 45 &&
                     !(sameRowSingle && samePolarity))
+                    continue;
+                // Keep bold section headings strictly distinct from non-bold body paragraphs, and
+                // keep distinct typographic tiers (measured by dense x-height core) from collapsing.
+                if (!sameRowSingle && output[i].bold != output[j].bold)
+                    continue;
+                if (!sameRowSingle && preps[i].hasCore && preps[j].hasCore &&
+                    coreHeights[i] >= 5.f && coreHeights[j] >= 5.f &&
+                    std::max(coreHeights[i], coreHeights[j]) >= std::min(coreHeights[i], coreHeights[j]) * 1.28f)
                     continue;
                 const float maxRatio =
                     (preps[i].column && pi <= 34.f * scale && pj <= 34.f * scale)
@@ -6114,14 +7100,50 @@ COLORREF ReadableTextColor(COLORREF preferred, COLORREF background, bool preserv
     constexpr double minimumContrast = 3.0;
     if (contrast(preferred) >= minimumContrast)
         return preferred;
+    const double prefLum = luminance(preferred);
+    const double bgLum = luminance(background);
     const double blackContrast = contrast(RGB(0, 0, 0));
     const double whiteContrast = contrast(RGB(255, 255, 255));
+    const int prefBgDiff = std::abs(int(GetRValue(preferred)) - int(GetRValue(background))) +
+                           std::abs(int(GetGValue(preferred)) - int(GetGValue(background))) +
+                           std::abs(int(GetBValue(preferred)) - int(GetBValue(background)));
+    // When foreground sampling collapsed onto the background color itself (e.g. faint or
+    // inverted sampling), discard the broken polarity and resolve to crisp high-contrast ink
+    // rather than stopping at washed-out mid-gray (~3.0 contrast).
+    if (preservePolarity && prefBgDiff < 40) {
+        const int highTarget = blackContrast >= whiteContrast ? 0 : 255;
+        constexpr double crispContrast = 7.5;
+        for (int step = 1; step <= 16; ++step) {
+            const float t = float(step) / 16.f;
+            auto mix = [&](int channel) {
+                return int(std::clamp(int(float(channel) + (float(highTarget) - float(channel)) * t + .5f),
+                                      0, 255));
+            };
+            const COLORREF candidate =
+                RGB(mix(GetRValue(preferred)), mix(GetGValue(preferred)), mix(GetBValue(preferred)));
+            if (contrast(candidate) >= crispContrast)
+                return candidate;
+        }
+        return highTarget == 0 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+    }
+    // Preserve authentic white/bright UI & slide text over medium saturated surfaces (e.g. iMessage
+    // blue, Material cyan, presentation blue gradients, colored cards) instead of flipping white
+    // letters to dark charcoal; DrawPositioned adds a subtle shaded rim when needed. Require a
+    // genuinely colored backdrop (not neutral gray) and near-white preferred ink (not pale tan paper).
+    const int bgChroma =
+        std::max({int(GetRValue(background)), int(GetGValue(background)), int(GetBValue(background))}) -
+        std::min({int(GetRValue(background)), int(GetGValue(background)), int(GetBValue(background))});
+    const int prefChroma =
+        std::max({int(GetRValue(preferred)), int(GetGValue(preferred)), int(GetBValue(preferred))}) -
+        std::min({int(GetRValue(preferred)), int(GetGValue(preferred)), int(GetBValue(preferred))});
+    if (preservePolarity && prefLum >= 0.55 && prefLum > bgLum + 0.12 &&
+        bgChroma >= 30 && (prefChroma <= 28 || (prefChroma <= 45 && bgLum <= 0.40)) &&
+        bgLum <= 0.47 && whiteContrast >= 2.02) {
+        return RGB(255, 255, 255);
+    }
     int target = blackContrast >= whiteContrast ? 0 : 255;
-    // When preferred comes directly from the original UI glyph, preserve its light/dark polarity
-    // ONLY when that endpoint achieves >= minimumContrast (3.0); otherwise fall back to the
-    // high-contrast black/white endpoint (which mathematically guarantees >= 4.58 contrast).
     if (preservePolarity) {
-        const bool lighterPref = luminance(preferred) >= luminance(background);
+        const bool lighterPref = prefLum >= bgLum;
         const double sameEndContrast = lighterPref ? whiteContrast : blackContrast;
         if (sameEndContrast >= minimumContrast)
             target = lighterPref ? 255 : 0;
@@ -6394,7 +7416,7 @@ void DrawPositioned(ID2D1RenderTarget* target, const std::vector<PositionedText>
         const float fillLum =
             .299f * GetRValue(textFill) + .587f * GetGValue(textFill) + .114f * GetBValue(textFill);
         const bool vibrantLightTextSurface =
-            surfLum >= 95.f && surfLum <= 190.f && surfChroma >= 60 && fillLum >= 210.f;
+            surfLum >= 95.f && surfLum <= 195.f && (surfChroma >= 45 || surfLum >= 135.f) && fillLum >= 210.f;
         const COLORREF shadedSurface =
             RGB(int(GetRValue(measured) * .45f), int(GetGValue(measured) * .45f),
                 int(GetBValue(measured) * .45f));
@@ -6430,7 +7452,9 @@ void DrawPositioned(ID2D1RenderTarget* target, const std::vector<PositionedText>
         const float scale = dpi / 96.f;
         const float effectiveStroke =
             hasSourceHalo ? std::max(settings.outlineWidth * scale, item.sourceOutlineWidth * scale)
-                          : (settings.outlineWidth * scale);
+                          : (vibrantLightTextSurface && surfLum >= 130.f
+                                 ? std::max(settings.outlineWidth * scale, 1.25f * scale)
+                                 : (settings.outlineWidth * scale));
         D2D1_RECT_F clip = PositionedClipRect(item);
         if (hasSourceHalo) {
             const float clipExpand = std::ceil(effectiveStroke) + 2.f;

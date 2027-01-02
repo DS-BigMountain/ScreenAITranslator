@@ -2,7 +2,7 @@
 #define AppNameZh "你给我翻译翻译什么叫翻译"
 #define AppExeName AppName + ".exe"
 #ifndef AppVersion
-  #define AppVersion "3.5.0"
+  #define AppVersion "3.5.1"
 #endif
 #ifndef AppStage
   #define AppStage "..\build\package-stage\Release"

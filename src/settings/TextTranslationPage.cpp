@@ -131,9 +131,19 @@ void TextTranslationPage::Refresh() {
         .Visibility(retry_ && !active ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
     ui_->Get<StackPanel>(L"TextEmpty")
         .Visibility(turns_.empty() ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
+    ui_->Get<StackPanel>(L"PendingTranslation")
+        .Visibility(busy_ ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
+    ui_->Get<ProgressRing>(L"PendingProgress").IsActive(busy_);
+    ui_->Get<TextBlock>(L"PendingSenderLabel").Text(Tr(L"译文", L"Translation"));
+    ui_->Get<TextBlock>(L"PendingStatusLabel").Text(Tr(L"正在翻译…", L"Translating..."));
+    auto progress = ui_->Get<ProgressRing>(L"TextProgress");
+    progress.IsActive(active);
+    progress.Visibility(active ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
     auto status = ui_->Get<TextBlock>(L"TextStatus");
     status.Text(status_);
     status.Visibility(status_.empty() ? xaml::Visibility::Collapsed : xaml::Visibility::Visible);
+    ui_->Get<StackPanel>(L"TextStatusBar")
+        .Visibility((active || !status_.empty()) ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
     ui_->Get<TextBlock>(L"SendHint")
         .Text(Tr(L"Enter 翻译 · Shift+Enter 换行", L"Enter to translate · Shift+Enter for newline"));
     const bool textOnlyService = IsTextService(settings_.provider, settings_.model);
@@ -219,8 +229,8 @@ void TextTranslationPage::RenderConversation() {
         }
     }
     Refresh();
-    panel.UpdateLayout();
     auto scroll = ui_->Get<ScrollViewer>(L"ConversationScroll");
+    scroll.UpdateLayout();
     scroll.ChangeView(
         nullptr,
         winrt::box_value(scroll.ScrollableHeight()).as<winrt::Windows::Foundation::IReference<double>>(),
@@ -362,6 +372,12 @@ void TextTranslationPage::Send(bool again) {
         retry_ = request;
         busy_ = true;
         Error(Tr(L"正在翻译…", L"Translating..."));
+        auto scroll = ui_->Get<ScrollViewer>(L"ConversationScroll");
+        scroll.UpdateLayout();
+        scroll.ChangeView(
+            nullptr,
+            winrt::box_value(scroll.ScrollableHeight()).as<winrt::Windows::Foundation::IReference<double>>(),
+            nullptr, true);
         auto id = ++generation_;
         auto options = settings_;
         auto secret = std::make_shared<Secret>(key_);

@@ -129,8 +129,10 @@ class Overlay {
     bool aiPending_{};
     bool aiHighlight_{};
     bool passthrough_{};
+    bool continuousSession_{};
     bool captureExcluded_{true};
     std::wstring warning_;
+    std::wstring continuousStatus_;
     bool toolbarStandby_{};
     bool toolbarBusy_{};
     bool toolbarGlowActive_{};
@@ -183,6 +185,13 @@ public:
     void Show(const std::vector<OverlayBlock>&, const Settings&, UINT dpi, std::function<void()> dismissed,
               std::function<void()> reselect = {}, std::function<void(RECT)> moved = {},
               bool passthrough = false);
+    void BeginContinuousSession(RECT anchor, const Monitor&, const std::wstring& statusText, bool busy,
+                                bool glow, std::function<void()> dismissed, const Settings& settings = {},
+                                std::function<void()> reselect = {});
+    void SetContinuousStatus(const std::wstring& text, bool busy, bool glow);
+    void SetContinuousWaiting(const std::wstring& text, bool clearOverlay = true);
+    void ShowContinuousResult(const std::vector<OverlayBlock>&, const Settings&, UINT dpi,
+                              std::function<void()> dismissed, std::function<void()> reselect = {});
     void ShowContinuousBadge(RECT anchor, const Monitor&, const std::wstring& text,
                              std::function<void()> dismissed, const Settings& settings = {},
                              std::function<void()> reselect = {});

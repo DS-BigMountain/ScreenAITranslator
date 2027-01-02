@@ -151,7 +151,7 @@ float MeasureTextWidth(IDWriteFactory* wf, IDWriteTextFormat* fmt, const std::ws
     return m.widthIncludingTrailingWhitespace;
 }
 ToolbarGeometry ComputeToolbarLayout(const Settings& settings, const std::vector<std::string>* detected,
-                                     int dpi, bool hasStatus, int maxCardW) {
+                                     int dpi, bool hasStatus, int maxCardW, bool lockContinuous = false) {
     ToolbarGeometry g;
     const float scale = dpi / 96.f;
     const float sx = float(MulDiv(ShadowPadX, dpi, 96));
@@ -182,8 +182,9 @@ ToolbarGeometry ComputeToolbarLayout(const Settings& settings, const std::vector
         const float tw = MeasureTextWidth(wf.Get(), fmt.Get(), ToolbarShortLabel(i));
         widths[size_t(i)] = std::clamp(tw + 34.f * scale, 56.f * scale, 108.f * scale);
     }
+    const float minSrcW = lockContinuous ? 116.f * scale : 64.f * scale;
     widths[SourceLangAction] = std::clamp(MeasureTextWidth(wf.Get(), fmt.Get(), srcTxt) + 30.f * scale,
-                                          64.f * scale, 148.f * scale);
+                                          minSrcW, 148.f * scale);
     widths[TargetLangAction] = std::clamp(MeasureTextWidth(wf.Get(), fmt.Get(), dstTxt) + 30.f * scale,
                                           68.f * scale, 148.f * scale);
     widths[ReselectAction] = iconBtnW;
@@ -193,7 +194,7 @@ ToolbarGeometry ComputeToolbarLayout(const Settings& settings, const std::vector
     float flexSum = widths[OverlayAction] + widths[OriginalAction] + widths[AiVisionAction] +
                     widths[SourceLangAction] + widths[TargetLangAction];
     float cardW = std::ceil(fixedOverhead + flexSum);
-    const float minW = hasStatus ? 360.f * scale : 280.f * scale;
+    const float minW = lockContinuous ? 460.f * scale : (hasStatus ? 360.f * scale : 280.f * scale);
     if (cardW < minW) {
         const float extra = (minW - cardW) / 5.f;
         for (int id : {OverlayAction, OriginalAction, AiVisionAction, SourceLangAction, TargetLangAction})
@@ -544,6 +545,8 @@ std::wstring Overlay::ToolbarStatusText() const {
         return Tr(L"AI 识图翻译中 · 请稍候…", L"AI vision translating · Please wait...");
     if (!copyFeedback_.empty())
         return copyFeedback_;
+    if (continuousSession_)
+        return continuousStatus_.empty() ? std::wstring(Tr(L"连续翻译中", L"Continuous")) : continuousStatus_;
     if (!windows_.empty() && windows_.front()->selection && windows_.front()->selection->HasSelection()) {
         const size_t chars = windows_.front()->selection->SelectedCharCount();
         return std::wstring(Tr(L"已选中 ", L"Selected ")) + std::to_wstring(chars) +
@@ -562,7 +565,7 @@ const std::vector<std::string>* Overlay::ActiveDetectedLanguages() const {
     return nullptr;
 }
 bool Overlay::HasToolbarStatusRow() const {
-    return !ToolbarStatusText().empty();
+    return continuousSession_ || !ToolbarStatusText().empty();
 }
 UINT Overlay::ActiveToolbarDpi() const {
     if (!toolbarStandby_ && !windows_.empty())
@@ -618,20 +621,25 @@ void Overlay::SyncToolbarGlow() {
 }
 void Overlay::ShowToolbar() {
     if (toolbar_) {
+        if ((passthrough_ || continuousSession_) && !AllowScreenCapture())
+            SetWindowDisplayAffinity(toolbar_, ExcludeFromCapture);
         PositionToolbar();
         SyncToolbarGlow();
         PaintToolbar();
-        ShowWindow(toolbar_, SW_SHOWNOACTIVATE);
+        if (!IsWindowVisible(toolbar_))
+            ShowWindow(toolbar_, SW_SHOWNOACTIVATE);
         return;
     }
     const UINT dpi = ActiveToolbarDpi();
     const RECT anchor = ActiveToolbarAnchor();
     const RECT workArea = ActiveToolbarWorkArea();
     const auto geom = ComputeToolbarLayout(ActiveToolbarSettings(), ActiveDetectedLanguages(), int(dpi),
-                                           HasToolbarStatusRow(), Width(workArea) - MulDiv(24, dpi, 96));
+                                           HasToolbarStatusRow(), Width(workArea) - MulDiv(24, dpi, 96),
+                                           continuousSession_);
     const RECT bounds = PlaceCenteredCardWindow(anchor, workArea, geom.totalCardW, geom.totalCardH,
                                                 MulDiv(10, dpi, 96), int(dpi));
-    HWND ownerHwnd = !windows_.empty() ? windows_.front()->hwnd : nullptr;
+    HWND ownerHwnd = (passthrough_ || continuousSession_) ? nullptr
+                     : (!windows_.empty() ? windows_.front()->hwnd : nullptr);
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"SAT.TranslationToolbar";
@@ -644,7 +652,7 @@ void Overlay::ShowToolbar() {
                                wc.hInstance, this);
     if (!toolbar_)
         throw AppError("overlay", TrU8("无法创建翻译工具条", "Failed to create translation toolbar"));
-    if (passthrough_ && !AllowScreenCapture())
+    if ((passthrough_ || continuousSession_) && !AllowScreenCapture())
         SetWindowDisplayAffinity(toolbar_, ExcludeFromCapture);
 
     tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
@@ -670,17 +678,21 @@ void Overlay::ShowToolbar() {
     ShowWindow(toolbar_, SW_SHOWNOACTIVATE);
 }
 void Overlay::PositionToolbar() {
-    if (!toolbar_ || (!toolbarStandby_ && windows_.empty()))
+    if (!toolbar_ || (!toolbarStandby_ && !continuousSession_ && windows_.empty()))
         return;
     const UINT dpi = ActiveToolbarDpi();
     const RECT anchor = ActiveToolbarAnchor();
     const RECT workArea = ActiveToolbarWorkArea();
     const auto geom = ComputeToolbarLayout(ActiveToolbarSettings(), ActiveDetectedLanguages(), int(dpi),
-                                           HasToolbarStatusRow(), Width(workArea) - MulDiv(24, dpi, 96));
+                                           HasToolbarStatusRow(), Width(workArea) - MulDiv(24, dpi, 96),
+                                           continuousSession_);
     const RECT bounds = PlaceCenteredCardWindow(anchor, workArea, geom.totalCardW, geom.totalCardH,
                                                 MulDiv(10, dpi, 96), int(dpi));
-    SetWindowPos(toolbar_, HWND_TOPMOST, bounds.left, bounds.top, Width(bounds), Height(bounds),
-                 SWP_NOACTIVATE);
+    RECT curRect{};
+    if (!GetWindowRect(toolbar_, &curRect) || !EqualRect(&curRect, &bounds)) {
+        SetWindowPos(toolbar_, HWND_TOPMOST, bounds.left, bounds.top, Width(bounds), Height(bounds),
+                     SWP_NOACTIVATE);
+    }
     if (tooltip_) {
         TOOLINFOW ti{sizeof(ti)};
         ti.hwnd = toolbar_;
@@ -747,7 +759,8 @@ void Overlay::PaintToolbar() {
         const int cardMaxW = std::max(120, w - sx * 2);
         const auto* detectedLangs = ActiveDetectedLanguages();
         const auto& activeSettings = ActiveToolbarSettings();
-        const auto geom = ComputeToolbarLayout(activeSettings, detectedLangs, dpi, hasStatus, cardMaxW);
+        const auto geom = ComputeToolbarLayout(activeSettings, detectedLangs, dpi, hasStatus, cardMaxW,
+                                               continuousSession_);
 
         const float outerRadius = 8.f * scale;
         const float pillRadius = 4.f * scale;
@@ -954,7 +967,7 @@ int Overlay::ToolbarHitTest(POINT clientPt) const {
     const int sx = MulDiv(ShadowPadX, dpi, 96);
     const int cardMaxW = std::max(120, Width(r) - sx * 2);
     const auto geom = ComputeToolbarLayout(ActiveToolbarSettings(), ActiveDetectedLanguages(), dpi,
-                                           HasToolbarStatusRow(), cardMaxW);
+                                           HasToolbarStatusRow(), cardMaxW, continuousSession_);
     const float px = float(clientPt.x), py = float(clientPt.y);
     for (int id = 0; id < TotalItemCount; ++id) {
         if (!ToolbarActionEnabled(id))
@@ -974,7 +987,8 @@ void Overlay::ShowLanguageMenu(bool sourceMenu) {
     const int dpi = int(data.dpi);
     const int sx = MulDiv(ShadowPadX, dpi, 96);
     const auto geom = ComputeToolbarLayout(ActiveToolbarSettings(), ActiveDetectedLanguages(), dpi,
-                                           HasToolbarStatusRow(), std::max(120, Width(wndRect) - sx * 2));
+                                           HasToolbarStatusRow(), std::max(120, Width(wndRect) - sx * 2),
+                                           continuousSession_);
     const auto& pill = geom.items[size_t(sourceMenu ? SourceLangAction : TargetLangAction)];
     const int anchorX = wndRect.left + int(std::lround(pill.left));
     const int cardTopY = wndRect.top + int(std::lround(geom.card.top));

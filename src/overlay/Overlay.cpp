@@ -289,10 +289,12 @@ Overlay::~Overlay() {
 }
 void Overlay::Close() {
     warning_.clear();
+    continuousStatus_.clear();
     copyFeedback_.clear();
     aiPending_ = false;
     aiHighlight_ = false;
     passthrough_ = false;
+    continuousSession_ = false;
     captureExcluded_ = true;
     dismissed_ = {};
     reselect_ = {};
@@ -707,6 +709,190 @@ void Overlay::Show(const std::vector<OverlayBlock>& blocks, const Settings& sett
         Close();
         throw;
     }
+}
+void Overlay::BeginContinuousSession(RECT anchor, const Monitor& monitor, const std::wstring& statusText,
+                                     bool busy, bool glow, std::function<void()> dismissed,
+                                     const Settings& settings, std::function<void()> reselect) {
+    RECT workArea = monitor.rect;
+    MONITORINFO info{sizeof(info)};
+    if (auto handle = MonitorFromRect(&anchor, MONITOR_DEFAULTTONULL);
+        handle && GetMonitorInfoW(handle, &info))
+        workArea = info.rcWork;
+    const bool reuse = continuousSession_ && !windows_.empty() && windows_.front()->hwnd &&
+                       EqualRect(&windows_.front()->block.screen, &anchor);
+    if (!reuse)
+        Close();
+    dismissed_ = std::move(dismissed);
+    if (reselect)
+        reselect_ = std::move(reselect);
+    moved_ = {};
+    passthrough_ = true;
+    continuousSession_ = true;
+    toolbarStandby_ = true;
+    toolbarBusy_ = busy;
+    toolbarGlowActive_ = glow;
+    if (glow) {
+        if (toolbarGlowStart_ == 0)
+            toolbarGlowStart_ = GetTickCount64();
+    } else {
+        toolbarGlowStart_ = 0;
+    }
+    toolbarAnchor_ = anchor;
+    toolbarWorkArea_ = workArea;
+    toolbarDpi_ = monitor.dpi;
+    toolbarSettings_ = settings;
+    noticeActive_ = false;
+    noticeText_.clear();
+    warning_.clear();
+    continuousStatus_ = statusText;
+    hoverAction_ = -1;
+    pressedAction_ = -1;
+    try {
+        if (!reuse) {
+            WNDCLASSW wc{};
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"SAT.Overlay";
+            wc.lpfnWndProc = Proc;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            RegisterClassW(&wc);
+            auto data = std::make_unique<WindowData>();
+            data->owner = this;
+            data->dpi = monitor.dpi;
+            data->settings = settings;
+            data->dragPreview = true;
+            data->progressFrame = true;
+            data->block.screen = anchor;
+            data->block.monitorArea = monitor.rect;
+            data->block.workArea = workArea;
+            auto ptr = data.get();
+            windows_.push_back(std::move(data));
+            ptr->hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                                            WS_EX_TRANSPARENT,
+                                        wc.lpszClassName,
+                                        Tr(L"翻译结果 · 右上角关闭", L"Translation · Close at top-right"),
+                                        WS_POPUP, anchor.left, anchor.top, Width(anchor), Height(anchor),
+                                        nullptr, nullptr, wc.hInstance, ptr);
+            if (!ptr->hwnd)
+                throw AppError("overlay", TrU8("无法创建翻译层", "Failed to create translation overlay"));
+            captureExcluded_ =
+                !AllowScreenCapture() && SetWindowDisplayAffinity(ptr->hwnd, 0x00000011) != FALSE;
+            Render(*ptr);
+            ShowWindow(ptr->hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            auto& data = *windows_.front();
+            data.dpi = monitor.dpi;
+            data.settings = settings;
+            data.block.monitorArea = monitor.rect;
+            data.block.workArea = workArea;
+            data.dragPreview = true;
+            data.progressFrame = true;
+            data.ai.reset();
+            data.block.positioned.clear();
+            data.block.image.reset();
+            data.block.sourceResult.reset();
+            Render(data);
+        }
+        ShowToolbar();
+    } catch (...) {
+        Close();
+        throw;
+    }
+}
+void Overlay::SetContinuousStatus(const std::wstring& text, bool busy, bool glow) {
+    if (!continuousSession_)
+        return;
+    toolbarBusy_ = busy;
+    toolbarGlowActive_ = glow;
+    if (glow) {
+        if (toolbarGlowStart_ == 0)
+            toolbarGlowStart_ = GetTickCount64();
+    } else {
+        toolbarGlowStart_ = 0;
+    }
+    warning_.clear();
+    continuousStatus_ = text;
+    SyncToolbarGlow();
+    PaintToolbar();
+}
+void Overlay::SetContinuousWaiting(const std::wstring& text, bool clearOverlay) {
+    if (!continuousSession_)
+        return;
+    toolbarStandby_ = true;
+    toolbarBusy_ = true;
+    toolbarGlowActive_ = false;
+    toolbarGlowStart_ = 0;
+    aiPending_ = false;
+    aiHighlight_ = false;
+    warning_.clear();
+    continuousStatus_ = text;
+    if (clearOverlay && !windows_.empty() && windows_.front()->hwnd) {
+        auto& data = *windows_.front();
+        data.dragPreview = true;
+        data.progressFrame = true;
+        data.mode = 0;
+        data.scroll = 0;
+        data.ai.reset();
+        data.block.positioned.clear();
+        data.block.image.reset();
+        data.block.sourceResult.reset();
+        if (data.selection)
+            data.selection->Clear();
+        Render(data);
+    }
+    SyncToolbarGlow();
+    PaintToolbar();
+}
+void Overlay::ShowContinuousResult(const std::vector<OverlayBlock>& blocks, const Settings& settings,
+                                   UINT dpi, std::function<void()> dismissed,
+                                   std::function<void()> reselect) {
+    if (blocks.empty())
+        return;
+    const auto& next = blocks.front();
+    const bool reuse = continuousSession_ && !windows_.empty() && windows_.front()->hwnd &&
+                       EqualRect(&windows_.front()->block.screen, &next.screen);
+    if (!reuse) {
+        Show(blocks, settings, dpi, std::move(dismissed), std::move(reselect), {}, true);
+        continuousSession_ = true;
+        continuousStatus_ = Tr(L"连续翻译中", L"Continuous");
+        RefreshToolbar();
+        return;
+    }
+    dismissed_ = std::move(dismissed);
+    if (reselect)
+        reselect_ = std::move(reselect);
+    moved_ = {};
+    passthrough_ = true;
+    continuousSession_ = true;
+    toolbarStandby_ = false;
+    toolbarBusy_ = false;
+    toolbarGlowActive_ = false;
+    toolbarGlowStart_ = 0;
+    aiPending_ = false;
+    aiHighlight_ = false;
+    noticeActive_ = false;
+    noticeText_.clear();
+    warning_.clear();
+    copyFeedback_.clear();
+    continuousStatus_ = Tr(L"连续翻译中", L"Continuous");
+    auto& data = *windows_.front();
+    data.block = next;
+    data.settings = settings;
+    data.dpi = dpi;
+    data.mode = 0;
+    data.lastTranslationMode = 0;
+    data.scroll = 0;
+    data.dragPreview = false;
+    data.progressFrame = false;
+    data.ai.reset();
+    toolbarAnchor_ = next.screen;
+    toolbarWorkArea_ = next.workArea;
+    toolbarDpi_ = dpi;
+    toolbarSettings_ = settings;
+    RebuildSelection(data);
+    Render(data);
+    if (!IsWindowVisible(data.hwnd))
+        ShowWindow(data.hwnd, SW_SHOWNOACTIVATE);
+    ShowToolbar();
 }
 void Overlay::Notice(const std::wstring& text, RECT anchor, const Monitor& m,
                      std::function<void()> dismissed, bool excludeFromCapture) {

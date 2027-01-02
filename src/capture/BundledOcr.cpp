@@ -1027,8 +1027,10 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
             hasOuterHorizontalRail(rect.top - 1) || hasOuterHorizontalRail(rect.top - 2);
         const bool hasOuterBottomRail =
             hasOuterHorizontalRail(rect.bottom) || hasOuterHorizontalRail(rect.bottom + 1);
+        const bool hasTopRail = topRailBottom >= 0 || hasOuterTopRail;
+        const bool hasBotRail = bottomRailTop >= 0 || hasOuterBottomRail;
         LONG newLeft = rect.left, newRight = rect.right;
-        if (topRailBottom >= 0 || bottomRailTop >= 0 || hasOuterTopRail || hasOuterBottomRail) {
+        if (hasTopRail && hasBotRail && bw <= bh * 16) {
             const int absCoreTop = rect.top + coreTop;
             const int absCoreBottom = rect.top + coreBottom;
             const int cornerTop0 = std::max<int>(
@@ -1077,8 +1079,7 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     ++cleanCols;
                     ++x;
                 }
-                const bool touchesOuterEdge = rimStart <= 1 && (rimEnd - rimStart) <= maxRimZone;
-                if (rimEnd > rimStart && (rimEnd - rimStart <= 5 || touchesOuterEdge) && cleanCols >= 2 &&
+                if (rimEnd > rimStart && (rimEnd - rimStart <= 5) && cleanCols >= 2 &&
                     x < bw - 6 && topHits >= 1 && botHits >= 1) {
                     newLeft = rect.left + rimEnd + std::min(3, cleanCols - 1);
                 }
@@ -1102,8 +1103,7 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     ++cleanCols;
                     --x;
                 }
-                const bool touchesOuterEdge = rimEnd >= bw - 2 && (rimEnd - rimStart) <= maxRimZone;
-                if (rimEnd > rimStart && (rimEnd - rimStart <= 5 || touchesOuterEdge) && cleanCols >= 2 &&
+                if (rimEnd > rimStart && (rimEnd - rimStart <= 5) && cleanCols >= 2 &&
                     x >= 6 && topHits >= 1 && botHits >= 1) {
                     newRight = rect.left + rimStart + 1 - std::min(3, cleanCols - 1);
                 }
@@ -1220,10 +1220,11 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
             const float fill = float(last.areaInk) / float(std::max(1, lw * lh));
             const bool solidSwatch = lw >= 8 && lw <= 28 && lh >= 8 && lh <= 28 && float(lw) >= lh * .65f &&
                                      float(lw) <= lh * 1.55f && gap >= 4 && fill >= .72f;
-            const bool microChevron = lw >= 3 && lw <= std::max(12, int(mainH * .95f)) && lh >= 2 &&
-                                      lh <= int(mainH * .58f) &&
-                                      gap >= std::max(5, int(std::lround(mainH * .45f))) &&
-                                      last.top >= mainTop + 2 && last.bot <= mainBot - 1;
+            const bool microChevron = lw >= 4 && lw <= std::max(12, int(mainH * .95f)) && lh >= 2 &&
+                                      lh <= int(mainH * .52f) &&
+                                      gap >= std::max(6, int(std::lround(mainH * .48f))) &&
+                                      last.top >= mainTop + std::max(2, mainH / 5) &&
+                                      last.bot <= mainBot - std::max(2, mainH / 5);
             if (leadW >= 12 && (solidSwatch || microChevron)) {
                 const LONG newRight = origLeft + std::min(last.x0 - 2, prev.x1 + 3);
                 if (newRight - rect.left >= 8)
@@ -1387,7 +1388,7 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
         const int plainSplitGap =
             std::max(18, int(std::lround(std::min(float(bh) * 1.12f, float(inkH) * 1.75f))));
         const int borderedSplitGap = std::max(6, int(std::lround(float(inkH) * .48f)));
-        const int surfaceStepGap = std::max(8, int(std::lround(float(inkH) * .62f)));
+        const int surfaceStepGap = std::max(10, int(std::lround(float(inkH) * .78f)));
 
         // Detect curved pill rims or background surface steps inside an ink-free horizontal gap.
         auto analyzeGapBoundary = [&](int segStart, int gapStart, int gapEnd, int& cutLeftEnd,
@@ -1395,6 +1396,54 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
             cutLeftEnd = gapStart;
             cutRightStart = gapEnd;
             const int gapW = gapEnd - gapStart;
+            // On long prose lines (e.g. text-selection highlight or bokeh/curtain stripe behind
+            // a single sentence), a normal word-space gap with matching ink height & color across
+            // the gap must not be split into broken fragments.
+            auto isContinuousProseWordSpace = [&]() -> bool {
+                if (bw < bh * 6 || gapW > std::max(18, int(std::lround(float(inkH) * .68f))))
+                    return false;
+                auto sampleInk = [&](int x0, int x1, int& outMinY, int& outMaxY, int& outR, int& outG, int& outB) {
+                    outMinY = rect.bottom;
+                    outMaxY = rect.top;
+                    long long sr = 0, sg = 0, sb = 0, cnt = 0;
+                    for (int gx = std::max(0, x0); gx < std::min(bw, x1); ++gx) {
+                        if (colInk[size_t(gx)] <= 0)
+                            continue;
+                        const int px = rect.left + gx;
+                        const auto& tb = tileBg[size_t(std::min(numTiles - 1, gx / kTileW))];
+                        for (int py = y0; py < y1; ++py) {
+                            const auto* p = &image.bgra[(size_t(py) * image.width + px) * 4];
+                            if (std::abs(int(p[2]) - tb.r) + std::abs(int(p[1]) - tb.g) +
+                                    std::abs(int(p[0]) - tb.b) >=
+                                52) {
+                                outMinY = std::min(outMinY, py);
+                                outMaxY = std::max(outMaxY, py + 1);
+                                sr += p[2];
+                                sg += p[1];
+                                sb += p[0];
+                                ++cnt;
+                            }
+                        }
+                    }
+                    if (cnt < 6)
+                        return false;
+                    outR = int(sr / cnt);
+                    outG = int(sg / cnt);
+                    outB = int(sb / cnt);
+                    return true;
+                };
+                int lMinY = 0, lMaxY = 0, lR = 0, lG = 0, lB = 0;
+                int rMinY = 0, rMaxY = 0, rR = 0, rG = 0, rB = 0;
+                if (!sampleInk(std::max(segStart, gapStart - 48), gapStart, lMinY, lMaxY, lR, lG, lB) ||
+                    !sampleInk(gapEnd, std::min(bw, gapEnd + 48), rMinY, rMaxY, rR, rG, rB))
+                    return false;
+                const int inkDiff = std::abs(lR - rR) + std::abs(lG - rG) + std::abs(lB - rB);
+                const int lH = lMaxY - lMinY, rH = rMaxY - rMinY;
+                const bool sameBaseline = std::abs(lMaxY - rMaxY) <= std::max(5, inkH / 4);
+                const float maxHRatio = sameBaseline ? 1.65f : 1.35f;
+                return inkDiff <= 44 && std::min(lH, rH) >= 6 &&
+                       std::max(lH, rH) <= int(std::lround(std::min(lH, rH) * maxHRatio));
+            };
             bool hasStraightBorder = false;
             int bMin = gapEnd, bMax = gapStart;
             for (int gx = gapStart; gx < gapEnd; ++gx)
@@ -1403,12 +1452,12 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     bMin = std::min(bMin, gx);
                     bMax = std::max(bMax, gx + 1);
                 }
-            if (hasStraightBorder && gapW >= borderedSplitGap) {
+            if (hasStraightBorder && gapW >= borderedSplitGap && !isContinuousProseWordSpace()) {
                 cutLeftEnd = std::max(segStart + 4, bMin - 1);
                 cutRightStart = std::min(bw - 4, bMax + 1);
                 return true;
             }
-            if (gapW >= std::max(borderedSplitGap, 8) && y1 - y0 >= 8) {
+            if (gapW >= std::max(borderedSplitGap, 8) && y1 - y0 >= 8 && !isContinuousProseWordSpace()) {
                 // Stay strictly inside the whitespace gap (>= 2 px clear of both adjacent words) so
                 // vertical glyph stems ("m", "l", "p", "h") and their JPEG halos never read as a border.
                 const int gx0 = gapStart + 2;
@@ -1475,7 +1524,7 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     }
                 }
             }
-            if (gapW >= surfaceStepGap) {
+            if (gapW >= surfaceStepGap && !isContinuousProseWordSpace()) {
                 int lR = 0, lG = 0, lB = 0, rR = 0, rG = 0, rB = 0;
                 const LONG lx0 = rect.left + std::max(0, gapStart - std::min(36, gapStart - segStart));
                 const LONG lx1 = rect.left + gapStart;
@@ -1485,10 +1534,10 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                     modeRgb({lx0, rect.top, lx1, rect.bottom}, lR, lG, lB) &&
                     modeRgb({rx0, rect.top, rx1, rect.bottom}, rR, rG, rB)) {
                     const int stepDiff = std::abs(lR - rR) + std::abs(lG - rG) + std::abs(lB - rB);
-                    if (stepDiff >= 18) {
-                        // A smooth horizontal gradient shifts backdrop gradually across a wide window
-                        // without any sharp step edge inside the word gap. Require an actual abrupt
-                        // column-to-column surface jump inside the gap before splitting.
+                    if (stepDiff >= 36) {
+                        // A smooth horizontal gradient or bokeh/curtain stripe shifts backdrop
+                        // gradually across a wide window without a crisp 1-2 px UI surface edge.
+                        // Require an abrupt column-to-column jump accounting for most of stepDiff.
                         int maxAdjStep = 0;
                         int prevR = -1, prevG = -1, prevB = -1;
                         const int stripTop = std::max(0, int(rect.top) - 3);
@@ -1513,7 +1562,7 @@ std::vector<DetectedBox> BoxesWithObb(const Ort::Value& output, const Image& ima
                                 prevB = cB;
                             }
                         }
-                        if (maxAdjStep >= 14) {
+                        if (maxAdjStep >= std::max(24, (stepDiff * 45) / 100)) {
                             int firstNonLeft = gapEnd, lastNonRight = gapStart;
                             for (int gx = gapStart; gx < gapEnd; ++gx) {
                                 int cR = 0, cG = 0, cB = 0;
@@ -2147,13 +2196,56 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
             obbs.resize(boxes.size());
             engine->detector.reset();
         } else {
+            // Very thin strips (e.g. single-line code/banner crops <= 64 px tall or wide) collapse
+            // to a single row/column in DBNet's stride-32 feature map and miss the interior of the
+            // line. Symmetrically edge-pad thin images to >= 160 px before running detection, then
+            // translate boxes back to original image coordinates.
+            const bool needThinPad = std::min(image.width, image.height) < 128;
+            Image paddedImg;
+            int padLeft = 0, padTop = 0;
+            const Image* detSrc = &image;
+            if (needThinPad && image.bgra.size() == size_t(image.width) * size_t(image.height) * 4) {
+                const int detW = std::max(image.width, 160);
+                const int detH = std::max(image.height, 160);
+                padLeft = (detW - image.width) / 2;
+                padTop = (detH - image.height) / 2;
+                paddedImg.width = detW;
+                paddedImg.height = detH;
+                paddedImg.bgra.resize(size_t(detW) * size_t(detH) * 4);
+                for (int dy = 0; dy < detH; ++dy) {
+                    const int sy = std::clamp(dy - padTop, 0, image.height - 1);
+                    const auto* srcRow = &image.bgra[size_t(sy) * size_t(image.width) * 4];
+                    auto* dstRow = &paddedImg.bgra[size_t(dy) * size_t(detW) * 4];
+                    for (int dx = 0; dx < detW; ++dx) {
+                        const int sx = std::clamp(dx - padLeft, 0, image.width - 1);
+                        std::memcpy(dstRow + size_t(dx) * 4, srcRow + size_t(sx) * 4, 4);
+                    }
+                }
+                detSrc = &paddedImg;
+                scale = std::min(1.f, 1600.f / std::max(detSrc->width, detSrc->height));
+                w = std::max(32, int(std::round(detSrc->width * scale / 32)) * 32);
+                h = std::max(32, int(std::round(detSrc->height * scale / 32)) * 32);
+            }
             DiagnosticSpan detection("ocr_detect", {{"width", w}, {"height", h}});
-            auto input = Tensor(image, {0, 0, image.width, image.height}, w, h, w, true);
+            auto input = Tensor(*detSrc, {0, 0, detSrc->width, detSrc->height}, w, h, w, true);
             auto det = engine->detector->Run(input, w, h, run);
-            auto detected = BoxesWithObb(det, image);
+            auto detected = BoxesWithObb(det, *detSrc);
             boxes.reserve(detected.size());
             obbs.reserve(detected.size());
-            for (const auto& d : detected) {
+            for (auto& d : detected) {
+                if (needThinPad) {
+                    OffsetRect(&d.rect, -padLeft, -padTop);
+                    d.rect.left = std::clamp<LONG>(d.rect.left, 0, image.width);
+                    d.rect.top = std::clamp<LONG>(d.rect.top, 0, image.height);
+                    d.rect.right = std::clamp<LONG>(d.rect.right, 0, image.width);
+                    d.rect.bottom = std::clamp<LONG>(d.rect.bottom, 0, image.height);
+                    if (Width(d.rect) < 4 || Height(d.rect) < 4)
+                        continue;
+                    if (d.obb.valid()) {
+                        d.obb.centerX -= float(padLeft);
+                        d.obb.centerY -= float(padTop);
+                    }
+                }
                 boxes.push_back(d.rect);
                 obbs.push_back(d.obb);
             }
@@ -2878,10 +2970,9 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                         if (fullT.size() > bodyT.size() &&
                             fullT.substr(fullT.size() - bodyT.size()) == bodyT) {
                             const auto rawPrefix = fullT.substr(0, fullT.size() - bodyT.size());
-                            // Never chop the leading letter off a single word (e.g. "W" from "White"
-                            // on a steep gradient where single-mode span extraction merges dark edge pixels).
-                            if (!rawPrefix.empty() && rawPrefix.back() != ' ' && rawPrefix.back() != '\t' &&
-                                bodyT.front() >= 'a' && bodyT.front() <= 'z')
+                            // Never chop the leading character off a single word (e.g. "W" from "White"
+                            // or "※" from "※最大...") when attached without whitespace.
+                            if (!rawPrefix.empty() && rawPrefix.back() != ' ' && rawPrefix.back() != '\t')
                                 return true;
                             prefixStr = std::string(trimAscii(rawPrefix));
                         } else if (fullCompact.size() > bodyCompact.size() &&
@@ -2893,10 +2984,14 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                         }
                         if (prefixStr.empty())
                             return false;
-                        // Numeric prefix (e.g. "2,1 мс", "1. Overview") or CJK/Hangul section numeral ("二、...").
+                        // Single-letter English words ("I wrote...", "A guide...") are real text.
+                        if (prefixStr == "I" || prefixStr == "A" || prefixStr == "a")
+                            return true;
+                        // Numeric prefix (e.g. "2,1 мс", "1. Overview") or CJK/Hangul/semantic markers ("※", "二、").
                         if (prefixStr.front() >= '0' && prefixStr.front() <= '9')
                             return true;
                         bool hasCjk = false, hasEnumPunct = false, hasIdeographicComma = false;
+                        bool hasProtectedMarker = false;
                         for (size_t p = 0; p < prefixStr.size();) {
                             const char32_t cp = NextCodePoint(prefixStr, p);
                             if ((cp >= 0x3040 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF))
@@ -2905,8 +3000,14 @@ std::vector<TextLine> RecognizeBundled(const Image& image, int mode, std::stop_t
                                 hasIdeographicComma = true;
                             if (cp == 0x3001 || cp == U'.' || cp == U':' || cp == 0xFF1A)
                                 hasEnumPunct = true;
+                            if (cp == 0x203B || cp == 0x25C6 || cp == 0x25C7 || cp == 0x2605 ||
+                                cp == 0x2606 || cp == 0x2022 || cp == 0x30FB || cp == 0x300C ||
+                                cp == 0x300E || cp == 0x3010 || cp == U'(' || cp == U'[' || cp == U'#' ||
+                                cp == U'$' || cp == U'@' || cp == U'-' || cp == U'+' || cp == 0x00B1)
+                                hasProtectedMarker = true;
                         }
-                        if (hasIdeographicComma || (hasCjk && (hasEnumPunct || prefixStr.size() <= 6)))
+                        if (hasProtectedMarker || hasIdeographicComma ||
+                            (hasCjk && (hasEnumPunct || prefixStr.size() <= 6)))
                             return true;
                         return false;
                     }
@@ -3270,10 +3371,11 @@ std::vector<TextLine> RecognizeMangaBundled(const Image& image, std::stop_token 
             auto output = recognizer->Run(pixels, contentWidth, inputHeight, run);
             auto [text, score] = Decode(output, recognizer->alphabet);
             // If manga_det fused tightly packed vertical columns (e.g. white-outlined text on a
-            // black panel) into a wide box that fails horizontal recognition, split it along
-            // pixel-level foreground projection valleys and recognize each vertical column.
-            if (!obb.valid() && (text.empty() || score < .65f) &&
-                Width(box) >= 32 && Height(box) >= 36 && Width(box) * 10 >= Height(box) * 8) {
+            // black panel, including a pair of fused columns with width >= 0.5*height) into a box
+            // that fails recognition, split it along pixel-level foreground projection valleys and
+            // recognize each vertical column.
+            if ((!obb.valid() || std::abs(obb.angleDeg) <= 35.f) && (text.empty() || score < .68f) &&
+                Width(box) >= 28 && Height(box) >= 36 && Width(box) * 2 >= Height(box)) {
                 const int bx0 = std::clamp<int>(box.left, 0, image.width - 1);
                 const int by0 = std::clamp<int>(box.top, 0, image.height - 1);
                 const int bx1 = std::clamp<int>(box.right, bx0 + 1, image.width);
@@ -3298,12 +3400,21 @@ std::vector<TextLine> RecognizeMangaBundled(const Image& image, std::stop_token 
                 std::sort(ringLums.begin(), ringLums.end());
                 const int bgLum = ringLums.empty() ? 0 : ringLums[ringLums.size() / 2];
                 std::vector<float> colInk(size_t(bw), 0.f);
+                int firstInkX = bw, lastInkX = 0;
                 for (int x = 0; x < bw; ++x) {
                     int cnt = 0;
                     for (int y = 0; y < bh; ++y)
                         if (std::abs(lumAt(bx0 + x, by0 + y) - bgLum) >= 55)
                             ++cnt;
                     colInk[size_t(x)] = float(cnt);
+                    if (cnt >= 3) {
+                        firstInkX = std::min(firstInkX, x);
+                        lastInkX = std::max(lastInkX, x + 1);
+                    }
+                }
+                if (firstInkX >= lastInkX) {
+                    firstInkX = 0;
+                    lastInkX = bw;
                 }
                 std::vector<float> sm(size_t(bw), 0.f);
                 for (int x = 0; x < bw; ++x) {
@@ -3314,22 +3425,22 @@ std::vector<TextLine> RecognizeMangaBundled(const Image& image, std::stop_token 
                 }
                 const int minStripW = std::max(10, std::min(14, bh / 5));
                 std::vector<int> cuts;
-                cuts.push_back(0);
-                for (int x = minStripW; x + minStripW < bw; ++x) {
+                cuts.push_back(firstInkX);
+                for (int x = firstInkX + minStripW; x + minStripW < lastInkX; ++x) {
                     if (sm[size_t(x)] > sm[size_t(x - 1)] || sm[size_t(x)] > sm[size_t(x + 1)])
                         continue;
                     float lPeak = 0.f, rPeak = 0.f;
                     for (int k = std::max(cuts.back(), x - 20); k < x; ++k)
                         lPeak = std::max(lPeak, sm[size_t(k)]);
-                    for (int k = x + 1; k <= std::min(bw - 1, x + 20); ++k)
+                    for (int k = x + 1; k <= std::min(lastInkX - 1, x + 20); ++k)
                         rPeak = std::max(rPeak, sm[size_t(k)]);
                     const float minPeak = std::min(lPeak, rPeak);
-                    if (minPeak >= float(bh) * .18f && sm[size_t(x)] <= minPeak * .75f &&
+                    if (minPeak >= float(bh) * .16f && sm[size_t(x)] <= minPeak * .78f &&
                         x - cuts.back() >= minStripW) {
                         cuts.push_back(x);
                     }
                 }
-                cuts.push_back(bw);
+                cuts.push_back(lastInkX);
                 if (cuts.size() >= 3) {
                     std::vector<TextLine> splitLines;
                     double splitScoreSum = 0.0;
@@ -3352,8 +3463,9 @@ std::vector<TextLine> RecognizeMangaBundled(const Image& image, std::stop_token 
                         }
                         if (botY - topY < 14)
                             continue;
-                        RECT stripRect{std::max<LONG>(0, cx0 - 1), std::max<LONG>(0, topY - 2),
-                                       std::min<LONG>(image.width, cx1 + 1),
+                        RECT stripRect{std::max<LONG>(0, std::max<LONG>(bx0, cx0 - 2)),
+                                       std::max<LONG>(0, topY - 2),
+                                       std::min<LONG>(image.width, std::min<LONG>(bx1, cx1 + 2)),
                                        std::min<LONG>(image.height, botY + 2)};
                         if (Height(stripRect) <= Width(stripRect))
                             continue;
@@ -3368,13 +3480,13 @@ std::vector<TextLine> RecognizeMangaBundled(const Image& image, std::stop_token 
                                               false, false, false, 0, true);
                         auto sOut = recognizer->Run(sPixels, sContentW, inputHeight, run);
                         auto [sText, sScore] = Decode(sOut, recognizer->alphabet);
-                        if (!sText.empty() && sScore >= .55f) {
+                        if (!sText.empty() && sScore >= .50f) {
                             splitScoreSum += sScore;
                             ++splitGood;
                             splitLines.push_back({stripRect, std::move(sText), sScore, {}});
                         }
                     }
-                    if (splitGood >= 2 && splitScoreSum / double(splitGood) >= .70) {
+                    if (splitGood >= 2 && splitScoreSum / double(splitGood) >= .55) {
                         for (auto& sl : splitLines)
                             lines.push_back(std::move(sl));
                         continue;

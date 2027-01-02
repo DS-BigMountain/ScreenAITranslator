@@ -458,7 +458,23 @@
             <TextBlock x:Name="TextEmptyHint" Text="支持粘贴或拖放最多 4 张图片；可在上方自由切换识别语种与目标语言。" Style="{StaticResource CaptionStyle}" HorizontalAlignment="Center" TextAlignment="Center"/>
           </StackPanel>
           <ScrollViewer x:Name="ConversationScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-            <StackPanel x:Name="Conversation" Spacing="16" Padding="0,8,4,8"/>
+            <StackPanel Spacing="16" Padding="0,8,4,8">
+              <StackPanel x:Name="Conversation" Spacing="16"/>
+              <StackPanel x:Name="PendingTranslation" HorizontalAlignment="Left" Spacing="4" Visibility="Collapsed">
+                <TextBlock x:Name="PendingSenderLabel" Text="译文" Style="{StaticResource CaptionStyle}"/>
+                <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="8"
+                        Padding="14,10">
+                  <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <ProgressRing x:Name="PendingProgress" Width="18" Height="18" IsActive="False" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="PendingStatusLabel" Text="正在翻译…" FontSize="14" LineHeight="20"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </Border>
+              </StackPanel>
+            </StackPanel>
           </ScrollViewer>
         </Grid>
 
@@ -530,7 +546,10 @@
                 </Button>
               </StackPanel>
             </Grid>
-            <TextBlock x:Name="TextStatus" Grid.Row="3" Style="{StaticResource CaptionStyle}" Margin="14,0,14,10" Visibility="Collapsed"/>
+            <StackPanel x:Name="TextStatusBar" Grid.Row="3" Orientation="Horizontal" Spacing="8" Margin="14,0,14,10" Visibility="Collapsed">
+              <ProgressRing x:Name="TextProgress" Width="14" Height="14" IsActive="False" Visibility="Collapsed" VerticalAlignment="Center"/>
+              <TextBlock x:Name="TextStatus" Style="{StaticResource CaptionStyle}" VerticalAlignment="Center"/>
+            </StackPanel>
           </Grid>
         </Border>
         </Grid>
